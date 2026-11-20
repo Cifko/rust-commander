@@ -16,14 +16,17 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use commander::app::{AppState, Dialog, HostKeyPrompt, Side};
+use commander::app::{confirm_permanent_delete_message, AppState, Dialog, HostKeyPrompt, Side};
 use commander::command::Command;
-use commander::net::Credentials;
+use commander::fs::{Entry, EntryKind};
+use commander::jobs::ConflictChoice;
+use commander::net::{timeout_message, Credentials};
+use commander::ops::OpKind;
 use commander::panel::PanelState;
 use commander::remote::localdir::{Call, FakeConnector, LocalDirFs};
 use commander::remote::{
-    connect_error_message, parse_url, ConnectError, Endpoint, HostKeyInfo, KnownHosts, RemoteError,
-    RemotePath, Scheme, ServerKey, Trust,
+    connect_error_message, not_open_message, parse_url, ConnectError, Endpoint, HostKeyInfo,
+    KnownHosts, RemoteError, RemotePath, Scheme, ServerKey, Trust,
 };
 
 /// `srv`'s `Endpoint` (SFTP, the default port 22) - F41.24's own example
@@ -653,13 +656,16 @@ fn a_generic_connect_error_gives_a_plain_error_dialog() {
     assert_eq!(rig.state.dialog, Some(Dialog::Error { message: expected }));
 }
 
-/// `RemoteCheck` (F41.9's background stat) is only the job/pending plumbing
-/// in this task - wiring it up to `Dialog::Transfer`'s `Checking the
-/// target...` step is T199/T200's own job. Until then, `start_remote_check`
-/// just runs the job and quietly drops its result: no panel status while
-/// pending (unlike `Open`/`List`) and nothing shown once it lands.
+/// `start_remote_check` is the low-level primitive `AppState::
+/// begin_transfer_check` (and, through it, `Dialog::Transfer`'s own
+/// `confirm_dialog` step) is built on, kept `pub` so this test can drive it
+/// directly with no dialog open at all - its own result then has nowhere to
+/// go (`AppState::apply_transfer_check` is a no-op unless some
+/// `Dialog::Transfer`'s `checking` names this exact check's id, T200): no
+/// panel status while pending (unlike `Open`/`List`, `RemoteCheck` is
+/// always silent) and nothing shown once it lands.
 #[test]
-fn start_remote_check_runs_the_job_and_is_silently_dropped_for_now() {
+fn start_remote_check_runs_the_job_and_is_silently_dropped_with_no_dialog_open() {
     let mut rig = rig();
     rig.state
         .known_hosts
@@ -680,7 +686,7 @@ fn start_remote_check_runs_the_job_and_is_silently_dropped_for_now() {
     await_result(&mut rig, 2);
     assert_eq!(
         rig.state.dialog, None,
-        "T199/T200 will route this into Dialog::Transfer; for now it is dropped"
+        "no Dialog::Transfer was open to finish, so the result is dropped"
     );
 }
 
@@ -1251,19 +1257,15 @@ fn f41_24_worked_example_end_to_end_via_the_command_line() {
     );
 }
 
-// ---- The two still-open T199/T200 caveats, documented precisely ----------
+// ---- T200's own fix for the two T197/T199 caveats -------------------------
 
-/// Documents (does not fix - this is explicitly T199/T200's own job per
-/// DESIGN.md) the first open caveat: `start_remote_check` shares its
-/// issuing side's ordinary pending slot, so starting a check silently
-/// cancels whatever navigation was already pending there. Nothing errors,
-/// nothing is shown - the superseded navigation's own result, once it
-/// arrives, is just dropped as stale, exactly like a second real navigation
-/// superseding a first one (`a_new_navigation_supersedes_a_still_pending_
-/// one`), except the "navigation" that did the superseding here is a
-/// check, which itself leaves no visible trace of having run either.
+/// T200 fix: unlike the old shared-slot behaviour
+/// (`AppState::start_remote_check`'s doc comment), starting a `RemoteCheck`
+/// no longer touches `net_pending` at all - a navigation genuinely pending
+/// on the very same side is left completely alone, and lands normally once
+/// the gate is released.
 #[test]
-fn remote_check_sharing_the_pending_slot_silently_cancels_a_pending_navigation() {
+fn remote_check_no_longer_cancels_a_pending_navigation_on_the_same_side() {
     let (mut rig, gate_tx) = rig_with_gate();
     let loc = rig.state.left.remote.clone().expect("left panel is remote");
 
@@ -1275,102 +1277,218 @@ fn remote_check_sharing_the_pending_slot_silently_cancels_a_pending_navigation()
         Some("Reading sftp://bob@srv/home...")
     );
 
-    // Starting a `RemoteCheck` on the same side silently cancels it - no
-    // error, no message, the slot is simply replaced.
+    // Starting a `RemoteCheck` on the same side no longer disturbs it at
+    // all - the pending `List`'s own status is still shown, unchanged.
     rig.state.start_remote_check(Side::Left, loc);
     assert_eq!(
         rig.state.pending_status(Side::Left),
-        None,
-        "RemoteCheck's own pending is silent (Landing::Keep)"
+        Some("Reading sftp://bob@srv/home..."),
+        "RemoteCheck lives in its own dedicated slot now (T200), so the \
+         navigation already pending on this side is untouched"
     );
 
-    // Releasing the gate lets both the superseded `List` and the `Check`
-    // finish and send their results - in either order, neither changes
-    // anything: the `List`'s result is stale (dropped by id), and
-    // `Checked` is still silently dropped for now (T199/T200's own job).
+    // Releasing the gate lets both finish - the `List` applies normally
+    // (it was never superseded), and the `Checked` result (silently
+    // dropped: there is no `Dialog::Transfer` open to finish) changes
+    // nothing else.
     drop(gate_tx);
     await_result(&mut rig, 3);
-    assert_eq!(
-        rig.state.dialog, None,
-        "the superseded navigation's own late result/error never surfaces"
-    );
+    assert_eq!(rig.state.dialog, None);
     assert_eq!(
         rig.state.left.path,
-        PathBuf::from("sftp://bob@srv/home/bob"),
-        "the superseded GoUp never applied - the panel is exactly where it started"
+        PathBuf::from("sftp://bob@srv/home"),
+        "the List was never superseded, so it applied normally"
     );
     assert_eq!(rig.state.pending_status(Side::Left), None);
 }
 
-/// Documents the second open caveat: `poll_net` returns immediately,
-/// *before* even looking at `remote_rx`, whenever any dialog is open - so a
-/// `RemoteCheck` started while a dialog is already open (as T199/T200's own
-/// in-dialog check will be) never gets drained, and - this is the sharper
-/// edge, beyond the DESIGN.md note's own wording - never times out either,
-/// no matter how long the dialog stays open, because the F23.9 timeout
-/// sweep at the bottom of `poll_net` is unreachable from the same early
-/// return. The result sits in the channel, already computed, until the
-/// dialog closes.
+/// T200 fix: `poll_net` now drains (and can time out) the Transfer dialog's
+/// own background check even while that very dialog is still open - the
+/// check lives on its own dedicated `remote_check_tx`/`transfer_check`
+/// channel/slot, so this no longer has to wait for "no dialog open" the way
+/// every other kind of background read still does (F23.9). Uses the real
+/// `Dialog::Transfer`/`confirm_dialog` path (not the lower-level
+/// `start_remote_check`), so this is also the real in-dialog scenario the
+/// fix is for, not just the primitive underneath it.
 #[test]
-fn poll_net_never_drains_or_times_out_a_check_while_a_dialog_is_open() {
-    let mut rig = rig();
-    rig.state
-        .known_hosts
-        .trust("srv", 22, &host_key("SHA256:AAAA1111"))
-        .expect("trust");
-    rig.state
-        .open_typed_path(Side::Left, "sftp://bob:pw@srv")
-        .expect("ok");
-    await_result(&mut rig, 1);
-    let loc = rig.state.left.remote.clone().expect("left panel is remote");
+fn poll_net_drains_and_times_out_the_transfer_check_even_while_its_own_dialog_is_open() {
+    let (mut rig, gate_tx) = rig_with_gate();
+    // The gate's 3 starting tokens are already spent on the initial `Open`,
+    // so the check's own `stat` call blocks until `gate_tx` is dropped below
+    // - the same "gated, genuinely pending" seam
+    // `a_timeout_shows_the_timeout_error_and_a_later_result_is_ignored` uses
+    // for a `List`.
 
-    rig.state.show_error("blocking error".to_string());
-    assert_eq!(
-        rig.state.dialog,
-        Some(Dialog::Error {
-            message: "blocking error".to_string(),
-        })
+    let idx = rig
+        .state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    rig.state.left.cursor = idx;
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        // F41.7: relative text in a remote active panel resolves against
+        // it - no URL needed to reach the gated `stat` call.
+        *text = "b.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert!(
+        matches!(
+            rig.state.dialog,
+            Some(Dialog::Transfer {
+                checking: Some(_),
+                ..
+            })
+        ),
+        "confirm_dialog starts the background check and sets checking"
     );
 
-    rig.state.start_remote_check(Side::Left, loc);
-    // Wait for the check's own worker to finish and repaint - *without*
-    // calling `poll_net` yet, so its result is left sitting in `remote_rx`.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while rig.repaints.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < deadline, "the check never finished");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-
-    // Shrink the timeout to something the next `poll_net` call would
-    // clearly have exceeded, were its own timeout sweep reachable at all.
     rig.state.net_timeout = Duration::from_millis(1);
     std::thread::sleep(Duration::from_millis(20));
     rig.state.poll_net(Instant::now());
 
-    assert_eq!(
-        rig.state.dialog,
-        Some(Dialog::Error {
-            message: "blocking error".to_string(),
-        }),
-        "the dialog is untouched - no timeout, no Checked result drained"
-    );
-    assert_eq!(
-        rig.state.pending_status(Side::Left),
-        None,
-        "RemoteCheck's own pending is silent either way, so this alone \
-         cannot tell `drained` apart from `not drained` - the dialog \
-         staying exactly as it was is what proves it"
-    );
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            checking, error, ..
+        }) => {
+            assert_eq!(*checking, None, "the timeout clears checking");
+            assert_eq!(error.as_deref(), Some(timeout_message("srv").as_str()));
+        }
+        other => panic!("expected Dialog::Transfer with a timeout error, got {other:?}"),
+    }
 
-    // Closing the dialog lets the very next `poll_net` call drain (and
-    // silently drop) the already-buffered `Checked` result with no
-    // timeout error appearing either, even though real time well past
-    // `net_timeout` has now elapsed.
+    // The late `Checked` result, once it does arrive, changes nothing: it
+    // is for a check that no longer matches `transfer_check`'s current one
+    // (there isn't one at all anymore).
+    drop(gate_tx);
+    await_result(&mut rig, 2);
+    assert!(
+        matches!(
+            rig.state.dialog,
+            Some(Dialog::Transfer { checking: None, .. })
+        ),
+        "the late Checked result is silently dropped, not reapplied"
+    );
+}
+
+/// Review BLOCKER B3: a check started from a `Dialog::Transfer` that is
+/// then cancelled (Esc) must never land on some *different* `Dialog::
+/// Transfer` opened afterwards, even though both are the same variant -
+/// `cancel_dialog` clears `transfer_check` outright, and
+/// `apply_transfer_check`/the timeout branch both also check the dialog's
+/// own `checking` still names this exact check's id, as a second,
+/// independent guard against the same class of bug.
+#[test]
+fn cancelling_during_a_check_then_reopening_a_different_dialog_ignores_the_late_result() {
+    let (mut rig, gate_tx) = rig_with_gate();
+
+    focus_row(&mut rig.state.left, "a.txt");
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        // F41.7: relative text in a remote active panel - no URL needed to
+        // reach the gated `stat` call (the gate's 3 starting tokens are
+        // already spent on `rig_with_gate`'s own initial `Open`).
+        *text = "b.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+
+    // Esc: the dialog, and its still-in-flight (gated, genuinely blocked)
+    // check, are both abandoned.
     rig.state.cancel_dialog();
-    rig.state.poll_net(Instant::now());
+    assert_eq!(rig.state.dialog, None);
+
+    // F5 again, on a different source, with a target that resolves
+    // synchronously (a local path - no background check of its own) -
+    // this is the dialog the stale check from above must never reach.
+    focus_row(&mut rig.state.left, "b.txt");
+    rig.state.dispatch(Command::Copy);
+    let other_local = tempfile::tempdir().expect("tempdir");
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = other_local.path().display().to_string();
+    }
+    let dialog_before = rig.state.dialog.clone();
+    assert!(matches!(
+        dialog_before,
+        Some(Dialog::Transfer { checking: None, .. })
+    ));
+
+    // Release the gate: the abandoned check's own blocked `stat` call
+    // finally returns, and its result lands.
+    drop(gate_tx);
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.dialog, dialog_before,
+        "the stale check must never touch the new, unrelated dialog"
+    );
+    assert!(
+        rig.state.jobs.poll().is_empty() && rig.state.ops.queued.is_empty(),
+        "no job was ever submitted for the abandoned check"
+    );
+    drop(other_local);
+}
+
+/// Review BLOCKER B2, end to end: a drop onto a remote panel copies the
+/// dropped *local* file's real bytes - not some same-named file already on
+/// the server (there is none here) and not a wrong "Cannot copy a file
+/// onto itself" refusal, which is exactly what the bug gave before the
+/// fix, since the prefilled target (the same remote folder) and the
+/// dropped file's name together looked identical to the active (remote)
+/// panel's own `loc.path.child(name)`.
+#[test]
+fn a_dropped_local_file_is_actually_copied_to_the_server_not_treated_as_already_remote() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    let drop_dir = tempfile::tempdir().expect("tempdir");
+    let dropped_path = drop_dir.path().join("dropped.txt");
+    std::fs::write(&dropped_path, b"dropped-bytes").expect("write dropped file");
+    rig._dirs.push(drop_dir);
+
+    rig.state.drop_files(Side::Left, vec![dropped_path.clone()]);
+    match &rig.state.dialog {
+        Some(Dialog::Transfer { text, .. }) => {
+            assert_eq!(text, "sftp://bob@srv/home/bob/")
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
     assert_eq!(
         rig.state.dialog, None,
-        "once drained, Checked is still silently dropped (T199/T200's own job)"
+        "an existing-folder target with one source resolves to IntoDir - no refusal"
+    );
+
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    let dest = rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("dropped.txt");
+    assert_eq!(
+        std::fs::read(&dest).expect("read dest"),
+        b"dropped-bytes",
+        "the dropped local file's own bytes arrived on the server"
     );
 }
 
@@ -1386,4 +1504,1197 @@ fn remote_credentials_dialog_debug_never_shows_the_password() {
     };
     let text = format!("{dialog:?}");
     assert!(!text.contains("verysecret"));
+}
+
+// ---- F41.9-F41.12: F5/F6/F7/F8 in a remote panel (task T200) --------------
+
+/// Opens `side` straight to `srv`'s home folder (`sftp://bob@srv/home/bob`),
+/// trusting the host key first - the shorter path other tests already use
+/// (`trusting_an_unknown_key_reconnects_with_the_same_typed_credentials`),
+/// skipping the host-key/credentials dialogs entirely since this section's
+/// own tests are about F5-F8's wiring, not F41.2-F41.5's own connect flow
+/// (T197's).
+fn connected(rig: &mut Rig, side: Side) {
+    rig.state
+        .known_hosts
+        .trust("srv", 22, &host_key("SHA256:AAAA1111"))
+        .expect("trust");
+    rig.state
+        .open_typed_path(side, "sftp://bob:pw@srv")
+        .expect("ok");
+    await_next(rig);
+}
+
+/// Waits for the *next* worker repaint, whatever `rig.repaints`'s current
+/// count already is, then applies it with `poll_net` (via `await_result`) -
+/// the same wait, made relative so a test doesn't have to track an absolute
+/// repaint count across `connected`/several background steps of its own.
+fn await_next(rig: &mut Rig) {
+    let target = rig.repaints.load(Ordering::SeqCst) + 1;
+    await_result(rig, target);
+}
+
+/// Waits (10s deadline) for `state.jobs`'s current job to report
+/// `JobEvent::Finished`, applying every event via `state.on_job_events`
+/// along the way - `tests/app.rs`'s own `wait_for_job_to_finish`, reused
+/// here since `remote::transfer`'s jobs go through the exact same
+/// `JobQueue::submit`/`poll` this task's `AppState::submit_job` already
+/// uses for a local transfer.
+fn wait_for_job(state: &mut AppState, timeout: Duration) {
+    let start = Instant::now();
+    loop {
+        let events = state.jobs.poll();
+        let had_events = !events.is_empty();
+        state.on_job_events(events);
+        if state.ops.finished.is_some() {
+            return;
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for the job to finish"
+        );
+        if !had_events {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Sets `name`'s row as `panel`'s cursor. Panics if `name` isn't listed.
+fn focus_row(panel: &mut PanelState, name: &str) {
+    let idx = panel
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} not listed"));
+    panel.cursor = idx;
+}
+
+/// F41.24: "F5 on `b.txt` (local, active) with the right panel at
+/// `sftp://bob@srv/home/bob/docs`: the prefill is
+/// `sftp://bob@srv/home/bob/docs/b.txt`. After the job, the fake's tempdir
+/// holds `home/bob/docs/b.txt` with the same bytes."
+#[test]
+fn f41_24_f5_copies_a_local_file_to_a_remote_folder_with_the_url_prefill() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Right);
+    rig.state.open_typed_path(Side::Right, "docs").expect("ok");
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob/docs")
+    );
+
+    let left_path = rig.state.left.path.clone();
+    std::fs::write(left_path.join("b.txt"), b"hello-b").expect("write b.txt");
+    rig.state.left = PanelState::open(left_path).expect("reopen left");
+    focus_row(&mut rig.state.left, "b.txt");
+
+    rig.state.dispatch(Command::Copy);
+    match &rig.state.dialog {
+        Some(Dialog::Transfer { kind, text, .. }) => {
+            assert_eq!(*kind, OpKind::Copy);
+            assert_eq!(text, "sftp://bob@srv/home/bob/docs/b.txt");
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    rig.state.confirm_dialog();
+    assert!(
+        matches!(
+            rig.state.dialog,
+            Some(Dialog::Transfer {
+                checking: Some(_),
+                ..
+            })
+        ),
+        "a remote target starts the F41.9 background check"
+    );
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.dialog, None,
+        "the target was missing, so this resolved to copy-as and the job was submitted"
+    );
+
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    let dest = rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("docs")
+        .join("b.txt");
+    assert_eq!(std::fs::read(&dest).expect("read dest"), b"hello-b");
+}
+
+/// F41.24: "In the remote panel, F5 on `[docs]` to `L`: `L\docs\a.txt`
+/// exists with the same bytes." (`L` is this test's own local tempdir, the
+/// right panel's folder.)
+#[test]
+fn f41_24_f5_in_a_remote_panel_copies_a_folder_recursively_to_a_local_target() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::Copy);
+    let local_target = rig.state.right.path.clone();
+    match &rig.state.dialog {
+        Some(Dialog::Transfer { text, .. }) => {
+            assert_eq!(*text, format!("{}\\", local_target.display()));
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    rig.state.confirm_dialog();
+    assert_eq!(
+        rig.state.dialog, None,
+        "a local target resolves synchronously - no background check"
+    );
+
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    assert_eq!(
+        std::fs::read(local_target.join("docs").join("a.txt")).expect("read copied a.txt"),
+        b"hello"
+    );
+}
+
+/// F41.24: "F6 on `notes.txt` with the target
+/// `sftp://bob@srv/home/bob/docs/`: the fake records a `rename` and no read
+/// or write."
+#[test]
+fn f41_24_f6_same_server_move_records_only_a_rename() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::Move);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "sftp://bob@srv/home/bob/docs/".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
+    assert_eq!(rig.state.dialog, None);
+
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    let from = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+    let to = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("docs")
+        .child("notes.txt");
+    let calls = rig.srv_fs.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, Call::Rename(f, t) if *f == from && *t == to)),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::OpenRead(_) | Call::Create(_))),
+        "a same-server move must never read or write the file's bytes: {calls:?}"
+    );
+}
+
+/// F41.24: "F8 on `[docs]`: the permanent-delete text. Yes: the folder is
+/// gone, and no trasher was called."
+#[test]
+fn f41_24_f8_permanently_deletes_a_remote_folder() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::Delete);
+    match &rig.state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(
+                permanent,
+                "a remote panel has no Recycle Bin either (F23.7)"
+            );
+            assert_eq!(
+                message,
+                &confirm_permanent_delete_message(&[rig.state.left.child_path("docs")], true)
+            );
+            assert!(
+                message.contains("Files in a network folder cannot be moved to the recycle bin.")
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+
+    // Yes: no job-engine `Trasher` is even reachable from `remote_delete_job`
+    // (`AppState::confirm_dialog`'s `Dialog::ConfirmDelete` arm never builds
+    // one for a remote panel) - the folder is simply gone, permanently.
+    rig.state.confirm_dialog();
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    assert!(!rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("docs")
+        .exists());
+}
+
+/// Review MAJOR (round 3 regression, and its own fix): the permanent-delete
+/// confirmation must name the remote *file* correctly - asserted against
+/// the literal expected text, not by comparing against
+/// `confirm_permanent_delete_message` under test (which the bug this
+/// guards against would have made agree with itself: `PanelState::
+/// child_path` building a remote child with `Path::join` instead of `/`
+/// turned `notes.txt` into `bob\notes.txt` in both places at once).
+#[test]
+fn f8_permanent_delete_confirmation_names_the_remote_file_correctly() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::Delete);
+    match &rig.state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(*permanent);
+            assert_eq!(
+                message,
+                "Do you really want to permanently delete the selected file notes.txt? \
+Files in a network folder cannot be moved to the recycle bin."
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+}
+
+/// Review MAJOR (round 3 regression, and its own fix): F5's prefill for a
+/// single remote *file* source must use its correct basename, not a
+/// `Path::join`-mangled one (`bob\notes.txt` instead of `notes.txt`) -
+/// asserted against the literal expected text.
+#[test]
+fn f5_prefill_from_a_remote_file_to_a_local_panel_uses_the_correct_basename() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::Copy);
+    match &rig.state.dialog {
+        Some(Dialog::Transfer { text, .. }) => {
+            let expected = format!("{}\\notes.txt", rig.state.right.path.display());
+            assert_eq!(text, &expected);
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+/// F41.24: "F7 `x/y`: the status shows `Creating ...`. Then the panel shows
+/// `[x]` with the cursor on it, and `x/y` exists."
+#[test]
+fn f41_24_f7_creates_intermediate_folders_and_lands_on_the_first_level() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    rig.state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut rig.state.dialog {
+        *text = "x/y".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert_eq!(
+        rig.state.dialog, None,
+        "a remote F7 closes the dialog at once"
+    );
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        Some("Creating sftp://bob@srv/home/bob/x/y...")
+    );
+
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "F2.7: the same folder is read again"
+    );
+    let cursor_name = rig.state.left.entries[rig.state.left.cursor].name.clone();
+    assert_eq!(cursor_name, "x");
+
+    assert!(rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("x")
+        .join("y")
+        .is_dir());
+}
+
+/// Review BLOCKER B1: `RemoteJob::Mkdir`'s own connect/reconnect attempt
+/// can fail just like any other - and must not panic. Before the fix,
+/// `apply_remote_result`'s `OpenFailed` arm called `pending_remote_
+/// identity`, which had no `RemoteMkdir` arm and hit `unreachable!()`,
+/// crashing the whole (UI) thread. This drops the session first (F41.16,
+/// the same `ConnectionLost` seam `connection_lost_drops_the_session_...`
+/// above uses), then scripts the *next* connect attempt - the one F7's own
+/// `RemoteJob::Mkdir` makes, since no session remains - to fail outright.
+#[test]
+fn f7_mkdir_after_a_connection_lost_reopens_a_dialog_instead_of_panicking() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the failed GoUp never applied"
+    );
+
+    // No session remains - the next connect attempt (F7's own) is scripted
+    // to refuse outright.
+    rig.connector
+        .script_error(&srv(), Some(ConnectError::Other("refused".to_string())));
+    rig.state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut rig.state.dialog {
+        *text = "newdir".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_next(&mut rig);
+
+    // The panicking path (review BLOCKER B1) would never even reach this
+    // assertion - the thread would already be down.
+    assert_eq!(
+        rig.state.dialog,
+        Some(Dialog::Error {
+            message: connect_error_message(
+                &ConnectError::Other("refused".to_string()),
+                &server_key("bob")
+            ),
+        })
+    );
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the abandoned mkdir attempt leaves the panel exactly where it was"
+    );
+}
+
+/// Review MAJOR M2: a successful `RemoteMkdir` also refreshes the *other*
+/// panel when it shows the exact same remote folder (F2.7's own rule,
+/// already followed by the local `Dialog::MkDir` arm).
+#[test]
+fn f7_mkdir_also_refreshes_the_other_panel_showing_the_same_folder() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state
+        .open_typed_path(Side::Right, "sftp://bob:pw@srv")
+        .expect("ok");
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "both panels now show the same remote folder"
+    );
+
+    rig.state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut rig.state.dialog {
+        *text = "x".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_next(&mut rig); // the issuing (left) side's own Listed result.
+    assert!(
+        names_of(&rig.state, Side::Left).contains(&"x".to_string()),
+        "the issuing panel sees the new folder"
+    );
+    assert!(
+        !names_of(&rig.state, Side::Right).contains(&"x".to_string()),
+        "the other panel's own refresh is still pending"
+    );
+
+    await_next(&mut rig); // the other (right) side's own silent refresh.
+    assert!(
+        names_of(&rig.state, Side::Right).contains(&"x".to_string()),
+        "the other panel is refreshed too, since it shows the same folder"
+    );
+}
+
+/// F41.9's "the same server, same path" refusal (F3.4's parallel): the exact
+/// same remote file as both source and target always gets the file wording,
+/// even though the test could instead have asked for "into itself".
+#[test]
+fn f41_9_same_path_refusal_cannot_move_a_file_onto_itself() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::Move);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "sftp://bob@srv/home/bob/notes.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_next(&mut rig);
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(*checking, None);
+            assert_eq!(error.as_deref(), Some("Cannot move a file onto itself"));
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// F41.9's "same server" into-itself refusal: copying `docs` into its own
+/// folder.
+#[test]
+fn f41_9_into_itself_refusal_cannot_copy_a_directory_into_itself() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "sftp://bob@srv/home/bob/docs".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_next(&mut rig);
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(*checking, None);
+            assert_eq!(
+                error.as_deref(),
+                Some("Cannot copy a directory into itself")
+            );
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// Review MAJOR (round 2 regression): F5 on a *local* folder with an
+/// existing *remote file* as the target must still be refused (F3.3's
+/// "a directory source against an existing-file target" rule, which F41.9
+/// says applies here too) - not silently resolved to `RemoteDestKind::As`,
+/// which would try to copy a folder onto a file.
+#[test]
+fn f41_9_a_local_folder_onto_an_existing_remote_file_still_gives_target_dir_missing() {
+    let mut rig = rig();
+    // Open the session via the *right* panel, so the left one (this
+    // test's own source) stays a real local folder.
+    connected(&mut rig, Side::Right);
+
+    let left_path = rig.state.left.path.clone();
+    std::fs::create_dir(left_path.join("localdir")).expect("mkdir localdir");
+    rig.state.left = PanelState::open(left_path).expect("reopen left");
+    focus_row(&mut rig.state.left, "localdir");
+
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "sftp://bob@srv/home/bob/notes.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(*checking, None);
+            assert_eq!(error.as_deref(), Some("Target directory does not exist"));
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// F41.9's "Target text resolution" step 1: URL text whose server has no
+/// open session keeps the dialog open with the F23.6-style "is not open"
+/// message, resolved synchronously (no background check, no network call
+/// at all - there's no session to ask).
+#[test]
+fn f41_9_a_url_target_for_a_server_with_no_open_session_gives_the_not_open_message() {
+    let mut rig = rig();
+    let left_path = rig.state.left.path.clone();
+    std::fs::write(left_path.join("x.txt"), b"x").expect("write x.txt");
+    rig.state.left = PanelState::open(left_path).expect("reopen left");
+    focus_row(&mut rig.state.left, "x.txt");
+
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "sftp://bob@srv/home/bob".to_string();
+    }
+    rig.state.confirm_dialog();
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(
+                *checking, None,
+                "no session is open, so there is nothing to check in the background"
+            );
+            assert_eq!(
+                error.as_deref(),
+                Some(not_open_message(&server_key("bob")).as_str())
+            );
+        }
+        other => panic!("expected Dialog::Transfer with the not-open message, got {other:?}"),
+    }
+}
+
+/// F41.9's "Target text resolution" step 2 (F41.7): plain relative text
+/// typed into the target field, with the active panel remote, resolves
+/// against that panel's own remote folder - a same-server copy, here.
+#[test]
+fn f41_7_a_relative_target_typed_in_a_remote_panel_resolves_against_its_own_folder() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "docs".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
+    assert_eq!(rig.state.dialog, None);
+
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    assert_eq!(
+        std::fs::read(
+            rig._dirs[0]
+                .path()
+                .join("home")
+                .join("bob")
+                .join("docs")
+                .join("notes.txt")
+        )
+        .expect("read copied notes.txt"),
+        vec![0u8; 100]
+    );
+}
+
+/// F41.15: "a drop on a remote panel opens F41.9's Copy dialog, with the
+/// drop's files as sources."
+#[test]
+fn a_drop_on_a_remote_panel_opens_the_copy_dialog_with_the_dropped_files_as_sources() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    let dropped = vec![PathBuf::from(r"C:\tmp\dropped.txt")];
+    rig.state.drop_files(Side::Left, dropped.clone());
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            kind,
+            sources,
+            source_remote,
+            text,
+            error,
+            checking,
+        }) => {
+            assert_eq!(*kind, OpKind::Copy);
+            assert_eq!(sources, &dropped);
+            // Review BLOCKER B2: the dropped files are real local paths,
+            // never mistaken for already being on the server the drop
+            // landed on, even though that server is exactly what `text`
+            // (the target) resolves to below.
+            assert_eq!(*source_remote, None);
+            assert_eq!(text, "sftp://bob@srv/home/bob/");
+            assert_eq!(*error, None);
+            assert_eq!(*checking, None);
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+// ---- Independent tester pass (T200): probing the exact bug patterns ------
+// ---- this task's own review cycle already found, harder and from a ------
+// ---- different angle than the programmer's own tests above ---------------
+
+fn file_entry(name: &str) -> Entry {
+    Entry {
+        name: name.to_string(),
+        kind: EntryKind::File,
+        size: 0,
+        modified: None,
+        hidden: false,
+    }
+}
+
+fn parent_entry() -> Entry {
+    Entry {
+        name: "..".to_string(),
+        kind: EntryKind::Parent,
+        size: 0,
+        modified: None,
+        hidden: false,
+    }
+}
+
+/// Like [`wait_for_job`], but auto-answers every F3.8 conflict prompt with
+/// `choice` along the way, so a job that legitimately needs one (unlike
+/// every other test in this file, which only ever hits an empty target
+/// folder) can still run to completion instead of hanging forever waiting
+/// for a prompt nothing ever answers.
+fn wait_for_job_answering_conflicts(
+    state: &mut AppState,
+    choice: ConflictChoice,
+    timeout: Duration,
+) {
+    let start = Instant::now();
+    loop {
+        let events = state.jobs.poll();
+        let had_events = !events.is_empty();
+        state.on_job_events(events);
+        if let Some(conflict) = state.ops.conflict.clone() {
+            state.answer_conflict(conflict.id, choice);
+        }
+        if state.ops.finished.is_some() {
+            return;
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for the job to finish"
+        );
+        if !had_events {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Review BLOCKER B4, probed independently and harder than this task's own
+/// unit tests for `PanelState::target_names`/`app.rs::display_file_name`: a
+/// remote item whose own name contains a literal backslash (legal on a
+/// POSIX server, never a real separator there) must never be confused, end
+/// to end through the real `dispatch`/`confirm_dialog` path, with a
+/// *different*, unrelated entry that happens to share whatever a naive
+/// `Path::file_name()`-based split of the tricky name would produce. If the
+/// app ever fell back to that (the exact regression class this task's own
+/// review found and fixed twice, for a different pair of call sites each
+/// time), deleting/copying the cursor item here would silently act on the
+/// wrong file.
+#[test]
+fn a_remote_name_with_a_literal_backslash_is_never_confused_with_a_different_entry() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    rig.state.left.entries = vec![parent_entry(), file_entry(r"x\y"), file_entry("y")];
+    focus_row(&mut rig.state.left, r"x\y");
+
+    // The permanent-delete confirmation names the exact tricky item.
+    rig.state.dispatch(Command::Delete);
+    match &rig.state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(*permanent);
+            assert!(
+                message.contains(r"x\y"),
+                "expected the exact tricky name in {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+    rig.state.cancel_dialog();
+
+    // F5's prefill - and so `Dialog::Transfer::sources`, what the job is
+    // ultimately built from - also names the exact tricky item, never the
+    // unrelated "y".
+    rig.state.dispatch(Command::Copy);
+    match &rig.state.dialog {
+        Some(Dialog::Transfer { sources, .. }) => {
+            assert_eq!(
+                sources,
+                &vec![PathBuf::from("sftp://bob@srv/home/bob/x\\y")],
+                "F5's source must be the exact tricky item, not the \
+                 unrelated entry literally named \"y\""
+            );
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+    rig.state.cancel_dialog();
+
+    // Marking *both* together and deleting must still look each one up by
+    // its own exact path - never collapse them, never swap one for the
+    // other.
+    rig.state.left.toggle_mark_at(1); // "x\y"
+    rig.state.left.toggle_mark_at(2); // "y"
+    rig.state.dispatch(Command::Delete);
+    rig.state.confirm_dialog();
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+
+    let calls = rig.srv_fs.calls();
+    let expected_tricky = RemotePath::root().child("home").child("bob").child(r"x\y");
+    let expected_plain = RemotePath::root().child("home").child("bob").child("y");
+    assert!(
+        calls.contains(&Call::Lstat(expected_tricky)),
+        "the tricky item's own exact path must have been looked up, calls: {calls:?}"
+    );
+    assert!(
+        calls.contains(&Call::Lstat(expected_plain)),
+        "the plain \"y\" item must also have been looked up on its own \
+         exact path, calls: {calls:?}"
+    );
+}
+
+/// Review BLOCKER B4's other half: a name ending in `..` must come back
+/// whole (`Path::file_name()` gives `None` for one), and in particular must
+/// never silently fall back to an empty name - `RemotePath::child("")` on a
+/// non-root parent resolves to the parent folder *itself*, which would make
+/// a delete on this row silently target the whole containing folder.
+#[test]
+fn a_remote_name_ending_in_dotdot_is_shown_whole_and_never_collapses_to_the_parent_folder() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    rig.state.left.entries = vec![parent_entry(), file_entry(r"a\..")];
+    focus_row(&mut rig.state.left, r"a\..");
+
+    rig.state.dispatch(Command::Delete);
+    match &rig.state.dialog {
+        Some(Dialog::ConfirmDelete { message, .. }) => {
+            assert!(
+                message.contains(r"a\.."),
+                "a name ending in `..` must still be shown whole, not \
+                 dropped to an empty name the way Path::file_name() would \
+                 give: {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+    rig.state.confirm_dialog();
+    wait_for_job(&mut rig.state, Duration::from_secs(10));
+
+    let calls = rig.srv_fs.calls();
+    let expected = RemotePath::root().child("home").child("bob").child(r"a\..");
+    let parent_folder = RemotePath::root().child("home").child("bob");
+    assert!(
+        calls.contains(&Call::Lstat(expected)),
+        "the delete must target the item's own real path, calls: {calls:?}"
+    );
+    assert!(
+        !calls.contains(&Call::Lstat(parent_folder)),
+        "the panel's own containing folder must never become an implicit \
+         delete target, calls: {calls:?}"
+    );
+}
+
+/// Review BLOCKER B2, pushed harder than
+/// `a_dropped_local_file_is_actually_copied_to_the_server_not_treated_as_
+/// already_remote` above: this time the server *already* has a same-named
+/// file, so a wrong "onto itself" refusal (mistaking the drop's own local
+/// source for an item already on the server it landed on) and a silent,
+/// unprompted overwrite are both live risks, not just a thought experiment.
+/// The genuine F3.8 conflict prompt is the only correct outcome, and only
+/// the dropped file's own bytes may end up on the server afterwards.
+#[test]
+fn dropping_a_file_with_the_same_name_as_an_existing_remote_file_prompts_and_uploads_the_right_bytes(
+) {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    let drop_dir = tempfile::tempdir().expect("tempdir");
+    let dropped_path = drop_dir.path().join("notes.txt");
+    std::fs::write(&dropped_path, b"DROPPED-NOT-THE-OLD-BYTES").expect("write dropped file");
+    rig._dirs.push(drop_dir);
+
+    rig.state.drop_files(Side::Left, vec![dropped_path.clone()]);
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            source_remote,
+            text,
+            error,
+            ..
+        }) => {
+            assert_eq!(
+                *source_remote, None,
+                "the dropped file is a real local path"
+            );
+            assert_eq!(text, "sftp://bob@srv/home/bob/");
+            assert_eq!(*error, None, "not refused up front");
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.dialog, None,
+        "an existing-folder target with one source resolves to IntoDir - no refusal"
+    );
+
+    wait_for_job_answering_conflicts(
+        &mut rig.state,
+        ConflictChoice::Overwrite,
+        Duration::from_secs(10),
+    );
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+
+    let dest = rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("notes.txt");
+    assert_eq!(
+        std::fs::read(&dest).expect("read dest"),
+        b"DROPPED-NOT-THE-OLD-BYTES",
+        "the dropped file's own bytes must win - not the original remote \
+         notes.txt left untouched, and not some other file"
+    );
+}
+
+/// F3.3's rule (F41.9's own cross-reference to it), for the "remote
+/// source, local target" direction specifically -
+/// `f41_9_a_local_folder_onto_an_existing_remote_file_still_gives_target_
+/// dir_missing` above only covers the opposite direction.
+#[test]
+fn f41_9_a_remote_folder_onto_an_existing_local_file_still_gives_target_dir_missing() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    let right_path = rig.state.right.path.clone();
+    std::fs::write(right_path.join("existing.txt"), b"x").expect("write existing.txt");
+
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = right_path.join("existing.txt").display().to_string();
+    }
+    rig.state.confirm_dialog();
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(*checking, None, "a local target resolves synchronously");
+            assert_eq!(error.as_deref(), Some("Target directory does not exist"));
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// The remote-to-remote direction: a folder source and an existing *file*
+/// target, both on the same already-open server - exercises `apply_
+/// transfer_check`/`resolve_remote_destination` rather than `confirm_
+/// remote_source_local_target` (the previous test) or the plain local
+/// `resolve_destination_with` (the existing suite's local-to-remote test).
+#[test]
+fn f41_9_a_remote_folder_onto_an_existing_remote_file_on_the_same_server_still_gives_target_dir_missing(
+) {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "sftp://bob@srv/home/bob/notes.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(*checking, None);
+            assert_eq!(
+                error.as_deref(),
+                Some("Target directory does not exist"),
+                "a single *directory* source against an existing remote \
+                 file must be refused, not silently resolved to overwrite it"
+            );
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// The drop direction: a dropped *folder* (recognised only via a direct
+/// `Path::is_dir()` call, review MAJOR round 2's own fallback - a drop's
+/// source can never be found by a panel-listing lookup) against an
+/// existing remote file must still be refused, exercising the one branch
+/// of `apply_transfer_check`'s "is the single source a directory" logic
+/// the panel-listing-based tests above never reach.
+#[test]
+fn f41_9_dropping_a_folder_onto_an_existing_remote_file_still_gives_target_dir_missing() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+
+    let drop_dir = tempfile::tempdir().expect("tempdir");
+    let dropped_folder = drop_dir.path().to_path_buf();
+    rig._dirs.push(drop_dir);
+
+    rig.state.drop_files(Side::Left, vec![dropped_folder]);
+    match &mut rig.state.dialog {
+        Some(Dialog::Transfer {
+            text,
+            source_remote,
+            ..
+        }) => {
+            assert_eq!(
+                *source_remote, None,
+                "a drop's own sources are always real local paths"
+            );
+            *text = "sftp://bob@srv/home/bob/notes.txt".to_string();
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+    rig.state.confirm_dialog();
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::Transfer {
+            checking: Some(_),
+            ..
+        })
+    ));
+    await_next(&mut rig);
+
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            error, checking, ..
+        }) => {
+            assert_eq!(*checking, None);
+            assert_eq!(
+                error.as_deref(),
+                Some("Target directory does not exist"),
+                "a dropped folder against an existing remote file must \
+                 still be refused"
+            );
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// F41.12/F41.16 end to end, combining two of this task's own review fixes
+/// (B1 and M2) into the one flow a real user retrying after a connection
+/// hiccup would actually hit, rather than only ever separately: a dropped
+/// session right before F7 reaches the server must not panic and must show
+/// a sensible dialog instead (B1) - *and*, once the user retries and the
+/// server is reachable again, that retry must still succeed and refresh
+/// BOTH panels, since they show the same folder (M2).
+#[test]
+fn f7_mkdir_recovers_after_a_reconnect_failure_and_still_refreshes_both_panels() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state
+        .open_typed_path(Side::Right, "sftp://bob:pw@srv")
+        .expect("ok");
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "both panels now show the same remote folder"
+    );
+
+    // Drop the session right before F7 reaches the server (F41.16).
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the failed GoUp never applied"
+    );
+
+    // No session remains - F7's own reconnect attempt is scripted to fail
+    // outright too.
+    rig.connector
+        .script_error(&srv(), Some(ConnectError::Other("refused".to_string())));
+    rig.state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut rig.state.dialog {
+        *text = "x".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_next(&mut rig);
+    assert!(
+        matches!(rig.state.dialog, Some(Dialog::Error { .. })),
+        "the app does not panic, and shows a sensible error dialog instead"
+    );
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the abandoned mkdir attempt leaves the panel exactly where it was"
+    );
+
+    // The user retries, now that the server is reachable again.
+    rig.connector.script_error(&srv(), None);
+    rig.state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut rig.state.dialog {
+        *text = "x".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_next(&mut rig); // the issuing (left) side's own Listed result.
+    assert!(
+        names_of(&rig.state, Side::Left).contains(&"x".to_string()),
+        "the retried mkdir succeeds this time"
+    );
+    assert!(
+        !names_of(&rig.state, Side::Right).contains(&"x".to_string()),
+        "the other panel's own refresh is still pending"
+    );
+
+    await_next(&mut rig); // the other (right) side's own silent refresh.
+    assert!(
+        names_of(&rig.state, Side::Right).contains(&"x".to_string()),
+        "both panels refresh, even after an earlier reconnect failure"
+    );
+}
+
+/// Review BLOCKER B3, probed harder than
+/// `cancelling_during_a_check_then_reopening_a_different_dialog_ignores_
+/// the_late_result` above: the *second* dialog here has its own in-flight
+/// background check too (not a target that resolves synchronously), so
+/// the id-matching guard genuinely has to tell two real in-flight checks
+/// apart, not just "one stale, one with nothing pending at all".
+#[test]
+fn a_stale_checks_late_result_never_touches_a_second_dialogs_own_still_running_check() {
+    let (mut rig, gate_tx) = rig_with_gate();
+
+    // Dialog A: F5 on `a.txt`, target `b.txt` (F41.7, resolves against the
+    // active remote panel - no URL needed to reach the gated `stat`).
+    focus_row(&mut rig.state.left, "a.txt");
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "b.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    let check_a_id = match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            checking: Some(id), ..
+        }) => *id,
+        other => panic!("expected a checking Dialog::Transfer, got {other:?}"),
+    };
+
+    // Esc: dialog A and its own in-flight (gated, genuinely blocked) check
+    // are both abandoned - but the worker thread it already started keeps
+    // running regardless (fire-and-forget), queued on the very same gate
+    // mutex dialog B's own check is about to need too.
+    rig.state.cancel_dialog();
+    assert_eq!(rig.state.dialog, None);
+
+    // Dialog B: F5 on `b.txt`, target `a.txt` - a different source and
+    // target from A's, resolved the same F41.7 way, so it needs its own
+    // background check too.
+    focus_row(&mut rig.state.left, "b.txt");
+    rig.state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
+        *text = "a.txt".to_string();
+    }
+    rig.state.confirm_dialog();
+    let check_b_id = match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            checking: Some(id), ..
+        }) => *id,
+        other => panic!("expected a checking Dialog::Transfer, got {other:?}"),
+    };
+    assert_ne!(check_a_id, check_b_id);
+
+    // One token: A's own blocked `stat` call (already first in line for
+    // the gate) returns, and its late `Checked` result lands - it must
+    // change nothing about dialog B, which is still checking.
+    gate_tx.send(()).expect("send");
+    await_next(&mut rig);
+    match &rig.state.dialog {
+        Some(Dialog::Transfer {
+            checking,
+            error,
+            text,
+            ..
+        }) => {
+            assert_eq!(*checking, Some(check_b_id), "B's own check is untouched");
+            assert_eq!(*error, None);
+            assert_eq!(text, "a.txt");
+        }
+        other => panic!("expected dialog B unchanged, got {other:?}"),
+    }
+    assert!(
+        rig.state.jobs.poll().is_empty() && rig.state.ops.queued.is_empty(),
+        "no job was ever submitted for the abandoned check A"
+    );
+
+    // Dropping the gate (rather than sending one more token) both lets B's
+    // own check finish normally *and* lets the job it then submits run to
+    // completion afterwards - a job forks its own session (`Call::Fork`),
+    // which would otherwise queue behind this same gate too.
+    drop(gate_tx);
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.dialog, None,
+        "B's own, still-current check resolves normally"
+    );
+    // `a.txt` already exists on the fake (`rig_with_gate`'s own fixture),
+    // so copying `b.txt` onto it asks the ordinary F3.8 conflict question
+    // first - this test's own concern is the stale check, not the
+    // conflict prompt, so just answer it and move on.
+    wait_for_job_answering_conflicts(
+        &mut rig.state,
+        ConflictChoice::Overwrite,
+        Duration::from_secs(10),
+    );
+    let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
+    assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
 }

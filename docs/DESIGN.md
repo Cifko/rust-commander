@@ -18199,7 +18199,7 @@ verifier). Each one must be noted and justified in that task's report.
     an earlier run into an 11-hour stuck background task, which had to be killed and restarted) -
     fixed by sending enough spare gate tokens after cancelling. cargo build/test (2028+ lib tests
     plus all integration tests)/clippy/fmt all clean.
-- [ ] T200 (F41): App wiring for F5, F6, F7 and F8 with remote panels (F41.9-F41.12, F41.15's drop
+- [x] T200 (F41): App wiring for F5, F6, F7 and F8 with remote panels (F41.9-F41.12, F41.15's drop
   rule).
   - The URL-aware `transfer_prefill`, the target mapping, `not_open_message`, and
     `Dialog::Transfer.checking` with `RemoteJob::CheckTarget`.
@@ -18221,6 +18221,44 @@ verifier). Each one must be noted and justified in that task's report.
     - a drop on a remote panel (through `handle_drop`) opens the Copy dialog.
   - Needs ux-reviewer APPROVE (the dialog line).
   Deps: T197, T199.
+  - Done: the most iteration-heavy task so far - 4 fix rounds. Round 1 code review found 4
+    BLOCKERs (F7 mkdir after a dropped session hit `unreachable!()` on the UI thread, since
+    `pending_remote_identity` had no `RemoteMkdir` arm - fixed by giving `PendingKind::RemoteMkdir`
+    a `{ parent, attempted }` shape with a proper arm; a drop onto a remote panel treated the
+    dropped local files as already-remote, mis-refusing or silently acting on a same-named remote
+    file instead - fixed via a `Dialog::Transfer.source_remote: Option<RemoteLoc>` field captured
+    at dialog-open time, `None` for drops; a stale check from a cancelled/replaced dialog could
+    land on an unrelated later dialog and silently submit a job - fixed by making `checking` an
+    `Option<u64>` id that must match before a result is applied, plus clearing `transfer_check` in
+    `cancel_dialog`/`replace_dialog`; and remote names re-derived via `Path::file_name()` could be
+    corrupted by a literal backslash or trailing `..` in a Unix filename, risking a wrong-path
+    permanent delete - fixed via `PanelState::target_names()`, which reads entry names directly
+    instead of ever re-parsing a `PathBuf`), 2 MAJORs (a synchronous `RemoteFs::home()` call on the
+    UI thread violating F41.21/F41.23's never-block-the-UI-thread rule - fixed by resolving it on
+    the worker thread via `RemoteJob::CheckTarget`'s existing `resolve_url_path`; F41.12's
+    other-panel refresh missing after a successful mkdir - fixed), and 5 MINORs, all fixed. Round 2
+    re-review found the B4 fix had itself introduced a new MAJOR (a local folder onto an existing
+    remote file was no longer refused, because the directory-check helper only had data for remote
+    sources) - fixed by reverting to the original `single_source_kind` check for local sources with
+    a `sources[0].is_dir()` fallback for drops - plus 2 MINORs (check errors losing the resolved
+    path; confirmation text still able to misname a backslash-containing remote item). Round 3
+    re-review found the MINOR-2 fix had itself introduced a new MAJOR (the `display_file_name`
+    helper split on `/`, but `PanelState::child_path` built remote children with `Path::join`,
+    which inserts `\` on Windows, corrupting every remote file's displayed name in prompts and in
+    `transfer_prefill`'s default target) - fixed by having `child_path` build remote children via
+    `RemoteLoc::shown()` (always `/`) instead of `Path::join`. Round 4 was a clean APPROVE from both
+    the code reviewer and the ux-reviewer (whose own 2 MAJORs on the "Checking the target..." state
+    - lost keyboard focus after a failed check, and a stale error left on screen during a new check
+    - were fixed in round 1 alongside the code review's findings). Independent tester pass added
+    targeted coverage for exactly the bug classes this review cycle kept hitting: backslash/`..`
+    remote names never mis-resolving across delete/copy/prefill; a drop onto a remote panel with a
+    colliding same-named file actually uploading the right bytes after a genuine conflict prompt;
+    all four source/target combinations of the F3.3 directory-vs-file refusal; F7 recovering from a
+    reconnect failure without panicking and still refreshing both panels on retry; two genuinely
+    concurrent checks on two different dialogs never crossing wires; and the "Checking..." state's
+    OK/Enter/field-disable and focus-restoration behavior driven through the real frame pipeline
+    (synthetic click/key events, not just state assertions) - all passed with no new bugs found.
+    cargo build/test (2033+ lib tests plus all integration tests)/clippy/fmt all clean throughout.
 - [ ] T201 (F41): F3, F4 and Enter in remote panels (F41.13, F41.14).
   - `RemoteJob::Download`, `PendingKind::RemoteDownload` with its cancel guard, and
     `start_remote_download`.

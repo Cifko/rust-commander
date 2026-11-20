@@ -1,14 +1,15 @@
-//! The background reads of remote folders (F41.2/F41.7/F41.9, 5.21
-//! "Worker"), task T197. Every request runs on its own thread, so the UI
-//! thread never waits for the network (F41.21) - the `net/worker.rs`
+//! The background reads of remote folders (F41.2/F41.7/F41.9/F41.12, 5.21
+//! "Worker"), tasks T197/T200. Every request runs on its own thread, so the
+//! UI thread never waits for the network (F41.21) - the `net/worker.rs`
 //! pattern, reused here for SFTP/SCP/FTPS instead of SMB shares.
 //!
-//! Only the three jobs T197 needs are here: `Open` (F41.2: connect, or
-//! reuse an already-open session, then read the target folder), `List`
-//! (F41.7: read an already-open session's folder) and `CheckTarget`
-//! (F41.9's background stat of a transfer target - the job/pending
-//! plumbing only; wiring it into the Transfer dialog is T199/T200's job).
-//! `Mkdir`/`Download` (F41.12/F41.13/F41.14) are added by later tasks.
+//! `Open` (F41.2: connect, or reuse an already-open session, then read the
+//! target folder, T197), `List` (F41.7: read an already-open session's
+//! folder, T197), `CheckTarget` (F41.9's background stat of a transfer
+//! target, T197/T200 - see `AppState::begin_transfer_check`'s own doc
+//! comment for why its result travels on a separate channel from the other
+//! three) and `Mkdir` (F41.12, T200) are here. `Download`
+//! (F41.13/F41.14) is a later task's own job.
 
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -37,11 +38,36 @@ pub enum RemoteJob {
     /// server, if any (`AppState::remote_auth_for`), used only if a
     /// reconnect is actually needed.
     List { loc: RemoteLoc, auth: AuthInput },
-    /// F41.9's background stat of a transfer target. Unlike `List`, this
-    /// never opens a host-key/credentials dialog on a reconnect (F41.16: "a
-    /// job never opens a dialog") - a reconnect that would need one instead
-    /// fails with [`RemoteError::NeedsSignIn`], exactly like a transfer job.
-    CheckTarget { loc: RemoteLoc, auth: AuthInput },
+    /// F41.9's background stat of a transfer target. `url_path` is resolved
+    /// against the (open, or lazily reconnected) session's own home folder
+    /// here, on the worker thread (review MAJOR M1) - never synchronously
+    /// on the UI thread, since a `Home`/`HomeRelative` target needs a real
+    /// `RemoteFs::home()` round trip (that trait's own doc comment: every
+    /// call "must never" run on the UI thread). Unlike `List`, a reconnect
+    /// never opens a host-key/credentials dialog (F41.16: "a job never
+    /// opens a dialog") - one that would need one instead fails with
+    /// [`RemoteError::NeedsSignIn`], exactly like a transfer job.
+    CheckTarget {
+        server: ServerKey,
+        url_path: UrlPath,
+        auth: AuthInput,
+    },
+    /// F41.12: creates `name` (split on `/`/`\`, with missing intermediate
+    /// folders) inside `loc`'s folder, then re-lists `loc` itself - F2.7's
+    /// "the panel is read again" is just the ordinary `Listed` outcome,
+    /// with `AppState` having already set the pending's own landing to
+    /// `Focus(<name's first part>)` (F2.2) before this job ever started.
+    /// `auth` is the session credentials remembered for this server, if
+    /// any, used only if a reconnect is actually needed - like `List`
+    /// (not `CheckTarget`), a reconnect that needs a dialog opens one
+    /// (F41.16 only exempts a job that runs on `JobQueue`'s own worker
+    /// thread, which this - a `net_pending`-tracked panel request, not a
+    /// `JobRun` - is not).
+    Mkdir {
+        loc: RemoteLoc,
+        name: String,
+        auth: AuthInput,
+    },
 }
 
 /// What a request finished with.
@@ -59,8 +85,25 @@ pub enum RemoteOutcome {
     /// A session was open (or just opened), but the folder-level operation
     /// failed (F41.8).
     Failed(RemoteError),
-    /// `CheckTarget`'s raw stat result (F41.9).
-    Checked(Result<Option<RemoteMeta>, RemoteError>),
+    /// `CheckTarget`'s result (F41.9, review MAJOR M1/MINOR round 2):
+    /// `server` is always given back so the caller can still build a
+    /// reasonable error message even when `url_path` resolution itself
+    /// failed. `path` is `url_path` resolved to a concrete, absolute path
+    /// (the server's home folder, once learned, for `Home`/`HomeRelative`) -
+    /// `Some` whenever that resolution succeeded, independently of whether
+    /// the `stat` that follows it did, so a failed `stat` on a *known*
+    /// path still reports that path in its own error message
+    /// (`AppState::apply_transfer_check`, review MINOR round 2) rather than
+    /// just the bare server address; `None` only when resolving `url_path`
+    /// itself failed (a `Home`/`HomeRelative` whose `fs.home()` call
+    /// errored), in which case there is no path to show at all. `result`
+    /// is the raw `stat` result once a path was resolved, or that same
+    /// resolution's own error when it wasn't.
+    Checked {
+        server: ServerKey,
+        path: Option<RemotePath>,
+        result: Result<Option<RemoteMeta>, RemoteError>,
+    },
 }
 
 /// What the worker sends back for one request.
@@ -214,64 +257,24 @@ fn open(
     }
 }
 
-/// Whether a reconnect failure for a `List`/`CheckTarget` job should surface
-/// as a dialog-worthy [`RemoteOutcome::OpenFailed`] (`List`, since it backs
-/// a panel navigation, F41.16) or be folded into
-/// [`RemoteError::NeedsSignIn`] instead (`CheckTarget`, which backs the
-/// Transfer dialog's background check - F41.16's "a job never opens a
-/// dialog").
-enum ReconnectDialogPolicy {
-    MayDialog,
-    NeedsSignIn,
-}
-
-/// Does one `List` or `CheckTarget` request. Runs on the worker thread.
-/// `check_only` picks `fs.stat` (`CheckTarget`) over the full
-/// stat-then-list (`List`); `policy` picks what a reconnect failure becomes.
+/// Does one `List` request. Runs on the worker thread. A reconnect failure
+/// is always dialog-worthy (`OpenFailed`) - `List` backs a panel
+/// navigation (F41.16).
 fn list_or_check(
     id: u64,
     side: Side,
     loc: RemoteLoc,
     auth: AuthInput,
     ctx: &WorkerContext,
-    policy: ReconnectDialogPolicy,
-    check_only: bool,
 ) -> RemoteResult {
     let (fs, is_new) = match get_or_connect(&loc.server, &auth, ctx) {
         Ok(pair) => pair,
         Err(e) => {
-            return match policy {
-                ReconnectDialogPolicy::MayDialog => RemoteResult {
-                    id,
-                    side,
-                    session: None,
-                    outcome: RemoteOutcome::OpenFailed(e),
-                },
-                // MINOR m3 (code review round 1): only a sign-in-shaped
-                // failure becomes `NeedsSignIn` (F41.14's exact per-file
-                // text, "the server needs you to sign in again" - true for
-                // a host key or credentials problem, never for the server
-                // simply being unreachable). Anything else keeps its own
-                // reason, via the same `connect_error_message` text F41.8's
-                // plain Error dialog would have shown for a `List`/`Open`
-                // pending's identical failure.
-                ReconnectDialogPolicy::NeedsSignIn => {
-                    let error = match e {
-                        ConnectError::HostKeyUnknown(_)
-                        | ConnectError::HostKeyChanged { .. }
-                        | ConnectError::NeedsCredentials
-                        | ConnectError::AuthFailed => RemoteError::NeedsSignIn,
-                        other => {
-                            RemoteError::ConnectionLost(connect_error_message(&other, &loc.server))
-                        }
-                    };
-                    RemoteResult {
-                        id,
-                        side,
-                        session: None,
-                        outcome: RemoteOutcome::Checked(Err(error)),
-                    }
-                }
+            return RemoteResult {
+                id,
+                side,
+                session: None,
+                outcome: RemoteOutcome::OpenFailed(e),
             };
         }
     };
@@ -280,23 +283,156 @@ fn list_or_check(
     } else {
         None
     };
-    if check_only {
-        let outcome = match fs.stat(&loc.path) {
-            Ok(meta) => RemoteOutcome::Checked(Ok(meta)),
-            Err(e) => {
-                if matches!(e, RemoteError::ConnectionLost(_)) {
-                    ctx.sessions.drop_session(&loc.server);
-                }
-                RemoteOutcome::Checked(Err(e))
+    let outcome = match resolve_listing(fs.as_ref(), &loc.path) {
+        Ok(listing) => RemoteOutcome::Listed { loc, listing },
+        Err(e) => {
+            if matches!(e, RemoteError::ConnectionLost(_)) {
+                ctx.sessions.drop_session(&loc.server);
             }
-        };
+            RemoteOutcome::Failed(e)
+        }
+    };
+    RemoteResult {
+        id,
+        side,
+        session,
+        outcome,
+    }
+}
+
+/// Does one `CheckTarget` request (F41.9, review MAJOR M1). Runs on the
+/// worker thread: resolves `url_path` against the open (or lazily
+/// reconnected) session first - a real `fs.home()` round trip for
+/// `Home`/`HomeRelative`, never run on the UI thread - then `stat`s the
+/// resolved path. A reconnect failure never opens a dialog (F41.16: "a job
+/// never opens a dialog"): only a sign-in-shaped one becomes
+/// [`RemoteError::NeedsSignIn`] (F41.14's exact per-file text); anything
+/// else keeps its own reason via [`connect_error_message`], the same text
+/// F41.8's plain Error dialog would show for a `List`/`Open` pending's
+/// identical failure.
+fn check_target(
+    id: u64,
+    side: Side,
+    server: ServerKey,
+    url_path: UrlPath,
+    auth: AuthInput,
+    ctx: &WorkerContext,
+) -> RemoteResult {
+    let (fs, is_new) = match get_or_connect(&server, &auth, ctx) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let error = match e {
+                ConnectError::HostKeyUnknown(_)
+                | ConnectError::HostKeyChanged { .. }
+                | ConnectError::NeedsCredentials
+                | ConnectError::AuthFailed => RemoteError::NeedsSignIn,
+                other => RemoteError::ConnectionLost(connect_error_message(&other, &server)),
+            };
+            return RemoteResult {
+                id,
+                side,
+                session: None,
+                outcome: RemoteOutcome::Checked {
+                    server,
+                    path: None,
+                    result: Err(error),
+                },
+            };
+        }
+    };
+    let session = if is_new {
+        Some((server.clone(), fs.clone()))
+    } else {
+        None
+    };
+    // Review MINOR (round 2): `path` is reported back whenever resolving
+    // `url_path` itself succeeded, even if the `stat` that follows it then
+    // fails - so the caller's own error message can still name the exact
+    // path that was being checked, not just the bare server address.
+    let (path, result) = match resolve_url_path(fs.as_ref(), &url_path) {
+        Ok(path) => {
+            let result = fs.stat(&path);
+            (Some(path), result)
+        }
+        Err(e) => (None, Err(e)),
+    };
+    if let Err(e) = &result {
+        if matches!(e, RemoteError::ConnectionLost(_)) {
+            ctx.sessions.drop_session(&server);
+        }
+    }
+    RemoteResult {
+        id,
+        side,
+        session,
+        outcome: RemoteOutcome::Checked {
+            server,
+            path,
+            result,
+        },
+    }
+}
+
+/// Does one `Mkdir` request (F41.12). Runs on the worker thread: creates
+/// `name`'s parts (split on `/`/`\`) one by one under `loc.path`, tolerating
+/// `RemoteError::Exists` for every part except the last (an already-there
+/// intermediate folder is fine; an already-there *last* part is the F2.6
+/// "already exists" failure), then re-lists `loc` itself so the caller's own
+/// `Listed` handling (`AppState::apply_remote_result`) refreshes the panel
+/// exactly as any other successful `List` would (F2.2/F2.7).
+fn mkdir(
+    id: u64,
+    side: Side,
+    loc: RemoteLoc,
+    name: String,
+    auth: AuthInput,
+    ctx: &WorkerContext,
+) -> RemoteResult {
+    let (fs, is_new) = match get_or_connect(&loc.server, &auth, ctx) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return RemoteResult {
+                id,
+                side,
+                session: None,
+                outcome: RemoteOutcome::OpenFailed(e),
+            }
+        }
+    };
+    let session = if is_new {
+        Some((loc.server.clone(), fs.clone()))
+    } else {
+        None
+    };
+
+    let normalized = name.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    let mut path = loc.path.clone();
+    let mut failed: Option<RemoteError> = None;
+    for (index, part) in parts.iter().enumerate() {
+        path = path.child(part);
+        let is_last = index + 1 == parts.len();
+        match fs.mkdir(&path) {
+            Ok(()) => {}
+            Err(RemoteError::Exists) if !is_last => {}
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = failed {
+        if matches!(e, RemoteError::ConnectionLost(_)) {
+            ctx.sessions.drop_session(&loc.server);
+        }
         return RemoteResult {
             id,
             side,
             session,
-            outcome,
+            outcome: RemoteOutcome::Failed(e),
         };
     }
+
     let outcome = match resolve_listing(fs.as_ref(), &loc.path) {
         Ok(listing) => RemoteOutcome::Listed { loc, listing },
         Err(e) => {
@@ -322,31 +458,20 @@ fn run(id: u64, side: Side, job: RemoteJob, ctx: &WorkerContext) -> RemoteResult
             server,
             auth,
         } => open(id, side, url_path, server, auth, ctx),
-        RemoteJob::List { loc, auth } => list_or_check(
-            id,
-            side,
-            loc,
+        RemoteJob::List { loc, auth } => list_or_check(id, side, loc, auth, ctx),
+        RemoteJob::CheckTarget {
+            server,
+            url_path,
             auth,
-            ctx,
-            ReconnectDialogPolicy::MayDialog,
-            false,
-        ),
-        RemoteJob::CheckTarget { loc, auth } => list_or_check(
-            id,
-            side,
-            loc,
-            auth,
-            ctx,
-            ReconnectDialogPolicy::NeedsSignIn,
-            true,
-        ),
+        } => check_target(id, side, server, url_path, auth, ctx),
+        RemoteJob::Mkdir { loc, name, auth } => mkdir(id, side, loc, name, auth, ctx),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::net::Credentials;
@@ -540,24 +665,87 @@ mod tests {
         let sessions = Arc::new(Sessions::new());
         sessions.insert(server_key("srv", "bob"), local_fs as Arc<dyn RemoteFs>);
 
-        let loc = RemoteLoc {
-            server: server_key("srv", "bob"),
-            path: RemotePath::root().child("docs"),
-        };
         let result = run(
             1,
             Side::Left,
             RemoteJob::CheckTarget {
-                loc,
+                server: server_key("srv", "bob"),
+                url_path: UrlPath::Absolute(RemotePath::root().child("docs")),
                 auth: AuthInput::None,
             },
             &ctx(&sessions, &connector),
         );
 
-        let RemoteOutcome::Checked(Ok(Some(meta))) = result.outcome else {
-            panic!("expected Checked(Ok(Some(_)))");
+        let RemoteOutcome::Checked { path, result, .. } = result.outcome else {
+            panic!("expected Checked");
         };
-        assert_eq!(meta.kind, RemoteKind::Dir);
+        assert_eq!(path, Some(RemotePath::root().child("docs")));
+        let meta = result.expect("Ok");
+        assert_eq!(meta.expect("Some").kind, RemoteKind::Dir);
+    }
+
+    /// Review MINOR (round 2): a `stat` failure on an already-resolved
+    /// path still reports that path back - `AppState::apply_transfer_check`
+    /// uses it to name the exact path in its own error message, rather
+    /// than falling back to the bare server address.
+    #[test]
+    fn check_target_reports_the_resolved_path_even_when_stat_itself_fails() {
+        let (_root, local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        sessions.insert(
+            server_key("srv", "bob"),
+            local_fs.clone() as Arc<dyn RemoteFs>,
+        );
+        local_fs.fail(
+            Call::Stat(RemotePath::root().child("docs")),
+            RemoteError::PermissionDenied("denied".to_string()),
+        );
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::CheckTarget {
+                server: server_key("srv", "bob"),
+                url_path: UrlPath::Absolute(RemotePath::root().child("docs")),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        let RemoteOutcome::Checked { path, result, .. } = result.outcome else {
+            panic!("expected Checked");
+        };
+        assert_eq!(path, Some(RemotePath::root().child("docs")));
+        assert!(matches!(result, Err(RemoteError::PermissionDenied(_))));
+    }
+
+    /// Review MAJOR M1: a `Home`/`HomeRelative` target is resolved against
+    /// the open session's own `fs.home()` right here, on the worker thread -
+    /// never synchronously by the caller.
+    #[test]
+    fn check_target_resolves_a_home_relative_url_path_against_the_session() {
+        let (_root, local_fs, connector) = setup();
+        local_fs.set_home(RemotePath::root());
+        let sessions = Arc::new(Sessions::new());
+        sessions.insert(server_key("srv", "bob"), local_fs as Arc<dyn RemoteFs>);
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::CheckTarget {
+                server: server_key("srv", "bob"),
+                url_path: UrlPath::HomeRelative(vec!["docs".to_string()]),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        let RemoteOutcome::Checked { path, result, .. } = result.outcome else {
+            panic!("expected Checked");
+        };
+        assert_eq!(path, Some(RemotePath::root().child("docs")));
+        let meta = result.expect("Ok");
+        assert_eq!(meta.expect("Some").kind, RemoteKind::Dir);
     }
 
     #[test]
@@ -574,24 +762,21 @@ mod tests {
         // No open session, and no auth given - a `List`/`Open` job would
         // get `ConnectError::NeedsCredentials` and surface a dialog;
         // `CheckTarget` must not.
-        let loc = RemoteLoc {
-            server: server_key("srv", "bob"),
-            path: RemotePath::root(),
-        };
         let result = run(
             1,
             Side::Left,
             RemoteJob::CheckTarget {
-                loc,
+                server: server_key("srv", "bob"),
+                url_path: UrlPath::Absolute(RemotePath::root()),
                 auth: AuthInput::None,
             },
             &ctx(&sessions, &connector),
         );
 
-        assert!(matches!(
-            result.outcome,
-            RemoteOutcome::Checked(Err(RemoteError::NeedsSignIn))
-        ));
+        let RemoteOutcome::Checked { result, .. } = result.outcome else {
+            panic!("expected Checked");
+        };
+        assert!(matches!(result, Err(RemoteError::NeedsSignIn)));
     }
 
     #[test]
@@ -651,6 +836,17 @@ mod tests {
             .expect("result within 5s");
         assert_eq!(result.id, 1);
         assert!(matches!(result.outcome, RemoteOutcome::Listed { .. }));
-        assert!(repainted.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Review round 3 (pre-existing test-only race, T197): `spawn`
+        // sends the result *before* calling `repaint` (correct production
+        // order - the UI must never pick up a result before it is fully
+        // in the channel), so `recv_timeout` returning is no guarantee
+        // `repaint` has run yet under load. Poll briefly instead of
+        // asserting immediately.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !repainted.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "repaint was never called");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

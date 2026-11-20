@@ -43,17 +43,21 @@ use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
 use crate::ops::{
     is_same_or_within, normalize_lexically, resolve_destination, resolve_destination_with,
-    validate, Destination, OpKind,
+    validate, Destination, OpError, OpKind,
 };
 use crate::panel::{Landing, PanelState};
+use crate::remote::transfer::{
+    copy_job as remote_copy_job, delete_job as remote_delete_job, move_job as remote_move_job,
+    EndpointRef, TransferDest,
+};
 use crate::remote::worker::{
     self as remote_worker, RemoteJob, RemoteOutcome, RemoteResult, WorkerContext,
 };
 use crate::remote::{
     connect_error_message, folder_error_message as remote_folder_error_message, looks_like_url,
-    parse_url, redact_urls, resolve_typed, to_entries, AuthInput, ConnectError, Endpoint,
-    HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector, RemoteLoc, RemotePath, RemoteUrl,
-    ServerKey, Sessions, Typed, UrlPath,
+    not_open_message, parse_url, redact_urls, resolve_typed, to_entries, AuthInput, ConnectError,
+    Endpoint, HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector, RemoteError, RemoteKind,
+    RemoteLoc, RemoteMeta, RemotePath, RemoteUrl, ServerKey, Sessions, Typed, UrlPath,
 };
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
@@ -104,8 +108,36 @@ pub enum Dialog {
     Transfer {
         kind: OpKind,
         sources: Vec<PathBuf>,
+        /// F41.9/T200 (review BLOCKER B2): the active panel's remote
+        /// location, captured once when the dialog opened
+        /// (`Command::Copy`/`Command::Move`) - `None` for a local/share
+        /// active panel. A drop (`AppState::drop_files`) always sets this
+        /// `None` too, even when it dropped onto a remote panel, since
+        /// F39's dragged files are always real local paths (F41.15: rows
+        /// inside a remote panel are never draggable, so a remote panel is
+        /// never where `sources` themselves came from). `confirm_dialog`/
+        /// `apply_transfer_check`/`confirm_remote_source_local_target` read
+        /// this - never `self.active_panel().remote` - to decide whether
+        /// `sources` are themselves remote, so a drop's local sources are
+        /// never mistaken for already being on whatever server the drop
+        /// landed on.
+        source_remote: Option<RemoteLoc>,
         text: String,
         error: Option<String>,
+        /// F41.9/T200 (review BLOCKER B3): `Some(id)` while a background
+        /// `RemoteJob::CheckTarget` with that exact id
+        /// (`TransferCheck::pending`'s own `id`) is in flight for *this*
+        /// dialog - `None` otherwise. `AppState::apply_transfer_check` and
+        /// `poll_transfer_check`'s timeout branch both check this id
+        /// matches before touching the dialog at all, and
+        /// `AppState::cancel_dialog`/`replace_dialog` both clear
+        /// `self.transfer_check` outright - together, a check outlived by
+        /// a cancelled-then-reopened (or replaced) dialog can never land on
+        /// the wrong one. `ui/dialogs.rs` shows `Checking the target...`
+        /// and disables both OK and the text field while this is `Some` -
+        /// the same "OK disabled" rule every other field-gated dialog
+        /// already follows for `confirm_dialog`.
+        checking: Option<u64>,
     },
     /// F5.1's Yes/No/Cancel delete confirmation (T20): `sources` are the
     /// operation's targets (F1.13), fixed for the life of the dialog and
@@ -232,14 +264,18 @@ impl std::fmt::Debug for Dialog {
             Dialog::Transfer {
                 kind,
                 sources,
+                source_remote,
                 text,
                 error,
+                checking,
             } => f
                 .debug_struct("Transfer")
                 .field("kind", kind)
                 .field("sources", sources)
+                .field("source_remote", source_remote)
                 .field("text", text)
                 .field("error", error)
+                .field("checking", checking)
                 .finish(),
             Dialog::ConfirmDelete {
                 sources,
@@ -1377,11 +1413,29 @@ pub struct AppState {
     /// Where the remote worker thread sends its results (F41, 5.21
     /// "Worker", task T197): a third channel, on the same shared
     /// `net_pending`/`net_next_id` slot and id sequence as `net_tx`/`archive_tx`
-    /// above - a `PendingKind::RemoteOpen`/`RemoteList`/`RemoteCheck`
-    /// request lives in that same array, `poll_net` just also drains this
-    /// channel for it.
+    /// above - a `PendingKind::RemoteOpen`/`RemoteList` request lives in
+    /// that same array, `poll_net` just also drains this channel for it.
+    /// `RemoteCheck` (F41.9) does not: see `remote_check_tx`/`transfer_check`
+    /// below.
     remote_tx: Sender<RemoteResult>,
     remote_rx: Receiver<RemoteResult>,
+    /// Where the Transfer dialog's own `RemoteJob::CheckTarget` (F41.9,
+    /// T200) sends its result - a *separate* channel from `remote_tx`/
+    /// `remote_rx` above, kept apart on purpose: `poll_transfer_check`
+    /// drains this one unconditionally, even while a dialog (`Dialog::
+    /// Transfer` itself, typically) is open, and a shared channel would mean
+    /// doing so could also pop an unrelated `RemoteOpen`/`RemoteList`
+    /// result that must stay queued until the dialog actually closes
+    /// (F23.9). `transfer_check` is the matching dedicated pending slot,
+    /// `net_pending`'s own parallel for this one request kind.
+    remote_check_tx: Sender<RemoteResult>,
+    remote_check_rx: Receiver<RemoteResult>,
+    /// The Transfer dialog's own in-flight background check (F41.9), if
+    /// any. `AppState::begin_transfer_check` sets it, and
+    /// `poll_transfer_check` clears it once the result lands or it times
+    /// out. Deliberately not part of `net_pending` (see `remote_check_tx`
+    /// above).
+    transfer_check: Option<TransferCheck>,
     /// F41, Q218/Q219: connects to SFTP/SCP/FTPS servers for the background
     /// reads (5.21 "Test seam"). `new`/`new_with_repaint` install a
     /// `NoRemoteConnector` that refuses every server, so a test can never
@@ -1471,15 +1525,36 @@ enum PendingKind {
     /// session's folder (`AppState::navigate_remote`). The resolved
     /// location, for F41.3's display text and F41.8's error texts.
     RemoteList(RemoteLoc),
-    /// F41.9's background stat of a transfer target (task T197 adds only
-    /// the job/pending plumbing and `AppState::start_remote_check`; wiring
-    /// it up to `Dialog::Transfer`'s `Checking the target...` step is
-    /// T199/T200's job). Always a silent entry (`Landing::Keep`): there is
-    /// no panel status text for this, and - until a later task gives it
-    /// somewhere else to go - a timeout or failure here is dropped rather
-    /// than shown as a generic Error dialog, matching F41.16's "a job never
-    /// opens a dialog" rule this job already follows in `remote/worker.rs`.
-    RemoteCheck(RemoteLoc),
+    /// F41.9's background stat of a transfer target. `url_path` is resolved
+    /// against `server`'s session on the worker thread itself (review
+    /// MAJOR M1) - never here, so this never carries an already-resolved
+    /// `RemotePath` the way `RemoteList`/`RemoteOpen` do. Always a silent
+    /// entry (`Landing::Keep`): there is no panel status text for this.
+    /// Unlike every other variant here, a `PendingNav` holding this never
+    /// lives in `net_pending` (T200 fix, see [`TransferCheck`]/
+    /// `AppState::begin_transfer_check`) - it lives in `AppState::
+    /// transfer_check` instead, so starting one can never cancel a
+    /// navigation already pending on the issuing side, and `poll_net`'s own
+    /// draining of it is never blocked by an open dialog either.
+    RemoteCheck {
+        server: ServerKey,
+        url_path: UrlPath,
+    },
+    /// F41.12 (task T200): creating a folder inside `parent`. `attempted` is
+    /// the full attempted path (`parent`'s own folder plus every part of
+    /// the typed name, already joined), kept for
+    /// [`remote_mkdir_error_message`]'s own texts on failure. `parent` is
+    /// kept separately (review BLOCKER B1) so a connect/reconnect failure
+    /// (`RemoteOutcome::OpenFailed`) can still reopen the right
+    /// HostKey/Credentials dialog and, on Trust/OK, land back in `parent`
+    /// via the ordinary `open_url` flow - exactly as a `RemoteList`'s own
+    /// `OpenFailed` already does - rather than `pending_remote_identity`
+    /// having nothing to build a `RemoteUrl` from at all. Exempt from the
+    /// F23.9 timeout (Q233), like `RemoteDownload` will be.
+    RemoteMkdir {
+        parent: RemoteLoc,
+        attempted: RemoteLoc,
+    },
 }
 
 impl PendingKind {
@@ -1493,7 +1568,8 @@ impl PendingKind {
             PendingKind::Shares(server) => server,
             PendingKind::RemoteOpen { server, .. } => &server.host_shown,
             PendingKind::RemoteList(loc) => &loc.server.host_shown,
-            PendingKind::RemoteCheck(loc) => &loc.server.host_shown,
+            PendingKind::RemoteCheck { server, .. } => &server.host_shown,
+            PendingKind::RemoteMkdir { parent, .. } => &parent.server.host_shown,
             // Never actually reached: an `Archive`/`Unpack` pending is
             // excluded from the F23.9 timeout loop (the only caller that is
             // not itself guarded by `pending.creds.is_some()`, which is
@@ -1601,6 +1677,20 @@ impl PendingNav {
     fn silent(&self) -> bool {
         self.landing == Landing::Keep
     }
+}
+
+/// `AppState::transfer_check`'s own entry (F41.9, T200): `pending.kind` is
+/// always `PendingKind::RemoteCheck(loc)`, the already-resolved target
+/// `loc` just stat-ed. `ends_with_sep` is `Dialog::Transfer`'s mapped-text
+/// fact (5.9's trailing-separator rule) at the moment the check started -
+/// kept here (rather than added to `Dialog::Transfer` itself) because the
+/// dialog's own `text` field is frozen (read-only, `ui/dialogs.rs`) while
+/// `checking` is set, so there is nothing for it to go stale against; this
+/// is simply the one fact about the already-mapped target that isn't a
+/// `RemotePath`/`RemoteLoc` itself and so doesn't already live on `pending`.
+struct TransferCheck {
+    pending: PendingNav,
+    ends_with_sep: bool,
 }
 
 /// The index of `side`'s pending read in `AppState::net_pending`.
@@ -1853,9 +1943,19 @@ fn pending_remote_identity(kind: &PendingKind) -> (ServerKey, UrlPath) {
     match kind {
         PendingKind::RemoteOpen { server, url_path } => (server.clone(), url_path.clone()),
         PendingKind::RemoteList(loc) => (loc.server.clone(), UrlPath::Absolute(loc.path.clone())),
+        // Review BLOCKER B1: a `Mkdir` request's own connect/reconnect
+        // failure reopens the HostKey/Credentials dialog exactly like a
+        // `RemoteList`'s does, landing back in `parent` (the folder the
+        // mkdir was attempted in) rather than the not-yet-created
+        // `attempted` path - the mkdir itself is simply abandoned; the user
+        // can press F7 again once reconnected.
+        PendingKind::RemoteMkdir { parent, .. } => (
+            parent.server.clone(),
+            UrlPath::Absolute(parent.path.clone()),
+        ),
         _ => unreachable!(
-            "OpenFailed only ever arrives for a RemoteOpen/RemoteList pending (CheckTarget maps \
-a reconnect failure to Checked(Err(NeedsSignIn)) in remote/worker.rs instead)"
+            "OpenFailed only ever arrives for a RemoteOpen/RemoteList/RemoteMkdir pending \
+(CheckTarget maps a reconnect failure to Checked(Err(NeedsSignIn)) in remote/worker.rs instead)"
         ),
     }
 }
@@ -1944,6 +2044,7 @@ impl AppState {
         let (net_tx, net_rx) = mpsc::channel();
         let (archive_tx, archive_rx) = mpsc::channel();
         let (remote_tx, remote_rx) = mpsc::channel();
+        let (remote_check_tx, remote_check_rx) = mpsc::channel();
         let job_repaint = repaint.clone();
         Self {
             left,
@@ -2004,6 +2105,9 @@ impl AppState {
             archive_rx,
             remote_tx,
             remote_rx,
+            remote_check_tx,
+            remote_check_rx,
+            transfer_check: None,
             remote_connector: Arc::new(NoRemoteConnector),
             known_hosts: KnownHosts::default(),
             sessions: Arc::new(Sessions::new()),
@@ -2275,11 +2379,14 @@ impl AppState {
                         let single_kind = single_source_kind(self.active_panel(), &sources);
                         let other_display = self.display_path(&self.inactive_panel().path);
                         let text = transfer_prefill(&other_display, &sources, single_kind);
+                        let source_remote = self.active_panel().remote.clone();
                         self.replace_dialog(Dialog::Transfer {
                             kind: OpKind::Copy,
                             sources,
+                            source_remote,
                             text,
                             error: None,
+                            checking: None,
                         });
                     }
                 }
@@ -2309,11 +2416,14 @@ impl AppState {
                         let single_kind = single_source_kind(self.active_panel(), &sources);
                         let other_display = self.display_path(&self.inactive_panel().path);
                         let text = transfer_prefill(&other_display, &sources, single_kind);
+                        let source_remote = self.active_panel().remote.clone();
                         self.replace_dialog(Dialog::Transfer {
                             kind: OpKind::Move,
                             sources,
+                            source_remote,
                             text,
                             error: None,
+                            checking: None,
                         });
                     }
                 }
@@ -2336,7 +2446,10 @@ impl AppState {
                 let sources = panel.targets();
                 if !sources.is_empty() {
                     let is_directory = single_source_kind(panel, &sources) == Some(EntryKind::Dir);
-                    let permanent = self.mounts.is_network(&panel.path);
+                    // F41.11 (T200): a remote panel has no Recycle Bin
+                    // either, exactly like a network share (F23.7's
+                    // `permanent`, Q89's parallel for F41).
+                    let permanent = self.mounts.is_network(&panel.path) || panel.remote.is_some();
                     let message = if permanent {
                         confirm_permanent_delete_message(&sources, is_directory)
                     } else {
@@ -3363,11 +3476,20 @@ impl AppState {
             DropPlan::Ignore => {}
             DropPlan::Error(message) => self.show_error(message),
             DropPlan::Copy { sources, text } => {
+                // Review BLOCKER B2: `sources` here are the dropped paths -
+                // always real, local/external paths (F39), never rows read
+                // out of the panel that was dropped on - so `source_remote`
+                // is always `None`, even when `side` itself is remote (the
+                // drop's *target*, handled entirely through `text`/
+                // `map_transfer_target_remote_aware` below, same as any
+                // other remote target).
                 self.replace_dialog(Dialog::Transfer {
                     kind: OpKind::Copy,
                     sources,
+                    source_remote: None,
                     text,
                     error: None,
+                    checking: None,
                 });
             }
         }
@@ -4002,23 +4124,134 @@ impl AppState {
         Some((parent, landing))
     }
 
-    /// F41.9's background stat of a transfer target - the job/pending
-    /// plumbing this task adds; wiring it up to `Dialog::Transfer`'s
-    /// `Checking the target...` step is T199/T200's own job. `pub` so this
-    /// task's own tests (`tests/remote.rs`) can drive it directly, the same
-    /// way `start_open`/`start_share_list` are `pub` for `tests/app.rs`.
+    /// F41.9's background stat of a transfer target. `pub` so this task's
+    /// own tests (`tests/remote.rs`) can drive it directly, the same way
+    /// `start_open`/`start_share_list` are `pub` for `tests/app.rs`; the real
+    /// `Dialog::Transfer` caller goes through [`AppState::begin_transfer_check`]
+    /// instead, which also records the mapped text's trailing-separator fact
+    /// (`ends_with_sep`) that only `Dialog::Transfer`'s own resolution step
+    /// needs.
+    ///
+    /// T200 fix (DESIGN.md's own T197 note): unlike every other background
+    /// read, this lives in its own dedicated `transfer_check` slot and its
+    /// own dedicated `remote_check_tx`/`remote_check_rx` channel - never
+    /// `net_pending`/`remote_tx`/`remote_rx` - so starting a check can never
+    /// silently cancel a navigation already pending on the issuing side, and
+    /// `poll_net`'s own draining of it (`poll_transfer_check`) never has to
+    /// wait for "no dialog open" the way every other kind of background read
+    /// still does (F23.9) - a check started from the already-open Transfer
+    /// dialog would otherwise never be drained or time out at all.
     pub fn start_remote_check(&mut self, side: Side, loc: RemoteLoc) {
-        self.net_pending[net_slot(side)] = None;
-        let auth = self.remote_auth_for(&loc.server);
+        self.begin_transfer_check(side, loc.server, UrlPath::Absolute(loc.path), false);
+    }
+
+    /// The real work behind [`AppState::start_remote_check`] above, shared
+    /// with `confirm_dialog`'s `Dialog::Transfer` step: starts
+    /// `RemoteJob::CheckTarget` for `server`/`url_path` in
+    /// `self.transfer_check`, replacing whatever check (if any) was already
+    /// running there - there is only ever one Transfer dialog open at a
+    /// time, so only one check is ever meaningfully in flight. `url_path` is
+    /// resolved against the session on the worker thread itself (review
+    /// MAJOR M1), never here. `ends_with_sep` is [`Dialog::Transfer`]'s own
+    /// mapped-text fact (5.9's trailing-separator rule), needed once the
+    /// check's result lands (`AppState::apply_transfer_check`) - `false` for
+    /// every caller other than `confirm_dialog`'s own, which has no such
+    /// field to report. Returns the check's own id, for the caller to store
+    /// on `Dialog::Transfer::checking` (review BLOCKER B3).
+    fn begin_transfer_check(
+        &mut self,
+        side: Side,
+        server: ServerKey,
+        url_path: UrlPath,
+        ends_with_sep: bool,
+    ) -> u64 {
+        let auth = self.remote_auth_for(&server);
+        let shown = server.address_with_user();
         let mut pending = PendingNav::new(
-            PendingKind::RemoteCheck(loc.clone()),
-            loc.shown(),
+            PendingKind::RemoteCheck {
+                server: server.clone(),
+                url_path: url_path.clone(),
+            },
+            shown,
             Landing::Keep,
             None,
             String::new(),
         );
         pending.creds = auth_creds(&auth);
-        self.start_remote_read(side, RemoteJob::CheckTarget { loc, auth }, pending);
+        let id = self.net_next_id;
+        self.net_next_id += 1;
+        pending.id = id;
+        pending.started = Instant::now();
+        self.transfer_check = Some(TransferCheck {
+            pending,
+            ends_with_sep,
+        });
+        let ctx = WorkerContext {
+            sessions: self.sessions.clone(),
+            connector: self.remote_connector.clone(),
+            trust: self.known_hosts.clone(),
+        };
+        remote_worker::spawn(
+            id,
+            side,
+            RemoteJob::CheckTarget {
+                server,
+                url_path,
+                auth,
+            },
+            ctx,
+            self.remote_check_tx.clone(),
+            self.repaint.clone(),
+        );
+        id
+    }
+
+    /// 5.21 "open_url" step 1: the `ServerKey` `open_url` and `Dialog::
+    /// Transfer`'s own URL-text mapping (F41.9, T200) both build the same
+    /// way - the URL's own user, else this session's remembered user for
+    /// that `Endpoint`, else an empty placeholder (never by itself a reason
+    /// to ask - see `open_url`'s own doc comment).
+    fn server_key_for_url(&self, url: &RemoteUrl) -> ServerKey {
+        let host = url.host.to_ascii_lowercase();
+        let port = url.port.unwrap_or_else(|| url.scheme.default_port());
+        let endpoint = Endpoint {
+            scheme: url.scheme,
+            host: host.clone(),
+            port,
+        };
+        let user = url
+            .user
+            .clone()
+            .or_else(|| {
+                self.remote_credentials
+                    .get(&endpoint)
+                    .map(|c| c.user.clone())
+            })
+            .unwrap_or_default();
+        ServerKey {
+            scheme: url.scheme,
+            user,
+            host,
+            host_shown: url.host.clone(),
+            port,
+        }
+    }
+
+    /// Review MINOR 2: the message for a missing session (`Sessions::get`
+    /// returned `None`) at a point that would otherwise just show
+    /// [`not_open_message`] - that text's "open it in a panel first" is
+    /// actively wrong when a panel already shows `server` right now (its
+    /// session was simply dropped, F41.16, and would reconnect lazily on
+    /// the next navigation), so this gives
+    /// [`remote_session_lost_message`] instead whenever that's the case.
+    fn missing_session_message(&self, server: &ServerKey) -> String {
+        let shown_by_a_panel = self.left.remote.as_ref().map(|loc| &loc.server) == Some(server)
+            || self.right.remote.as_ref().map(|loc| &loc.server) == Some(server);
+        if shown_by_a_panel {
+            remote_session_lost_message(server)
+        } else {
+            not_open_message(server)
+        }
     }
 
     /// F41.2 (`open_typed_path`'s step 0): opens `url`, the parsed F41.1
@@ -4048,30 +4281,7 @@ impl AppState {
     /// to the server first" - but only when a user *is* already known; with
     /// none at all, the job still starts (see above).
     pub fn open_url(&mut self, side: Side, url: RemoteUrl) {
-        let host = url.host.to_ascii_lowercase();
-        let port = url.port.unwrap_or_else(|| url.scheme.default_port());
-        let endpoint = Endpoint {
-            scheme: url.scheme,
-            host: host.clone(),
-            port,
-        };
-
-        let user = url
-            .user
-            .clone()
-            .or_else(|| {
-                self.remote_credentials
-                    .get(&endpoint)
-                    .map(|c| c.user.clone())
-            })
-            .unwrap_or_default();
-        let server = ServerKey {
-            scheme: url.scheme,
-            user,
-            host,
-            host_shown: url.host.clone(),
-            port,
-        };
+        let server = self.server_key_for_url(&url);
 
         if self.sessions.is_open(&server) {
             match &url.path {
@@ -4096,6 +4306,11 @@ impl AppState {
             return;
         }
 
+        let endpoint = Endpoint {
+            scheme: server.scheme,
+            host: server.host.clone(),
+            port: server.port,
+        };
         let auth = url
             .password
             .clone()
@@ -4174,6 +4389,7 @@ impl AppState {
                     self.remote_credentials.insert(endpoint, creds.clone());
                 }
                 let entries = to_entries(listing.entries, !loc.path.is_root());
+                let is_mkdir = matches!(pending.kind, PendingKind::RemoteMkdir { .. });
                 let panel = self.panel_mut(side);
                 panel.floor = None;
                 panel.archive = None;
@@ -4181,6 +4397,19 @@ impl AppState {
                 panel.apply_listing(PathBuf::from(loc.shown()), entries, pending.landing);
                 if let Some(name) = &pending.focus {
                     panel.focus_name(name);
+                }
+                // F41.12/F2.7 (review MAJOR M2): a successful Mkdir also
+                // refreshes the other panel, mirroring the local
+                // `Dialog::MkDir` arm's own "both panels refresh" rule - but
+                // only when it actually shows this same remote folder.
+                if is_mkdir {
+                    let other_side = match side {
+                        Side::Left => Side::Right,
+                        Side::Right => Side::Left,
+                    };
+                    if self.side_panel(other_side).remote.as_ref() == Some(&loc) {
+                        let _ = self.refresh_side(other_side, None);
+                    }
                 }
             }
             RemoteOutcome::OpenFailed(err) => {
@@ -4227,14 +4456,324 @@ impl AppState {
                 if pending.silent() {
                     return;
                 }
-                self.show_error(remote_folder_error_message(&err, &pending.shown));
+                // F41.12 (T200): a `RemoteMkdir` pending's failure gets its
+                // own wording (`remote_mkdir_error_message`), not the
+                // generic F41.8 folder-read text.
+                if let PendingKind::RemoteMkdir { attempted, .. } = &pending.kind {
+                    self.show_error(remote_mkdir_error_message(&err, attempted));
+                } else {
+                    self.show_error(remote_folder_error_message(&err, &pending.shown));
+                }
             }
-            RemoteOutcome::Checked(_) => {
-                // T199/T200 wires this into `Dialog::Transfer`'s `Checking
-                // the target...` step; nothing listens to a `RemoteCheck`
-                // result yet.
+            RemoteOutcome::Checked { .. } => {
+                // T200: `RemoteJob::CheckTarget`'s result always arrives on
+                // `remote_check_rx`, drained by `poll_transfer_check`, never
+                // here - `apply_remote_result` only ever runs for a result
+                // taken off `remote_rx`, which a `CheckTarget` job is never
+                // given (`begin_transfer_check` hands it `remote_check_tx`).
+                unreachable!("a CheckTarget result arrives via remote_check_rx, not remote_rx");
             }
         }
+    }
+
+    /// Drains `remote_check_rx` (F41.9, T200), unconditionally - this is the
+    /// one background read that must keep going, and time out, even while
+    /// `Dialog::Transfer` (or any other dialog) is open; see `poll_net`'s
+    /// own doc comment and `remote_check_tx`'s field doc for why a separate
+    /// channel/slot is what makes that safe. A result whose id doesn't match
+    /// `transfer_check`'s current one is a superseded/stale check, dropped
+    /// exactly like any other stale background result (F23.9) - its session,
+    /// if any, is still recorded first (F41.16's "always stored, even for a
+    /// stale result" rule). Once a current result lands,
+    /// `AppState::apply_transfer_check` finishes resolving it. A check still
+    /// pending past `net_timeout` is dropped with the F23.8 timeout text put
+    /// into `Dialog::Transfer`'s own `error` line (5.21's "poll_net" rule for
+    /// `RemoteCheck`) rather than a separate Error dialog - there is nowhere
+    /// else for it to go while that same dialog is what's still open.
+    fn poll_transfer_check(&mut self, now: Instant) {
+        while let Ok(result) = self.remote_check_rx.try_recv() {
+            if let Some((server, fs)) = result.session {
+                self.sessions.insert(server, fs);
+            }
+            let is_current = self
+                .transfer_check
+                .as_ref()
+                .is_some_and(|check| check.pending.id == result.id);
+            if !is_current {
+                continue;
+            }
+            let check = self
+                .transfer_check
+                .take()
+                .expect("is_current just confirmed transfer_check is Some");
+            let RemoteOutcome::Checked {
+                server,
+                path,
+                result,
+            } = result.outcome
+            else {
+                // `RemoteJob::CheckTarget` only ever produces `Checked`
+                // (`remote/worker.rs::run`) - kept so this stays exhaustive
+                // defensively, the same way other not-yet-reachable
+                // branches in this file are.
+                continue;
+            };
+            self.apply_transfer_check(check, server, path, result);
+        }
+
+        if let Some(check) = &self.transfer_check {
+            if now.saturating_duration_since(check.pending.started) >= self.net_timeout {
+                let check_id = check.pending.id;
+                let server = check.pending.kind.server().to_string();
+                self.transfer_check = None;
+                // Review BLOCKER B3: only touch `Dialog::Transfer` if it is
+                // still the *same* one this check belongs to - a dialog
+                // that was cancelled and/or replaced while the check was
+                // still in flight (`cancel_dialog`/`replace_dialog` already
+                // clear `transfer_check` itself, but a fresh `Dialog::
+                // Transfer` opened in the meantime would otherwise still
+                // match the `Some(Dialog::Transfer { .. })` pattern here).
+                if let Some(Dialog::Transfer {
+                    checking, error, ..
+                }) = &mut self.dialog
+                {
+                    if *checking == Some(check_id) {
+                        *checking = None;
+                        *error = Some(timeout_message(&server));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finishes `Dialog::Transfer`'s F41.9 background check once its
+    /// `Checked` result has landed (`poll_transfer_check`): resolves the
+    /// target the same way F3.3/F3.4 would for a local one - [`RemoteDestKind`]
+    /// in place of [`Destination`], the checked `RemoteMeta` in place of a
+    /// filesystem query, and [`RemotePath::is_same_or_inside`] in place of
+    /// `validate`'s canonicalizing comparisons (F41.9's own, simpler "same
+    /// server, same path" rule) - then builds and submits the Copy/Move job,
+    /// exactly like the synchronous branch of `confirm_dialog`'s own
+    /// `Dialog::Transfer` arm does for a local target. On any failure, the
+    /// dialog stays open with `error` set (and `error` is cleared the
+    /// moment a *new* check starts, `confirm_dialog`'s own job - review ux
+    /// MAJOR 2), the same "stay open" pattern that branch already uses.
+    ///
+    /// Review BLOCKER B3: this only ever acts on `Dialog::Transfer` if its
+    /// own `checking` still names *this* check's id - a dialog that was
+    /// cancelled and reopened (or replaced by some other dialog) while the
+    /// check was still in flight is left completely alone, even though it
+    /// may itself be a `Dialog::Transfer` with its own, different check
+    /// running.
+    fn apply_transfer_check(
+        &mut self,
+        check: TransferCheck,
+        server: ServerKey,
+        path: Option<RemotePath>,
+        result: Result<Option<RemoteMeta>, RemoteError>,
+    ) {
+        let (kind, sources, source_remote) = match &self.dialog {
+            Some(Dialog::Transfer {
+                checking,
+                kind,
+                sources,
+                source_remote,
+                ..
+            }) if *checking == Some(check.pending.id) => {
+                (*kind, sources.clone(), source_remote.clone())
+            }
+            _ => return,
+        };
+        if let Some(Dialog::Transfer { checking, .. }) = &mut self.dialog {
+            *checking = None;
+        }
+
+        let meta = match result {
+            Ok(meta) => meta,
+            Err(e) => {
+                // Review MINOR (round 2): names the exact path that was
+                // being checked whenever it resolved at all (true for
+                // every `Absolute` target, and for `Home`/`HomeRelative`
+                // once `fs.home()` itself succeeded) - only the bare
+                // server address when resolving the path itself is what
+                // failed, since there is no path to show then.
+                let shown = match &path {
+                    Some(p) => RemoteLoc {
+                        server: server.clone(),
+                        path: p.clone(),
+                    }
+                    .shown(),
+                    None => server.address_with_user(),
+                };
+                if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                    *error = Some(remote_folder_error_message(&e, &shown));
+                }
+                return;
+            }
+        };
+        let Some(path) = path else {
+            unreachable!(
+                "remote/worker.rs::check_target only ever reports Ok(meta) once `path` resolved"
+            );
+        };
+        let loc = RemoteLoc { server, path };
+
+        // Review BLOCKER B4: a remote item's exact name comes from the
+        // panel's own listing, never re-derived from a display `PathBuf`
+        // (`Path::file_name()` mis-parses a literal `\` inside a Unix file
+        // name, or a name ending in `..`, as a path component). Only
+        // meaningful when `source_remote` is `Some` - `sources` are plain
+        // local paths otherwise (a local-to-remote transfer, or - review
+        // BLOCKER B2 - a drop onto a remote panel).
+        let names = if source_remote.is_some() {
+            self.active_panel().target_names()
+        } else {
+            Vec::new()
+        };
+        // Review MAJOR (round 2): `single_source_kind` (not `names`, which
+        // is only ever populated for a remote source above) is what tells
+        // a single *local* source's own kind without touching disk - F5/F6
+        // from a local panel finds it in `active_panel()`'s own listing.
+        // That lookup can never succeed for a drop's sources (real local
+        // paths that were never any panel's own row), so that specific
+        // case falls back to a direct `is_dir()` call, exactly like the
+        // plain local-to-local branch (`ops::resolve_destination`) already
+        // does for a drop.
+        let single_source_is_dir = match single_source_kind(self.active_panel(), &sources) {
+            Some(found) => found == EntryKind::Dir,
+            None => matches!(sources.as_slice(), [only] if only.is_dir()),
+        };
+
+        let dest_kind = match resolve_remote_destination(
+            &loc.path,
+            meta.as_ref(),
+            check.ends_with_sep,
+            sources.len(),
+            single_source_is_dir,
+        ) {
+            Ok(kind) => kind,
+            Err(e) => {
+                if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                    *error = Some(e.to_string());
+                }
+                return;
+            }
+        };
+
+        // F41.9's same-server "onto/into itself" checks: only meaningful
+        // when the sources are themselves remote and on the exact same
+        // server as the (already resolved) target - a local source, or a
+        // remote one on a different server, can never land on or inside
+        // itself.
+        if let Some(src_loc) = &source_remote {
+            if src_loc.server == loc.server {
+                let op = kind.verb();
+                for name in &names {
+                    let src_path = src_loc.path.child(name);
+                    let effective_dest = match &dest_kind {
+                        RemoteDestKind::IntoDir(dir) => dir.child(name),
+                        RemoteDestKind::As(p) => p.clone(),
+                    };
+                    if effective_dest == src_path {
+                        if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                            *error = Some(format!("Cannot {op} a file onto itself"));
+                        }
+                        return;
+                    }
+                    let is_dir = self
+                        .active_panel()
+                        .entries
+                        .iter()
+                        .any(|e| e.name == *name && e.kind == EntryKind::Dir);
+                    if is_dir && effective_dest.is_same_or_inside(&src_path) {
+                        if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                            *error = Some(format!("Cannot {op} a directory into itself"));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        let target_message = self.missing_session_message(&loc.server);
+        let Some(fs) = self.sessions.get(&loc.server) else {
+            if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                *error = Some(target_message);
+            }
+            return;
+        };
+        let dest_path = match &dest_kind {
+            RemoteDestKind::IntoDir(p) | RemoteDestKind::As(p) => p.clone(),
+        };
+        let dest_loc = RemoteLoc {
+            server: loc.server.clone(),
+            path: dest_path,
+        };
+        let dest_shown = dest_loc.shown();
+        let dest_endpoint = |p: &RemotePath| EndpointRef::Remote {
+            fs: fs.clone(),
+            shown: RemoteLoc {
+                server: loc.server.clone(),
+                path: p.clone(),
+            }
+            .shown(),
+            path: p.clone(),
+        };
+        let transfer_dest = match &dest_kind {
+            RemoteDestKind::IntoDir(p) => TransferDest::IntoDir(dest_endpoint(p)),
+            RemoteDestKind::As(p) => TransferDest::As(dest_endpoint(p)),
+        };
+
+        // Review MINOR 3: `JobMeta.sources` always shows the shown path
+        // (`RemoteLoc::shown`, F41.3), never a display `PathBuf`'s own
+        // backslashes, for a remote source.
+        let (endpoint_sources, meta_sources): (Vec<EndpointRef>, Vec<PathBuf>) =
+            if let Some(src_loc) = &source_remote {
+                let source_message = self.missing_session_message(&src_loc.server);
+                let Some(src_fs) = self.sessions.get(&src_loc.server) else {
+                    if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                        *error = Some(source_message);
+                    }
+                    return;
+                };
+                names
+                    .iter()
+                    .map(|name| {
+                        let path = src_loc.path.child(name);
+                        let shown = RemoteLoc {
+                            server: src_loc.server.clone(),
+                            path: path.clone(),
+                        }
+                        .shown();
+                        (
+                            EndpointRef::Remote {
+                                fs: src_fs.clone(),
+                                shown: shown.clone(),
+                                path,
+                            },
+                            PathBuf::from(shown),
+                        )
+                    })
+                    .unzip()
+            } else {
+                (
+                    sources.iter().cloned().map(EndpointRef::Local).collect(),
+                    sources.clone(),
+                )
+            };
+
+        self.dialog = None;
+        let job_meta = JobMeta {
+            kind,
+            sources: meta_sources,
+            destination: Some(PathBuf::from(dest_shown)),
+        };
+        let run = match kind {
+            OpKind::Copy => remote_copy_job(endpoint_sources, transfer_dest),
+            OpKind::Move => remote_move_job(endpoint_sources, transfer_dest),
+            OpKind::Delete => unreachable!("Dialog::Transfer is never built with OpKind::Delete"),
+        };
+        self.submit_job(job_meta, run);
     }
 
     /// Review MINOR 1 (round 3): drops `side`'s pending slot only when what
@@ -4459,13 +4998,21 @@ impl AppState {
     /// Called by `ui/mod.rs` every frame, after `on_job_events`, with the
     /// current time (a test passes a later one to reach the timeout).
     ///
-    /// Nothing is taken while a dialog is open, so the results wait (F23.9).
-    /// Every result's mount is recorded, also a stale one's (F23.10). A result
-    /// whose id is not the panel's pending one is dropped. The others are
-    /// applied, or their F23.8 error is shown (nothing for a silent refresh).
-    /// After that, a pending read older than `net_timeout` gets the timeout
-    /// error, and is dropped, so a later result is ignored.
+    /// Nothing is taken while a dialog is open, so the results wait (F23.9) -
+    /// except the Transfer dialog's own background check (F41.9, T200),
+    /// drained by `poll_transfer_check` first, unconditionally: that one
+    /// needs to reach `Dialog::Transfer` (or time out) while that very
+    /// dialog is still open, and its own dedicated channel/slot
+    /// (`remote_check_tx`/`transfer_check`) means draining it can never also
+    /// pop an unrelated result that must stay queued. Every result's mount
+    /// is recorded, also a stale one's (F23.10). A result whose id is not
+    /// the panel's pending one is dropped. The others are applied, or their
+    /// F23.8 error is shown (nothing for a silent refresh). After that, a
+    /// pending read older than `net_timeout` gets the timeout error, and is
+    /// dropped, so a later result is ignored.
     pub fn poll_net(&mut self, now: Instant) {
+        self.poll_transfer_check(now);
+
         if self.dialog.is_some() {
             return;
         }
@@ -4543,7 +5090,8 @@ impl AppState {
                         // match stays exhaustive.
                         PendingKind::RemoteOpen { .. }
                         | PendingKind::RemoteList(_)
-                        | PendingKind::RemoteCheck(_) => unreachable!(
+                        | PendingKind::RemoteCheck { .. }
+                        | PendingKind::RemoteMkdir { .. } => unreachable!(
                             "a Remote* pending's result arrives via remote_rx, not net_rx"
                         ),
                     }
@@ -4663,7 +5211,8 @@ impl AppState {
                         ),
                         PendingKind::RemoteOpen { .. }
                         | PendingKind::RemoteList(_)
-                        | PendingKind::RemoteCheck(_) => unreachable!(
+                        | PendingKind::RemoteCheck { .. }
+                        | PendingKind::RemoteMkdir { .. } => unreachable!(
                             "a Remote* pending's result arrives via remote_rx, not net_rx"
                         ),
                     }
@@ -4687,15 +5236,19 @@ impl AppState {
 
         for side in [Side::Left, Side::Right] {
             let slot = net_slot(side);
-            // F23.9's timeout never applies to an `Archive`/`Unpack`
-            // pending (Q209): a large local 7z header, a 100,000-entry zip
-            // central directory, or a huge member's own extraction can
-            // legitimately take a while, and there is no server to time out
-            // against anyway.
+            // F23.9's timeout never applies to an `Archive`/`Unpack` pending
+            // (Q209): a large local 7z header, a 100,000-entry zip central
+            // directory, or a huge member's own extraction can legitimately
+            // take a while, and there is no server to time out against
+            // anyway. `RemoteMkdir` is exempt too (Q233, F41.12/F41.13):
+            // creating a folder (or, for `RemoteDownload`, a later task's
+            // own job) has no fixed bound either.
             let expired = self.net_pending[slot].as_ref().is_some_and(|pending| {
                 !matches!(
                     pending.kind,
-                    PendingKind::Archive(_) | PendingKind::Unpack { .. }
+                    PendingKind::Archive(_)
+                        | PendingKind::Unpack { .. }
+                        | PendingKind::RemoteMkdir { .. }
                 ) && now.saturating_duration_since(pending.started) >= self.net_timeout
             });
             if !expired {
@@ -4860,27 +5413,41 @@ impl AppState {
 
     /// The time until the nearest pending read times out (F23.9), so `ui/mod.rs`
     /// can ask for a repaint then, without any input. `None` when nothing is
-    /// pending, and also while a dialog is open: `poll_net` leaves every
-    /// pending read (including an already-expired one) alone until the
-    /// dialog closes (F23.9), so forcing a repaint until then would only
-    /// spin the UI thread in a busy redraw loop for no effect.
+    /// pending, and also while a dialog is open (for `net_pending`'s own
+    /// reads only): `poll_net` leaves every pending read there (including an
+    /// already-expired one) alone until the dialog closes (F23.9), so
+    /// forcing a repaint until then would only spin the UI thread in a busy
+    /// redraw loop for no effect. The Transfer dialog's own background check
+    /// (`transfer_check`, T200) is the one exception, folded in regardless
+    /// of `self.dialog` - it keeps progressing, and can still time out,
+    /// while that very dialog is open (`poll_transfer_check`'s own doc
+    /// comment), so `ui/mod.rs` still needs a repaint scheduled for it.
     pub fn net_repaint_after(&self, now: Instant) -> Option<Duration> {
+        let check_repaint = self
+            .transfer_check
+            .as_ref()
+            .map(|check| (check.pending.started + self.net_timeout).saturating_duration_since(now));
         if self.dialog.is_some() {
-            return None;
+            return check_repaint;
         }
-        self.net_pending
+        let pending_repaint = self
+            .net_pending
             .iter()
             .flatten()
-            // Q209: an `Archive`/`Unpack` pending never times out, so
-            // neither must force a repaint scheduled against `net_timeout`.
+            // Q209/Q233: an `Archive`/`Unpack`/`RemoteMkdir` pending never
+            // times out, so none of them must force a repaint scheduled
+            // against `net_timeout`.
             .filter(|pending| {
                 !matches!(
                     pending.kind,
-                    PendingKind::Archive(_) | PendingKind::Unpack { .. }
+                    PendingKind::Archive(_)
+                        | PendingKind::Unpack { .. }
+                        | PendingKind::RemoteMkdir { .. }
                 )
             })
             .map(|pending| (pending.started + self.net_timeout).saturating_duration_since(now))
-            .min()
+            .min();
+        [check_repaint, pending_repaint].into_iter().flatten().min()
     }
 
     /// The F23.3 status text of `side`'s pending read, or `None` when it has
@@ -5454,7 +6021,219 @@ impl AppState {
         // dialog-swap field here, rather than relying on a reader tracing
         // that drain to confirm it.
         self.deferred_post_enter_events.clear();
+        // Review BLOCKER B3: whatever dialog is being replaced can never
+        // be finished by a check that outlives it - a check only ever
+        // belongs to the one `Dialog::Transfer` that started it, and this
+        // is the one place that dialog (if any) is ever swapped out for a
+        // new `Some(..)` value (this function's own doc comment above).
+        // `AppState::apply_transfer_check`/`poll_transfer_check`'s timeout
+        // branch also check the id directly, as a second, independent
+        // guard against the same class of bug.
+        self.transfer_check = None;
         self.dialog = Some(dialog);
+    }
+
+    /// `AppState::confirm_dialog`'s `Dialog::Transfer` step 1 (F41.9's
+    /// "Target text resolution"), run *before* `map_transfer_target` (5.9
+    /// "Display") ever sees the text:
+    /// 1. URL text: its server must have an open session (F41.16), else
+    ///    [`not_open_message`]/[`AppState::missing_session_message`] with
+    ///    the dialog kept open (the F23.6 pattern).
+    /// 2. While `active_remote` is `Some` (the active panel is remote), text
+    ///    that is not absolute locally (no drive letter, not UNC - a URL is
+    ///    already excluded by step 1) resolves against that panel's own
+    ///    remote folder ([`resolve_typed`], F41.7).
+    /// 3. Everything else - including drive-letter/UNC text typed from a
+    ///    remote panel - is [`TransferMapped::Local`], unchanged, for
+    ///    `map_transfer_target`/`resolve_destination` to handle exactly as
+    ///    they do today.
+    ///
+    /// Review MAJOR M1: unlike an earlier version of this function, a
+    /// `Home`/`HomeRelative` URL or `~`-text (steps 1/2) is *never* resolved
+    /// here - [`TransferMapped::Remote`] carries the still-unresolved
+    /// [`UrlPath`] onward, and `AppState::begin_transfer_check`'s own
+    /// `RemoteJob::CheckTarget` resolves it against the session on the
+    /// worker thread, exactly like `List`/`Open` already do
+    /// (`remote/worker.rs::resolve_url_path`) - a `RemoteFs::home()` call is
+    /// a real network round trip (SFTP `realpath`, or an SCP `pwd` exec
+    /// channel) that trait's own doc comment says must never run on the UI
+    /// thread, and `Sessions::is_open` only means an `Arc` is in the map, not
+    /// that the connection is actually still alive.
+    fn map_transfer_target_remote_aware(
+        &self,
+        active_remote: Option<&RemoteLoc>,
+        text: &str,
+    ) -> Result<TransferMapped, String> {
+        let trimmed = text.trim();
+        if looks_like_url(text) {
+            let url = parse_url(text)?;
+            let server = self.server_key_for_url(&url);
+            if !self.sessions.is_open(&server) {
+                return Err(self.missing_session_message(&server));
+            }
+            let ends_with_sep = crate::net::ends_with_separator(text);
+            return Ok(TransferMapped::Remote {
+                server,
+                url_path: url.path,
+                ends_with_sep,
+            });
+        }
+        if let Some(loc) = active_remote {
+            if drive_letter(Path::new(trimmed)).is_none() && !looks_like_unc(text) {
+                let ends_with_sep = crate::net::ends_with_separator(text);
+                let url_path = match resolve_typed(&loc.path, text) {
+                    Typed::Path(path) => UrlPath::Absolute(path),
+                    Typed::Home(rest) => UrlPath::HomeRelative(rest),
+                };
+                return Ok(TransferMapped::Remote {
+                    server: loc.server.clone(),
+                    url_path,
+                    ends_with_sep,
+                });
+            }
+        }
+        Ok(TransferMapped::Local(text.to_string()))
+    }
+
+    /// F41.9's "run the existing local checks for a local one" case: a
+    /// remote panel's own sources (`loc`), with a target that mapped to a
+    /// local or share path (`mapped_text`) - drive-letter/UNC text typed
+    /// from a remote panel, since `map_transfer_target_remote_aware`'s step
+    /// 2 already claims every other kind of text. Needs no background check
+    /// at all (only a *remote* target ever does, F41.9) -
+    /// `resolve_destination_with` runs synchronously against the real local
+    /// filesystem, exactly as it would for a local-to-local transfer.
+    /// `single_source_is_dir` comes from the panel's own listing
+    /// ([`single_name_is_dir`], review BLOCKER B4 - never a filesystem
+    /// query, and never re-derived from `sources`' own display `PathBuf`s),
+    /// since `sources` here are display text, not real local paths. F3.4's
+    /// onto/into-itself check never applies (F41.9: "for the same server
+    /// and the same path" - impossible once the two sides are different
+    /// domains), so it is skipped entirely, unlike the synchronous
+    /// local-to-local branch.
+    fn confirm_remote_source_local_target(
+        &mut self,
+        kind: OpKind,
+        sources: Vec<PathBuf>,
+        loc: RemoteLoc,
+        mapped_text: String,
+    ) {
+        let session_message = self.missing_session_message(&loc.server);
+        let Some(fs) = self.sessions.get(&loc.server) else {
+            if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                *error = Some(session_message);
+            }
+            return;
+        };
+
+        // Review MINOR 1: the same UNC mapping (5.9 "Display") the local
+        // branch gets via `map_transfer_target`, before
+        // `resolve_destination_with` ever sees the text - so an unopened
+        // share gets F23.6's own "is not open" message instead of a
+        // confusing filesystem error against a path that was never real.
+        let mapped_text = match map_transfer_target(&self.mounts, &mapped_text) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                    *error = Some(e);
+                }
+                return;
+            }
+        };
+
+        let names = self.active_panel().target_names();
+        let single_source_is_dir = single_name_is_dir(self.active_panel(), &names);
+        let dest = match resolve_destination_with(
+            &PathBuf::new(),
+            &mapped_text,
+            sources.len(),
+            single_source_is_dir,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                    *error = Some(e.to_string());
+                }
+                return;
+            }
+        };
+
+        // Review MINOR 3: `JobMeta.sources` always shows the shown path
+        // (`RemoteLoc::shown`), never a display `PathBuf`'s own
+        // backslashes, for a remote source.
+        let (endpoint_sources, meta_sources): (Vec<EndpointRef>, Vec<PathBuf>) = names
+            .iter()
+            .map(|name| {
+                let path = loc.path.child(name);
+                let shown = RemoteLoc {
+                    server: loc.server.clone(),
+                    path: path.clone(),
+                }
+                .shown();
+                (
+                    EndpointRef::Remote {
+                        fs: fs.clone(),
+                        shown: shown.clone(),
+                        path,
+                    },
+                    PathBuf::from(shown),
+                )
+            })
+            .unzip();
+        let (transfer_dest, dest_shown) = match dest {
+            Destination::IntoDir(p) => (TransferDest::IntoDir(EndpointRef::Local(p.clone())), p),
+            Destination::As(p) => (TransferDest::As(EndpointRef::Local(p.clone())), p),
+        };
+
+        self.dialog = None;
+        let job_meta = JobMeta {
+            kind,
+            sources: meta_sources,
+            destination: Some(dest_shown),
+        };
+        let run = match kind {
+            OpKind::Copy => remote_copy_job(endpoint_sources, transfer_dest),
+            OpKind::Move => remote_move_job(endpoint_sources, transfer_dest),
+            OpKind::Delete => unreachable!("Dialog::Transfer is never built with OpKind::Delete"),
+        };
+        self.submit_job(job_meta, run);
+    }
+
+    /// F41.12: starts `RemoteJob::Mkdir` for `name` (not yet split - the
+    /// worker splits it, 5.21's own "F7" rule) inside `loc`'s folder, in
+    /// `side`'s pending slot, with the status `Creating <shown>...` (the
+    /// full attempted path, parent plus every part of `name`) and landing
+    /// `Focus(<name's first part>)` for F2.2's "cursor on the new
+    /// (first-level) folder" once the panel is read again. Exempt from the
+    /// F23.9 timeout (Q233, `PendingKind::RemoteMkdir`).
+    fn start_remote_mkdir(&mut self, side: Side, loc: RemoteLoc, name: String) {
+        let normalized = name.replace('\\', "/");
+        let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+        let attempted_path = parts.iter().fold(loc.path.clone(), |p, part| p.child(part));
+        let attempted = RemoteLoc {
+            server: loc.server.clone(),
+            path: attempted_path,
+        };
+        let landing = match parts.first() {
+            Some(first) => Landing::Focus(first.to_string()),
+            None => Landing::Top,
+        };
+        let status = format!("Creating {}...", attempted.shown());
+        let shown = loc.shown();
+        self.net_pending[net_slot(side)] = None;
+        let auth = self.remote_auth_for(&loc.server);
+        let mut pending = PendingNav::new(
+            PendingKind::RemoteMkdir {
+                parent: loc.clone(),
+                attempted,
+            },
+            shown,
+            landing,
+            None,
+            status,
+        );
+        pending.creds = auth_creds(&auth);
+        self.start_remote_read(side, RemoteJob::Mkdir { loc, name, auth }, pending);
     }
 
     /// OK / Yes on the current dialog. A no-op if none is open. For
@@ -5501,32 +6280,44 @@ impl AppState {
                     return;
                 }
                 let name = text.clone();
-                let parent = self.active_panel().path.clone();
-                match create_directory(&parent, &name) {
-                    Ok(new_path) => {
-                        self.dialog = None;
-                        // Both panels refresh: either could be showing the
-                        // directory the new one was created in (F2.7). The
-                        // other (inactive) panel's refresh is best-effort and
-                        // its error is dropped; only the active panel's
-                        // failure is surfaced, since that's where the user is
-                        // looking.
-                        let other = match self.active {
-                            Side::Left => Side::Right,
-                            Side::Right => Side::Left,
-                        };
-                        let _ = self.refresh_side(other, None);
-                        let new_name = new_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_string);
-                        if let Err(message) = self.refresh_side(self.active, new_name) {
-                            self.replace_dialog(Dialog::Error { message });
+                // F41.12 (T200): a remote panel's F7 closes the dialog at
+                // once and creates the folder in the background (Q227) -
+                // unlike the local branch below, there is no synchronous
+                // success/failure here, so neither F2.6's inline error nor
+                // F2.7's own immediate refresh apply; `apply_remote_result`
+                // finishes the job once it lands.
+                if let Some(loc) = self.active_panel().remote.clone() {
+                    let side = self.active;
+                    self.dialog = None;
+                    self.start_remote_mkdir(side, loc, name);
+                } else {
+                    let parent = self.active_panel().path.clone();
+                    match create_directory(&parent, &name) {
+                        Ok(new_path) => {
+                            self.dialog = None;
+                            // Both panels refresh: either could be showing
+                            // the directory the new one was created in
+                            // (F2.7). The other (inactive) panel's refresh
+                            // is best-effort and its error is dropped; only
+                            // the active panel's failure is surfaced, since
+                            // that's where the user is looking.
+                            let other = match self.active {
+                                Side::Left => Side::Right,
+                                Side::Right => Side::Left,
+                            };
+                            let _ = self.refresh_side(other, None);
+                            let new_name = new_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string);
+                            if let Err(message) = self.refresh_side(self.active, new_name) {
+                                self.replace_dialog(Dialog::Error { message });
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if let Some(Dialog::MkDir { error, .. }) = &mut self.dialog {
-                            *error = Some(e.to_string());
+                        Err(e) => {
+                            if let Some(Dialog::MkDir { error, .. }) = &mut self.dialog {
+                                *error = Some(e.to_string());
+                            }
                         }
                     }
                 }
@@ -5555,9 +6346,18 @@ impl AppState {
             // entirely (F40.7: "the sources are not real paths"), and the
             // job submitted is `extract_job`, not `copy_job`/`move_job` -
             // seeArchive/`TransferTarget`'s own doc comment.
+            // F41.9/T200: OK (and Enter) is a no-op while the background
+            // check is running, the same "OK disabled" rule every other
+            // field-gated dialog already follows (`mkdir_ok_enabled`'s own
+            // pattern) - `ui/dialogs.rs` also disables the button and the
+            // text field itself while this is `Some`.
+            Some(Dialog::Transfer {
+                checking: Some(_), ..
+            }) => {}
             Some(Dialog::Transfer {
                 kind,
                 sources,
+                source_remote,
                 text,
                 ..
             }) => {
@@ -5566,8 +6366,101 @@ impl AppState {
                 }
                 let kind = *kind;
                 let sources = sources.clone();
-                let base = self.active_panel().path.clone();
+                // Review BLOCKER B2: `source_remote` is this dialog's own
+                // frozen record of where `sources` themselves live (`None`
+                // for a drop, even onto a remote panel) - never
+                // `self.active_panel().remote` directly, which for a drop
+                // names the *drop target*'s panel, not where the dropped
+                // files came from.
+                let source_remote = source_remote.clone();
+                let text = text.clone();
+                // The target text's own F41.9 "active panel is remote"
+                // resolution rule (step 2) is a genuinely different
+                // question from `source_remote` above - it is about
+                // *this* dialog's target field, resolved against whichever
+                // panel is active right now, independently of where
+                // `sources` came from (a drop's target can still resolve a
+                // relative retyped path against the remote panel it landed
+                // on, even though its `sources` are local).
+                let active_panel_remote = self.active_panel().remote.clone();
                 let active_archive = self.active_panel().archive.clone();
+                let mapped_remote_aware =
+                    self.map_transfer_target_remote_aware(active_panel_remote.as_ref(), &text);
+                // F41.9's own "not open" failure (`map_transfer_target_
+                // remote_aware`'s step 1) is also a remote-transfer
+                // outcome, even though it isn't `Ok(TransferMapped::Remote)` -
+                // `looks_like_url(&text)` alone is enough to route it here
+                // rather than falling through to the local/UNC branch
+                // below, which would otherwise try (and fail oddly) to
+                // resolve the URL text as a literal local path.
+                let is_remote_transfer = source_remote.is_some()
+                    || looks_like_url(&text)
+                    || matches!(mapped_remote_aware, Ok(TransferMapped::Remote { .. }));
+
+                if is_remote_transfer {
+                    match mapped_remote_aware {
+                        Err(message) => {
+                            if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                                *error = Some(message);
+                            }
+                        }
+                        // F41.9: the source is remote, but the (mapped)
+                        // target isn't - drive-letter/UNC text typed from a
+                        // remote panel, the one case
+                        // `map_transfer_target_remote_aware` still hands
+                        // back as `Local`. `source_remote` must be `Some`
+                        // here: `is_remote_transfer` is only true for a
+                        // `Local` mapping when it is.
+                        Ok(TransferMapped::Local(mapped_text)) => match &source_remote {
+                            Some(loc) => self.confirm_remote_source_local_target(
+                                kind,
+                                sources,
+                                loc.clone(),
+                                mapped_text,
+                            ),
+                            None => unreachable!(
+                                "is_remote_transfer guarantees source_remote or a Remote mapping"
+                            ),
+                        },
+                        Ok(TransferMapped::Remote {
+                            server,
+                            url_path,
+                            ends_with_sep,
+                        }) => {
+                            if active_archive.is_some() {
+                                // F41.9: "a source in an archive panel
+                                // copying to a remote target is refused" -
+                                // the extract job only ever writes local
+                                // files.
+                                if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
+                                    *error = Some(archive_to_remote_message());
+                                }
+                            } else {
+                                let side = self.active;
+                                let id = self.begin_transfer_check(
+                                    side,
+                                    server,
+                                    url_path,
+                                    ends_with_sep,
+                                );
+                                // Review ux MAJOR 2: a stale error from a
+                                // previous, failed check must not linger
+                                // under the new "Checking the target..."
+                                // line.
+                                if let Some(Dialog::Transfer {
+                                    checking, error, ..
+                                }) = &mut self.dialog
+                                {
+                                    *checking = Some(id);
+                                    *error = None;
+                                }
+                            }
+                        }
+                    }
+                    return self.open_next_pending_error();
+                }
+
+                let base = self.active_panel().path.clone();
                 // 5.9 "Display": UNC text in the target field is mapped to
                 // its share's local path (keeping one trailing separator,
                 // so `resolve_destination`'s "must already exist" rule for
@@ -5578,7 +6471,7 @@ impl AppState {
                 // leaving the dialog open the same way a `resolve_destination`
                 // failure does below.
                 let outcome: Result<TransferTarget, String> =
-                    map_transfer_target(&self.mounts, text).and_then(|mapped| {
+                    map_transfer_target(&self.mounts, &text).and_then(|mapped| {
                         // F40.9: refused the same way whether or not any
                         // panel currently has that archive open - `base.
                         // join(mapped)` is normalized lexically (text-only,
@@ -5732,20 +6625,66 @@ impl AppState {
                 let sources = sources.clone();
                 let permanent = *permanent;
                 self.dialog = None;
-                // F16.2/5.4 "Job metadata": a delete has no destination (its
-                // target is always the Recycle Bin).
-                let meta = JobMeta {
-                    kind: OpKind::Delete,
-                    sources: sources.clone(),
-                    destination: None,
-                };
-                let trasher: Box<dyn Trasher> = if permanent {
-                    Box::new(PermanentDelete)
+                // F41.11 (T200): a remote panel's own delete never goes
+                // through the Recycle Bin (`permanent` is already `true`
+                // for it, `Command::Delete`'s own dispatch arm) and never
+                // through the local `ops::delete::delete_job` either - each
+                // source's name is resolved against `loc` and removed
+                // through the already-open session instead. `sources`
+                // themselves are never read here for their own names
+                // (review BLOCKER B4): `PanelState::target_names` gives the
+                // panel's real entry names back, never a name re-derived
+                // from `sources`' own display `PathBuf`s via `Path::
+                // file_name()`.
+                if let Some(loc) = self.active_panel().remote.clone() {
+                    let message = self.missing_session_message(&loc.server);
+                    match self.sessions.get(&loc.server) {
+                        Some(fs) => {
+                            let names = self.active_panel().target_names();
+                            let items: Vec<(RemotePath, String)> = names
+                                .iter()
+                                .map(|name| {
+                                    let path = loc.path.child(name);
+                                    let shown = RemoteLoc {
+                                        server: loc.server.clone(),
+                                        path: path.clone(),
+                                    }
+                                    .shown();
+                                    (path, shown)
+                                })
+                                .collect();
+                            // Review MINOR 3: `JobMeta.sources` shows the
+                            // shown path (`RemoteLoc::shown`), never a
+                            // display `PathBuf`'s own backslashes.
+                            let meta = JobMeta {
+                                kind: OpKind::Delete,
+                                sources: items
+                                    .iter()
+                                    .map(|(_, shown)| PathBuf::from(shown.clone()))
+                                    .collect(),
+                                destination: None,
+                            };
+                            let run = remote_delete_job(fs, items);
+                            self.submit_job(meta, run);
+                        }
+                        None => self.show_error(message),
+                    }
                 } else {
-                    (self.trasher_factory)()
-                };
-                let run = delete_job(sources, trasher);
-                self.submit_job(meta, run);
+                    // F16.2/5.4 "Job metadata": a delete has no destination
+                    // (its target is always the Recycle Bin).
+                    let meta = JobMeta {
+                        kind: OpKind::Delete,
+                        sources: sources.clone(),
+                        destination: None,
+                    };
+                    let trasher: Box<dyn Trasher> = if permanent {
+                        Box::new(PermanentDelete)
+                    } else {
+                        (self.trasher_factory)()
+                    };
+                    let run = delete_job(sources, trasher);
+                    self.submit_job(meta, run);
+                }
             }
             Some(Dialog::Error { .. }) => self.dialog = None,
             // F17.2/F17.3's Yes (5.4 "Close handling" step 3): with no
@@ -5946,6 +6885,11 @@ session only."
         // locally-obvious-guarantee reason, even though this is already
         // empty by construction whenever this runs.
         self.deferred_post_enter_events.clear();
+        // Review BLOCKER B3: see `replace_dialog`'s matching comment - Esc/
+        // Cancel on a `Dialog::Transfer` whose check is still in flight
+        // must not let that check later land on whatever dialog (if any)
+        // opens next, including a *different* `Dialog::Transfer`.
+        self.transfer_check = None;
         self.dialog = None;
         // See the matching comment in `confirm_dialog` (5.4 "Errors from
         // windows", F10.6).
@@ -6818,6 +7762,45 @@ fn single_source_kind(panel: &PanelState, sources: &[PathBuf]) -> Option<EntryKi
         .map(|entry| entry.kind)
 }
 
+/// `single_source_kind`'s remote parallel (review BLOCKER B4): `names`
+/// is [`PanelState::target_names`]'s own result, the panel's real entry
+/// names - never re-derived from a display `PathBuf`'s `file_name()`,
+/// which mis-parses a literal `\` inside a Unix file name (or a name
+/// ending in `..`) as a path component. `true` only for exactly one name
+/// that is a directory in `panel`'s already-known listing.
+fn single_name_is_dir(panel: &PanelState, names: &[String]) -> bool {
+    match names {
+        [name] => panel
+            .entries
+            .iter()
+            .any(|e| e.name == *name && e.kind == EntryKind::Dir),
+        _ => false,
+    }
+}
+
+/// Review MINOR (round 2): the *display* name for `source`'s own last
+/// component - `Path::file_name()` for a local path (unchanged), but a
+/// plain `/`-split for a remote URL display path (`looks_like_url`), never
+/// `Path::file_name()` there - that treats a literal `\` inside a POSIX
+/// name (legal there, just a character - only `/` is ever a real
+/// separator on a remote server, even for a name typed with a backslash in
+/// it) as a path component, the same mis-parsing `PanelState::target_names`
+/// avoids for the real operation (review BLOCKER B4). `transfer_prefill`/
+/// `transfer_prompt`/`confirm_delete_message`/`confirm_permanent_delete_
+/// message` use this for their own display text instead of calling
+/// `Path::file_name()` directly, so a remote item's dialog text names it
+/// correctly too - cosmetic only (the operation itself already used
+/// `target_names()` since the B4 fix), but still what the user reads at
+/// the exact moment they decide.
+fn display_file_name(source: &Path) -> Option<String> {
+    let text = source.to_string_lossy();
+    if looks_like_url(&text) {
+        text.rsplit('/').next().map(str::to_string)
+    } else {
+        source.file_name().map(|n| n.to_string_lossy().into_owned())
+    }
+}
+
 /// F3.1's prefill rule for `Dialog::Transfer`'s editable target field
 /// (shared with F4.1): one **file** as the (only) source -> `<other panel's
 /// shown path><sep><file name>`; otherwise (several sources, or a single
@@ -6830,10 +7813,11 @@ fn single_source_kind(panel: &PanelState, sources: &[PathBuf]) -> Option<EntryKi
 /// ([`single_source_kind`]), or `None` for several sources.
 ///
 /// The separator appended is `\` when `other_display` is itself a UNC
-/// display path, and `std::path::MAIN_SEPARATOR` otherwise (F23.12: on this
-/// Windows-only pass the two are the same character, but the later macOS/
-/// Linux pass's local separator is `/` while a share still displays with
-/// `\`).
+/// display path, `/` when it is a remote URL display path (F41.9's own
+/// worked example, `sftp://bob@srv/home/bob/docs/b.txt` - T200), and
+/// `std::path::MAIN_SEPARATOR` otherwise (F23.12: on this Windows-only pass
+/// the two are the same character, but the later macOS/Linux pass's local
+/// separator is `/` while a share still displays with `\`).
 fn transfer_prefill(
     other_display: &str,
     sources: &[PathBuf],
@@ -6841,17 +7825,19 @@ fn transfer_prefill(
 ) -> String {
     let sep = if looks_like_unc(other_display) {
         '\\'
+    } else if looks_like_url(other_display) {
+        '/'
     } else {
         std::path::MAIN_SEPARATOR
     };
     if let [only] = sources {
         if single_kind == Some(EntryKind::File) {
-            if let Some(name) = only.file_name() {
+            if let Some(name) = display_file_name(only) {
                 let mut text = other_display.to_string();
                 if !text.ends_with(sep) {
                     text.push(sep);
                 }
-                text.push_str(&name.to_string_lossy());
+                text.push_str(&name);
                 return text;
             }
         }
@@ -6886,6 +7872,113 @@ fn destination_shown(dest: &Destination) -> PathBuf {
         Destination::IntoDir(d) => d.clone(),
         Destination::As(p) => p.clone(),
     }
+}
+
+/// [`AppState::map_transfer_target_remote_aware`]'s result (F41.9): either a
+/// local/UNC target, handled completely unchanged by `map_transfer_target`/
+/// `resolve_destination` below, or a server plus a still-unresolved
+/// [`UrlPath`] (review MAJOR M1 - resolving a `Home`/`HomeRelative` one
+/// needs a real network round trip, so it happens on the worker thread,
+/// inside [`AppState::begin_transfer_check`]'s own `RemoteJob::CheckTarget`,
+/// never here) - either way, nothing else can be decided before that
+/// background stat finishes (Q227).
+enum TransferMapped {
+    Local(String),
+    Remote {
+        server: ServerKey,
+        url_path: UrlPath,
+        ends_with_sep: bool,
+    },
+}
+
+/// [`AppState::apply_transfer_check`]'s result, the remote parallel of
+/// [`TransferTarget::Real`]/[`Destination`] (F41.9's "What the target is" -
+/// the same three cases [`resolve_destination_with`] already implements for
+/// a local target, minus [`OpError::ParentMissing`]: nothing here
+/// pre-checks the remote parent folder, so a missing one simply fails
+/// later, as a per-file job error, the first time `create`/`mkdir` is
+/// actually attempted).
+enum RemoteDestKind {
+    IntoDir(RemotePath),
+    As(RemotePath),
+}
+
+/// F41.9's "What the target is" rules: `meta` is the already-checked stat
+/// result (`None` = missing), in place of `resolve_destination_with`'s own
+/// filesystem query.
+/// - an existing folder -> [`RemoteDestKind::IntoDir`];
+/// - `ends_with_sep` but the target isn't that existing folder ->
+///   [`OpError::TargetDirMissing`] (checked before the "existing file" case
+///   below, mirroring `resolve_destination_with`'s own rule 2);
+/// - an existing file, with exactly one *file* source -> [`RemoteDestKind::As`]
+///   (F3.8's conflict, resolved later - not a resolution failure);
+/// - missing, with exactly one source -> [`RemoteDestKind::As`] (copy-as);
+/// - anything else (several sources against a missing or existing-file
+///   target, or a single *directory* source against an existing file) ->
+///   [`OpError::TargetDirMissing`].
+fn resolve_remote_destination(
+    path: &RemotePath,
+    meta: Option<&RemoteMeta>,
+    ends_with_sep: bool,
+    source_count: usize,
+    single_source_is_dir: bool,
+) -> Result<RemoteDestKind, OpError> {
+    match meta {
+        Some(m) if m.kind == RemoteKind::Dir => Ok(RemoteDestKind::IntoDir(path.clone())),
+        _ if ends_with_sep => Err(OpError::TargetDirMissing),
+        Some(_) => {
+            if source_count == 1 && !single_source_is_dir {
+                Ok(RemoteDestKind::As(path.clone()))
+            } else {
+                Err(OpError::TargetDirMissing)
+            }
+        }
+        None => {
+            if source_count == 1 {
+                Ok(RemoteDestKind::As(path.clone()))
+            } else {
+                Err(OpError::TargetDirMissing)
+            }
+        }
+    }
+}
+
+/// F41.9's archive-to-remote refusal: "a source in an archive panel copying
+/// to a remote target is refused" - the extract job (F40.7) only ever
+/// writes local files, so a remote target is never reachable from it.
+pub fn archive_to_remote_message() -> String {
+    "Archives can only be copied to a local folder or a share in this version.".to_string()
+}
+
+/// F41.12's failure texts for `RemoteJob::Mkdir`: `"name" already exists`
+/// when the last part was already there, otherwise `Cannot create
+/// "<shown>": <reason>`. `attempted` is the full path `start_remote_mkdir`
+/// tried to create (`loc`'s folder plus every part of the typed name).
+pub fn remote_mkdir_error_message(err: &RemoteError, attempted: &RemoteLoc) -> String {
+    match err {
+        RemoteError::Exists => {
+            let name = attempted.path.file_name().unwrap_or_default();
+            format!("\"{name}\" already exists")
+        }
+        other => format!(
+            "Cannot create \"{}\": {}",
+            attempted.shown(),
+            other.reason()
+        ),
+    }
+}
+
+/// Review MINOR 2: `AppState::missing_session_message`'s text for a
+/// server that *is* shown by a panel right now, even though its session
+/// has been dropped (F41.16: a lost session reconnects lazily on the next
+/// navigation or job) - [`not_open_message`]'s own "open it in a panel
+/// first" would be actively wrong here, since the user's panel already
+/// shows it.
+fn remote_session_lost_message(server: &ServerKey) -> String {
+    format!(
+        "The connection to \"{}\" was lost. Navigate there again to reconnect, then retry.",
+        server.address_with_user()
+    )
 }
 
 /// `AppState::confirm_dialog`'s `Dialog::Transfer` step (5.9 "Display"):
@@ -6953,10 +8046,7 @@ pub fn transfer_title(kind: OpKind) -> &'static str {
 pub fn transfer_prompt(kind: OpKind, sources: &[PathBuf]) -> String {
     match sources {
         [only] => {
-            let name = only
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = display_file_name(only).unwrap_or_default();
             match kind {
                 OpKind::Copy => format!("Copy \"{name}\" to"),
                 OpKind::Move => format!("Rename/Move \"{name}\" to"),
@@ -6992,10 +8082,7 @@ pub fn transfer_prompt(kind: OpKind, sources: &[PathBuf]) -> String {
 pub fn confirm_delete_message(sources: &[PathBuf], is_directory: bool) -> String {
     match sources {
         [only] => {
-            let name = only
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = display_file_name(only).unwrap_or_default();
             if is_directory {
                 format!(
                     "Do you really want to move the selected directory {name} to the recycle bin?"
@@ -7024,10 +8111,7 @@ pub fn confirm_permanent_delete_message(sources: &[PathBuf], is_directory: bool)
     const SUFFIX: &str = "Files in a network folder cannot be moved to the recycle bin.";
     match sources {
         [only] => {
-            let name = only
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = display_file_name(only).unwrap_or_default();
             if is_directory {
                 format!(
                     "Do you really want to permanently delete the selected directory {name}? {SUFFIX}"
@@ -7123,6 +8207,39 @@ mod tests {
     use crate::fs::Entry;
     use crate::net::Mount;
     use crate::theme::{DARK, LIGHT};
+
+    /// Review MINOR (round 2): `display_file_name` must give back a
+    /// remote item's *real* name, backslash and all, rather than
+    /// `Path::file_name()`'s own mis-parse of it as a path component - the
+    /// same display-text concern `confirm_delete_message`/
+    /// `confirm_permanent_delete_message`/`transfer_prompt`/
+    /// `transfer_prefill` all rely on this for.
+    #[test]
+    fn display_file_name_examples() {
+        assert_eq!(
+            display_file_name(Path::new(r"D:\docs\a.txt")),
+            Some("a.txt".to_string()),
+            "a local path is unchanged (Path::file_name())"
+        );
+        assert_eq!(
+            display_file_name(Path::new("sftp://bob@srv/home/bob/notes.txt")),
+            Some("notes.txt".to_string()),
+            "a remote path with an ordinary name"
+        );
+        assert_eq!(
+            display_file_name(Path::new(r"sftp://bob@srv/home/bob/x\notes.txt")),
+            Some(r"x\notes.txt".to_string()),
+            "a remote name containing a literal backslash - legal on a POSIX \
+             server, never a real separator there - must come back whole, \
+             not truncated to `notes.txt` the way Path::file_name() would"
+        );
+        assert_eq!(
+            display_file_name(Path::new(r"sftp://bob@srv/home/bob/a\..")),
+            Some(r"a\..".to_string()),
+            "a remote name ending in `..` must still come back, not None \
+             the way Path::file_name() gives for a path ending in `..`"
+        );
+    }
 
     #[test]
     fn mkdir_ok_enabled_examples() {

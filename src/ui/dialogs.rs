@@ -554,13 +554,18 @@ pub fn show(
             sources,
             text,
             error,
+            checking,
+            ..
         } => show_transfer(
             ctx,
-            *kind,
-            sources,
+            TransferDialogParams {
+                kind: *kind,
+                sources,
+                error: error.as_deref(),
+                checking: checking.is_some(),
+                just_opened,
+            },
             text,
-            error.as_deref(),
-            just_opened,
             palette,
         ),
         Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
@@ -960,12 +965,25 @@ pub(crate) fn mkdir_with_focus_snapshot(
             title: "Create directory",
             prompt: &prompt,
             ok_enabled: mkdir_ok_enabled,
+            checking: false,
             just_opened,
         },
         text,
         error,
         palette,
     )
+}
+
+/// [`show_transfer`]'s fixed-per-call parameters, grouped the same way
+/// [`TextModalParams`] is (clippy's `too_many_arguments`, with `text` kept
+/// as `show_transfer`'s own separate `&mut` parameter since it changes
+/// every frame the field is typed into).
+struct TransferDialogParams<'a> {
+    kind: OpKind,
+    sources: &'a [PathBuf],
+    error: Option<&'a str>,
+    checking: bool,
+    just_opened: bool,
 }
 
 /// The F3/F4 copy/move confirm dialog (T16): title and prompt from
@@ -976,15 +994,31 @@ pub(crate) fn mkdir_with_focus_snapshot(
 /// F3.1's prefill rule lives in `AppState::dispatch`'s `Command::Copy` arm,
 /// and `resolve_destination`/`validate`/`submit_job` live in
 /// `AppState::confirm_dialog` (both `src/app.rs`, T16).
+///
+/// `checking` (F41.9, T200) is `Dialog::Transfer`'s own flag for a
+/// background `RemoteJob::CheckTarget` in flight: while it's set, a
+/// `Checking the target...` line appears under the field in
+/// `palette.muted_text` (the same style the panel's own `Reading .../
+/// Connecting ...` status lines use), OK is disabled regardless of what
+/// [`transfer_ok_enabled`] says, and the text field itself is disabled too -
+/// so the checked target can never go stale under the user's own typing
+/// while the check is still resolving it. The field regains keyboard focus
+/// the moment `checking` goes back to `false` with nothing else focused
+/// (review ux MAJOR 1) - `text_input_modal_with_focus_snapshot`'s own doc
+/// comment covers that in detail.
 fn show_transfer(
     ctx: &egui::Context,
-    kind: OpKind,
-    sources: &[PathBuf],
+    params: TransferDialogParams,
     text: &mut String,
-    error: Option<&str>,
-    just_opened: bool,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
+    let TransferDialogParams {
+        kind,
+        sources,
+        error,
+        checking,
+        just_opened,
+    } = params;
     let prompt = transfer_prompt(kind, sources);
     text_input_modal(
         ctx,
@@ -993,6 +1027,7 @@ fn show_transfer(
             title: transfer_title(kind),
             prompt: &prompt,
             ok_enabled: transfer_ok_enabled,
+            checking,
             just_opened,
         },
         text,
@@ -1018,6 +1053,13 @@ struct TextModalParams<'a> {
     /// is what makes that ordering possible: the caller no longer reads
     /// `text` itself before handing it off.
     ok_enabled: fn(&str) -> bool,
+    /// F41.9/T200: `Dialog::Transfer`'s own "a background check is in
+    /// flight" flag - `false` for every other text-input dialog
+    /// (`Dialog::MkDir`), which has no such state. While `true`, this
+    /// overrides `ok_enabled` (OK is disabled regardless of what it would
+    /// otherwise say) and disables the text field itself, and a `Checking
+    /// the target...` line appears under the field in `palette.muted_text`.
+    checking: bool,
     just_opened: bool,
 }
 
@@ -1112,6 +1154,7 @@ fn text_input_modal_with_focus_snapshot(
         title,
         prompt,
         ok_enabled,
+        checking,
         just_opened,
     } = params;
     let forced_resize = modal_needs_resize(ctx, id);
@@ -1120,6 +1163,23 @@ fn text_input_modal_with_focus_snapshot(
     let mut focused_at_build = false;
     let mut buttons = DialogButtons::default();
     let field_id = id.with("text_field");
+    // Review ux MAJOR 1: `checking` (F41.9/T200) disables this field via
+    // `add_enabled_ui` below, and egui clears focus from a disabled widget
+    // - so once a failed check re-enables it, nothing gives the field
+    // focus back on its own, leaving a keyboard user stuck needing to Tab
+    // or click back in (worse than this same dialog's own local-error
+    // path, which never loses focus at all). Detected here, from the
+    // *previous* frame's own `checking` value (persisted in `ctx.data`,
+    // keyed on `field_id` so it can never collide with another dialog's),
+    // rather than from `Dialog::Transfer` itself, which has no "previous
+    // frame" of its own to compare against.
+    let was_checking = ctx.data_mut(|d| {
+        let key = field_id.with("was_checking");
+        let was = d.get_temp::<bool>(key).unwrap_or(false);
+        d.insert_temp(key, checking);
+        was
+    });
+    let checking_just_ended = was_checking && !checking;
     if just_opened {
         // See this function's doc comment for why this (also) happens
         // *before* `TextEdit::show` builds the field, not only after -
@@ -1141,9 +1201,12 @@ fn text_input_modal_with_focus_snapshot(
         // not app-wide (`set_text_field_selection`'s own doc comment). The
         // scope's return value becomes `response` below, unchanged.
         let response = ui
-            .scope(|ui| {
-                set_text_field_selection(ui.visuals_mut(), palette);
-                egui::TextEdit::singleline(text).id(field_id).show(ui)
+            .add_enabled_ui(!checking, |ui| {
+                ui.scope(|ui| {
+                    set_text_field_selection(ui.visuals_mut(), palette);
+                    egui::TextEdit::singleline(text).id(field_id).show(ui)
+                })
+                .inner
             })
             .inner;
         focused_at_build = response.response.has_focus();
@@ -1153,12 +1216,36 @@ fn text_input_modal_with_focus_snapshot(
             // of that fix.
             response.response.request_focus();
             store_select_all(ctx, field_id, text);
+        } else if checking_just_ended && ctx.memory(|m| m.focused()).is_none() {
+            // Review ux MAJOR 1: only when nothing is currently focused -
+            // a user who deliberately tabbed to Cancel while the check was
+            // running stays right there, exactly as if they had tabbed
+            // away from any other dialog's field.
+            response.response.request_focus();
+            store_select_all(ctx, field_id, text);
         }
 
-        if let Some(message) = error {
-            ui.add_space(4.0);
-            ui.colored_label(palette.error_text, message);
-        }
+        // F41.9/T200: `Dialog::Transfer`'s own background-check status,
+        // shown in the same `muted_text` style the panel's "Reading .../
+        // Connecting ..." status lines already use, and `error` (F2.6/
+        // F3.4/F4.2), share one slot (review ux MINOR 1) reserved to at
+        // least one line tall (`set_min_height`, never clipped - a longer,
+        // wrapped `error` message still grows it) - so OK/Cancel never
+        // jump down the moment `checking` starts (or a `Dialog::MkDir`'s
+        // own `error` first appears), which could otherwise land a second,
+        // unintended click meant for the button's old position onto
+        // whatever now sits there instead. `checking` is always `false`
+        // for `Dialog::MkDir`, so this is a no-op shift there.
+        ui.add_space(4.0);
+        let line_height = ui.text_style_height(&egui::TextStyle::Body);
+        ui.scope(|ui| {
+            ui.set_min_height(line_height);
+            if checking {
+                ui.colored_label(palette.muted_text, "Checking the target...");
+            } else if let Some(message) = error {
+                ui.colored_label(palette.error_text, message);
+            }
+        });
 
         // T150 (F32, Finding 49): read *after* `TextEdit::show` above has
         // already applied this frame's edits to `text`, not before - so a
@@ -1166,7 +1253,11 @@ fn text_input_modal_with_focus_snapshot(
         // OK already enabled, and egui's own Tab traversal (which only
         // visits enabled widgets) can land on it instead of skipping
         // straight to Cancel.
-        let ok_enabled = ok_enabled(text);
+        //
+        // F41.9/T200: `checking` overrides `ok_enabled` regardless of what
+        // it says - OK stays disabled for the whole time the background
+        // check is in flight.
+        let ok_enabled = ok_enabled(text) && !checking;
         dialog_button_row(ui, |ui| {
             let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
             buttons.push(&ok_response, DialogButton::Ok);
@@ -1786,6 +1877,8 @@ mod theme_wiring_tests {
                 sources: vec![PathBuf::from("a.txt")],
                 text: "dest".to_string(),
                 error: Some("bad target".to_string()),
+                checking: None,
+                source_remote: None,
             };
             let output = render_dialog_twice(&mut dialog, &palette);
 
@@ -1871,6 +1964,8 @@ mod theme_wiring_tests {
                 sources: vec![PathBuf::from("a.txt")],
                 text: "dest".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             };
             let output = render_dialog_three_times_past_the_fade_in(&mut dialog, &palette);
 
@@ -1934,6 +2029,8 @@ mod theme_wiring_tests {
                 sources: vec![PathBuf::from("a.txt")],
                 text: "dest".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             };
 
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {

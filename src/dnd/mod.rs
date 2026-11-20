@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::EntryKind;
 use crate::panel::PanelState;
+use crate::remote::looks_like_url;
 use crate::settings::same_folder;
 
 /// The rows offered to Windows by a drag out (F39.6-F39.8): `folder` is the
@@ -122,9 +123,17 @@ pub fn plan_drop(
     if all_already_here {
         return DropPlan::Ignore;
     }
+    // F41.15/T200: a drop on a remote panel prefills the same way
+    // `AppState::transfer_prefill` does for a remote target (F41.9) - `/`,
+    // never `\`, so the prefilled text stays a retypable URL.
+    let sep = if looks_like_url(folder_display) {
+        '/'
+    } else {
+        '\\'
+    };
     let mut text = folder_display.to_string();
-    if !text.ends_with('\\') {
-        text.push('\\');
+    if !text.ends_with(sep) {
+        text.push(sep);
     }
     DropPlan::Copy {
         sources: paths.to_vec(),

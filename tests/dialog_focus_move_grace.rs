@@ -129,6 +129,8 @@ fn open_copy_dialog(app: &mut CommanderApp, ctx: &egui::Context, dir: &Path) -> 
         sources: vec![dir.join("readme")],
         text: "dest".to_string(),
         error: None,
+        checking: None,
+        source_remote: None,
     });
     open_and_settle(app, ctx);
     let field_id = egui::Id::new("transfer_dialog").with("text_field");

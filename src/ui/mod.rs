@@ -8654,6 +8654,8 @@ mod dialog_tab_order_tests {
             sources: vec![dir.path().join("readme")],
             text: String::new(),
             error: None,
+            checking: None,
+            source_remote: None,
         });
         open_and_settle(&mut app, &ctx);
         let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -9475,6 +9477,8 @@ mod dialog_tab_order_tests {
             sources: vec![dir.path().join("readme")],
             text: "dest".to_string(),
             error: None,
+            checking: None,
+            source_remote: None,
         });
         open_and_settle(&mut app, &ctx);
         let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -9548,6 +9552,8 @@ mod dialog_tab_order_tests {
             sources: vec![dir.path().join("readme")],
             text: "dest".to_string(),
             error: None,
+            checking: None,
+            source_remote: None,
         });
         open_and_settle(&mut app, &ctx);
         let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -9891,6 +9897,8 @@ mod dialog_tab_order_tests {
             sources: vec![dir.path().join("readme")],
             text: "dest".to_string(),
             error: None,
+            checking: None,
+            source_remote: None,
         });
         open_and_settle(&mut app, &ctx);
         let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -10940,6 +10948,8 @@ mod dialog_tab_order_tests {
                 sources: vec![dir.join("readme")],
                 text: "dest".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             });
             open_and_settle(app, ctx);
             let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -11056,6 +11066,8 @@ mod dialog_tab_order_tests {
                 sources: vec![dir.join("readme")],
                 text: "dest".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             });
             open_and_settle(app, ctx);
             let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -11363,6 +11375,8 @@ mod dialog_tab_order_tests {
                 sources: vec![dir.join("data.txt")],
                 text: "stage".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             });
             open_and_settle(app, ctx);
             let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -11537,6 +11551,8 @@ mod dialog_tab_order_tests {
             sources: vec![dir.path().join("readme")],
             text: "dest".to_string(),
             error: None,
+            checking: None,
+            source_remote: None,
         });
         open_and_settle(&mut app, &ctx);
         let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -11706,6 +11722,8 @@ mod dialog_tab_order_tests {
                 sources: vec![dir.join("readme")],
                 text: "dest".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             });
             open_and_settle(app, ctx);
             let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -12068,6 +12086,8 @@ mod dialog_tab_order_tests {
                 sources: vec![dir.join("readme")],
                 text: "move_target".to_string(),
                 error: None,
+                checking: None,
+                source_remote: None,
             });
             open_and_settle(app, ctx);
             let field_id = egui::Id::new("transfer_dialog").with("text_field");
@@ -35680,6 +35700,8 @@ mod modal_width_tests {
             sources: vec![PathBuf::from(&long_name)],
             text: String::new(),
             error: None,
+            checking: None,
+            source_remote: None,
         });
         let ctx = egui::Context::default();
 

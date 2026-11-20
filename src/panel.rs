@@ -164,7 +164,23 @@ impl PanelState {
                 inner.push(name.to_string());
                 crate::app::archive_path(&ix.file, &inner)
             }
-            None => self.path.join(name),
+            None => match &self.remote {
+                // Review MAJOR (round 3): built with `/` (`RemoteLoc::
+                // shown`), never `Path::join`, which inserts a `\` on
+                // Windows - `app.rs::display_file_name`'s own
+                // `rsplit('/')` depends on every separator in a remote
+                // child path being a real `/`, so a POSIX name's own
+                // literal `\` (legal there, never a real separator on the
+                // server) is never mistaken for one.
+                Some(loc) => PathBuf::from(
+                    RemoteLoc {
+                        server: loc.server.clone(),
+                        path: loc.path.child(name),
+                    }
+                    .shown(),
+                ),
+                None => self.path.join(name),
+            },
         }
     }
 
@@ -477,6 +493,25 @@ impl PanelState {
         }
     }
 
+    /// `targets()`'s own names, in the same order (T200 review BLOCKER
+    /// B4): every marked item's name if the panel has at least one mark,
+    /// otherwise the cursor item's, under the exact same "no `..`, no
+    /// target in an empty panel" rule `targets()` already follows. Used
+    /// wherever a remote item's exact name needs its own bytes - never
+    /// re-derived from `targets()`'s own `PathBuf`s via `Path::file_name()`,
+    /// which mis-parses a literal `\` inside a Unix file name (legal there,
+    /// a path separator on Windows) as a path component, or returns `None`
+    /// for a name ending in `..`.
+    pub fn target_names(&self) -> Vec<String> {
+        if !self.marked.is_empty() {
+            return self.marked_entries().map(|e| e.name.clone()).collect();
+        }
+        match self.entries.get(self.cursor) {
+            Some(entry) if entry.kind != EntryKind::Parent => vec![entry.name.clone()],
+            _ => Vec::new(),
+        }
+    }
+
     /// F43 (Q244, T216): the active panel's marked *files* (`EntryKind::
     /// File`), in shown order - the same walk `targets()` uses (F1.13), minus
     /// directories (Q243). Paths via `child_path`, like `targets()`.
@@ -516,5 +551,79 @@ impl PanelState {
             }
         }
         summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_empty() -> (tempfile::TempDir, PanelState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        (dir, panel)
+    }
+
+    fn file_entry(name: &str) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind: EntryKind::File,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }
+    }
+
+    /// T200 review BLOCKER B4: `target_names()` must give back a tricky
+    /// remote name's own exact bytes, never something re-derived by
+    /// parsing `targets()`'s own `PathBuf` - `Path::file_name()` reads a
+    /// literal `\` inside a Unix file name (legal there, a path separator
+    /// on Windows) as a path component, and returns `None` entirely for a
+    /// name ending in `..`, which `app.rs` code built on `file_name()`
+    /// alone used to fall back to an empty name for - `RemotePath::
+    /// child("")` on a non-root parent resolves to the parent folder
+    /// *itself*, silently making it a transfer/delete target.
+    #[test]
+    fn target_names_gives_back_the_cursor_entrys_exact_name_with_a_backslash_or_trailing_dotdot() {
+        let (_dir, mut panel) = open_empty();
+
+        panel.entries = vec![file_entry(r"a\b")];
+        panel.cursor = 0;
+        assert_eq!(panel.target_names(), vec![r"a\b".to_string()]);
+        // What `target_names()` avoids: `targets()`'s own `PathBuf`
+        // (`self.path.join(r"a\b")`, Windows reads `\` as a separator)
+        // does not give the real name back through `file_name()`.
+        assert_ne!(
+            panel.targets()[0].file_name().and_then(|n| n.to_str()),
+            Some(r"a\b")
+        );
+
+        panel.entries = vec![file_entry(r"a\..")];
+        panel.cursor = 0;
+        assert_eq!(panel.target_names(), vec![r"a\..".to_string()]);
+        assert_eq!(
+            panel.targets()[0].file_name(),
+            None,
+            "Path::file_name() is None for a path ending in `..` - target_names() never is"
+        );
+    }
+
+    /// `target_names()` mirrors `targets()`'s own marked-vs-cursor rule
+    /// (F1.13) exactly, in the same order.
+    #[test]
+    fn target_names_mirrors_targets_marked_rows_in_listing_order() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![
+            file_entry("m.txt"),
+            file_entry("a.txt"),
+            file_entry("z.txt"),
+        ];
+        panel.toggle_mark_at(2);
+        panel.toggle_mark_at(0);
+
+        assert_eq!(
+            panel.target_names(),
+            vec!["m.txt".to_string(), "z.txt".to_string()]
+        );
     }
 }

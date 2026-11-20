@@ -1689,6 +1689,7 @@ fn copy_command_prefills_a_single_file_target_with_the_other_panels_path_and_the
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Copy);
             assert_eq!(sources, &vec![state.left.path.join("a.txt")]);
@@ -1732,6 +1733,7 @@ fn copy_command_prefills_a_single_directory_target_with_the_other_panels_path_an
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Copy);
             assert_eq!(sources, &vec![left_dir.path().join("subdir")]);
@@ -1781,6 +1783,7 @@ fn copy_command_prefills_several_marked_items_with_the_other_panels_path_and_a_t
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Copy);
             let mut expected_sources =
@@ -2181,6 +2184,7 @@ fn move_command_prefills_a_single_file_target_with_the_other_panels_path_and_the
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Move);
             assert_eq!(sources, &vec![state.left.path.join("a.txt")]);
@@ -2227,6 +2231,7 @@ fn move_command_prefills_a_single_directory_target_with_the_other_panels_path_an
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Move);
             assert_eq!(sources, &vec![left_dir.path().join("subdir")]);
@@ -2276,6 +2281,7 @@ fn move_command_prefills_several_marked_items_with_the_other_panels_path_and_a_t
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Move);
             let mut expected_sources =
@@ -14215,6 +14221,8 @@ fn copy_confirm_into_an_open_share_copies_the_real_file_and_the_share_panel_list
             sources: vec![net.local.path().join("b.txt")],
             text: r"\\srv\share\b.txt".to_string(),
             error: None,
+            checking: None,
+            source_remote: None,
         })
     );
 
@@ -17226,6 +17234,7 @@ fn drop_on_the_inactive_panel_activates_it_and_opens_the_copy_dialog() {
             sources,
             text,
             error,
+            ..
         }) => {
             assert_eq!(*kind, OpKind::Copy);
             assert_eq!(sources, &vec![source]);
