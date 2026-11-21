@@ -1540,6 +1540,45 @@ fn await_next(rig: &mut Rig) {
     await_result(rig, target);
 }
 
+/// Waits (10s deadline, default by the caller) until `rig.state.dialog` is
+/// `Some(Dialog::Error { .. })`, draining `poll_net` along the way - the
+/// condition-based alternative to `await_next` a dispatched navigation that
+/// is expected to fail (e.g. a scripted `ConnectionLost` on `Command::GoUp`)
+/// needs once *another* background repaint can land in the same window.
+///
+/// Found by chasing down an intermittent failure: `await_next`'s own "wait
+/// for exactly one more repaint" only works while the repaint it is told to
+/// wait for is the only one in flight - but `AppState::on_job_event`'s
+/// `Finished` arm (F3.11) unconditionally kicks off a *silent* background
+/// refresh of both panels the moment an earlier job (e.g. a previous
+/// settled-save upload, right here in
+/// `two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_upload_in_order`)
+/// finishes - and that refresh's own worker thread calls the exact same
+/// shared `repaint` callback `await_next`'s counter watches once ITS result
+/// lands, whenever that happens to be. If it lands in the same window as a
+/// `GoUp` this test dispatches right after, `await_next` can advance past
+/// that unrelated repaint instead of the real one, leaving `cancel_dialog`
+/// cancel nothing and the real (non-silent) `Failed` result - and the Error
+/// dialog it opens - to surface later still, inside a subsequent
+/// `wait_for_create_count`'s own `poll_net` drain, where nothing expects it.
+/// Waiting on the dialog itself, rather than counting repaints, survives any
+/// number of unrelated ones landing first.
+fn wait_for_error_dialog(rig: &mut Rig, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        rig.state.poll_net(Instant::now());
+        if matches!(rig.state.dialog, Some(Dialog::Error { .. })) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for an Error dialog, got {:?}",
+            rig.state.dialog
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Waits (10s deadline) for `state.jobs`'s current job to report
 /// `JobEvent::Finished`, applying every event via `state.on_job_events`
 /// along the way - `tests/app.rs`'s own `wait_for_job_to_finish`, reused
@@ -2777,19 +2816,115 @@ fn create_count(rig: &Rig, path: &RemotePath) -> usize {
         .count()
 }
 
+/// The number of `Call::List(path)` calls `rig.srv_fs` has recorded for
+/// `path` so far - `list_count`'s own counterpart to `create_count`, for a
+/// caller that needs to tell a *background* `List` (e.g. `AppState::
+/// on_job_event`'s own F3.11 "both panels refresh" silent read, below) apart
+/// from one it is about to deliberately trigger itself.
+fn list_count(rig: &Rig, path: &RemotePath) -> usize {
+    rig.srv_fs
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::List(p) if p == path))
+        .count()
+}
+
+/// Waits (bounded by `timeout`) until `rig.srv_fs` has recorded more
+/// `Call::List(path)` calls than `baseline`, draining `poll_net` along the
+/// way.
+///
+/// Review MINOR, round N:
+/// `two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_upload_in_order`
+/// calls this, right after each save's own `wait_for_create_count`, to let
+/// that very `Finished` event's own F3.11 silent refresh of the Left panel
+/// (still showing `/home/bob`, the save's own folder, never the `/home` this
+/// test scripts to fail - see `wait_for_create_count`'s doc comment for why
+/// that refresh runs at all) actually land before the test moves on to
+/// script a fresh failure and drop the session again for the next round.
+/// Without this, that refresh's own `get_or_connect` can still be in flight
+/// when the test's own next `Command::GoUp` drops the session out from under
+/// it: if the refresh then finds the session already gone, it reconnects on
+/// its own - substituting an accidental extra `connect()` (or, depending on
+/// exactly how the two interleave, an entirely spurious one on top) for the
+/// one `connects().len()` below expects to come only from that round's own
+/// deliberate drop/reconnect.
+fn wait_for_list_count(rig: &mut Rig, path: &RemotePath, baseline: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        rig.state.poll_net(Instant::now());
+        if list_count(rig, path) > baseline {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a List({path:?}) call past baseline {baseline}, got {}",
+            list_count(rig, path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether any job is currently "in flight" from `AppState`'s own point of
+/// view: submitted but not yet started (still sitting in `ops.queued`,
+/// `AppState::submit_job`'s own bookkeeping, removed only once
+/// `JobEvent::Started` is drained), or started but not yet finished
+/// (`ops.running` is `Some`, cleared only once `JobEvent::Finished` is
+/// drained). Shared by every "wait until an upload has not just recorded its
+/// write but fully finished" loop - `wait_for_create_count` below and the
+/// equivalent inline loop in
+/// `two_queued_edit_uploads_never_interleave_even_when_the_first_is_still_running`
+/// both call this, rather than each growing its own slightly-different
+/// not-quite-right version of it (review MAJOR 1, round N: that inline loop
+/// had exactly the same mid-write-read race `wait_for_create_count` did,
+/// independently, before this was factored out).
+fn job_in_flight(rig: &Rig) -> bool {
+    !rig.state.ops.queued.is_empty() || rig.state.ops.running.is_some()
+}
+
 /// Waits (10s deadline by the caller) until `rig.srv_fs` has recorded at
-/// least `count` `Call::Create(path)` calls, draining `poll_net` and
-/// `jobs`/`on_job_events` along the way so the edit watch's own settled-save
-/// event is picked up and its upload actually runs (`JobQueue`'s worker
-/// thread does the real work independently of polling, but `poll_net` is
-/// what submits the job in the first place).
+/// least `count` `Call::Create(path)` calls AND [`job_in_flight`] is false,
+/// draining `poll_net` and `jobs`/`on_job_events` along the way so the edit
+/// watch's own settled-save event is picked up and its upload actually runs
+/// (`JobQueue`'s worker thread does the real work independently of polling,
+/// but `poll_net` is what submits the job in the first place).
+///
+/// The `job_in_flight` half matters just as much as the count: found by
+/// chasing down an intermittent failure (one `cargo test` run in several)
+/// `LocalDirFs::create` records its `Call::Create(path)` entry *before* it
+/// ever opens the file, let alone before `upload_job`'s own `write`/`finish`
+/// calls on the returned writer land the real bytes and let the job's
+/// closure return - so a caller that moves on (reads the server file's
+/// content, or starts another background request) the instant `create_count`
+/// reaches `count` can still observe the file mid-write.
+///
+/// Round N (review MAJOR 2): an earlier version of this checked
+/// `ops.running.is_none()` alone, reasoning that `JobEvent::Started` must
+/// already have been drained (flipping `running` to `Some`) before its own
+/// `Create` could be recorded, "same channel, same order" - which is wrong:
+/// `Create` is never on the job-event channel at all, it goes straight into
+/// `LocalDirFs`'s own call log from the worker thread, fully independent of
+/// when this loop's own `jobs.poll()` call (earlier in the very same
+/// iteration) happens to drain `Started`. The actual sequence that broke it:
+/// `poll_net` submits the job (`AppState::submit_job` pushes onto
+/// `ops.queued` right there, on this thread) -> this iteration's
+/// `jobs.poll()` runs immediately after and finds nothing yet (the worker
+/// hasn't even been scheduled) -> *then*, still within the same iteration,
+/// the worker thread sends `Started` and records `Create` before the count
+/// check below runs - so `create_count` was already satisfied while
+/// `running` was still the OLD `None` left over from before this job was
+/// even submitted. `ops.queued`, not `ops.running`, is what actually rules
+/// that window out: `submit_job`'s push onto it happens synchronously on
+/// this same thread, inside this same `poll_net` call, strictly before the
+/// worker can possibly have done anything with the job at all - so it is
+/// never empty during that exact gap, whatever the worker thread's own
+/// timing turns out to be.
 fn wait_for_create_count(rig: &mut Rig, path: &RemotePath, count: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
         rig.state.poll_net(Instant::now());
         let events = rig.state.jobs.poll();
         rig.state.on_job_events(events);
-        if create_count(rig, path) >= count {
+        if create_count(rig, path) >= count && !job_in_flight(rig) {
             return;
         }
         assert!(
@@ -3510,6 +3645,7 @@ fn two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_uploa
         .child("home")
         .child("bob")
         .child("notes.txt");
+    let home_bob = RemotePath::root().child("home").child("bob");
     let server_file = rig._dirs[0]
         .path()
         .join("home")
@@ -3522,9 +3658,14 @@ fn two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_uploa
         RemoteError::ConnectionLost("gone".to_string()),
     );
     rig.state.dispatch(Command::GoUp);
-    await_next(&mut rig);
+    wait_for_error_dialog(&mut rig, Duration::from_secs(10));
     rig.state.cancel_dialog();
 
+    // Captured before this save's own upload job even exists, let alone
+    // finishes - see `wait_for_list_count`'s own doc comment for why this
+    // must be taken this early (before the Left panel's own `/home/bob` can
+    // possibly have been silently re-listed by a job's F3.11 refresh yet).
+    let home_bob_listed_so_far = list_count(&rig, &home_bob);
     std::fs::write(&temp_file, b"first edit after drop").expect("write temp file");
     wait_for_create_count(&mut rig, &notes_path, 1, Duration::from_secs(10));
     assert_eq!(
@@ -3535,6 +3676,17 @@ fn two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_uploa
         rig.state.dialog, None,
         "the first reconnect never opened a dialog"
     );
+    // Let the Finished event's own F3.11 silent refresh of `/home/bob`
+    // actually land (review MINOR, round N) before scripting another
+    // failure and dropping the session again - otherwise that refresh's own
+    // reconnect can race the next round's `Command::GoUp`, see
+    // `wait_for_list_count`'s own doc comment.
+    wait_for_list_count(
+        &mut rig,
+        &home_bob,
+        home_bob_listed_so_far,
+        Duration::from_secs(10),
+    );
 
     // Drop #2, save #2: must reconnect and upload too, not just the first.
     rig.srv_fs.fail(
@@ -3542,7 +3694,7 @@ fn two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_uploa
         RemoteError::ConnectionLost("gone".to_string()),
     );
     rig.state.dispatch(Command::GoUp);
-    await_next(&mut rig);
+    wait_for_error_dialog(&mut rig, Duration::from_secs(10));
     rig.state.cancel_dialog();
 
     std::fs::write(&temp_file, b"second edit, after a second drop, much longer")
@@ -3699,7 +3851,14 @@ fn two_queued_edit_uploads_never_interleave_even_when_the_first_is_still_running
         rig.state.poll_net(Instant::now());
         let events = rig.state.jobs.poll();
         rig.state.on_job_events(events);
-        if count_creates(&gated_fs, &notes_path) >= 2 {
+        // Review MAJOR 1, round N: also wait for `job_in_flight` to go
+        // false, the same `wait_for_create_count` fix for the same
+        // mid-write-read race (its own doc comment has the full story) -
+        // `count_creates` alone reaching 2 only means the second job's own
+        // `create` call was *recorded*, not that its `write`/`finish` (and
+        // the content assertion right below, which reads the real file)
+        // have actually landed yet.
+        if count_creates(&gated_fs, &notes_path) >= 2 && !job_in_flight(&rig) {
             break;
         }
         assert!(
