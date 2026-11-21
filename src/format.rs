@@ -81,10 +81,12 @@ pub const ELLIPSIS: &str = "\u{2026}";
 /// T44/F1.9, F12.1): `path` unchanged when `fits(path)` already holds (no
 /// `ELLIPSIS` added at all). Otherwise, whole leading path components are
 /// dropped - one at a time, keeping the separators (`\` and `/`) exactly as
-/// written rather than normalizing them - until [`ELLIPSIS`] + `\` + the
-/// remaining trailing components fits; the longest such run (the fewest
-/// components dropped) wins. If even `ELLIPSIS` + `\` + the last component
-/// alone does not fit, the last component itself is elided character by
+/// written rather than normalizing them - until [`ELLIPSIS`] + the separator
+/// that was just cut at + the remaining trailing components fits (so a
+/// `/`-separated remote URL keeps its own `/`, never a hard-coded `\`); the
+/// longest such run (the fewest components dropped) wins. If even
+/// `ELLIPSIS` + that separator + the last component alone does not fit, the
+/// last component itself is elided character by
 /// character instead (whole `char`s only, so a multi-byte UTF-8 sequence is
 /// never split in the middle): `ELLIPSIS` + the longest trailing run of its
 /// characters that fits. If nothing fits even then, `ELLIPSIS` alone is
@@ -118,16 +120,18 @@ pub fn elide_path_front(path: &str, fits: impl Fn(&str) -> bool) -> String {
     // longest-fitting run, since dropping more leading components only ever
     // shortens the candidate further.
     for &sep in &separators {
+        let sep_char = &path[sep..sep + 1];
         let suffix = &path[sep + 1..];
-        let candidate = format!("{ELLIPSIS}\\{suffix}");
+        let candidate = format!("{ELLIPSIS}{sep_char}{suffix}");
         if fits(&candidate) {
             return candidate;
         }
     }
 
-    // Not even `ELLIPSIS\<last component>` fits (or `path` had no separator
-    // at all, so the whole thing is "the last component") - fall back to
-    // eliding the last component's own characters, without the `\`.
+    // Not even `ELLIPSIS` + separator + <last component> fits (or `path` had
+    // no separator at all, so the whole thing is "the last component") -
+    // fall back to eliding the last component's own characters, without the
+    // separator.
     let last_component = match separators.last() {
         Some(&sep) => &path[sep + 1..],
         None => path,
@@ -354,6 +358,22 @@ mod tests {
     fn elide_path_front_never_splits_a_multibyte_char() {
         let path = r"D:\Projekty\žltý kôň\dokumenty";
         assert_eq!(elide_path_front(path, fits_n(16)), "…\\dokumenty");
+    }
+
+    // F41 (T207/T208 UX review finding): a remote sftp:// URL is separated
+    // throughout by `/`, never `\` - the split must reuse that separator
+    // instead of hard-coding the Windows one, or the result reads as a
+    // mixed-separator path (e.g. "…\c" for an all-`/` input).
+    #[test]
+    fn elide_path_front_remote_url_uses_its_own_separator() {
+        assert_eq!(elide_path_front("sftp://bob@srv/a/b/c", fits_n(4)), "…/c");
+    }
+
+    // The local Windows case must still use `\`, since that is genuinely
+    // its own separator - no regression from the fix above.
+    #[test]
+    fn elide_path_front_local_path_still_uses_backslash() {
+        assert_eq!(elide_path_front(r"C:\a\b\c\d\e\f\g\h", fits_n(4)), "…\\h");
     }
 
     // F12.1's prompt, through `cd_prompt`.
