@@ -18843,7 +18843,7 @@ verifier). Each one must be noted and justified in that task's report.
     the other.
   Deps: T201, T204, T205, T206, T208.
 
-- [ ] T231 (diagnostics, no F-number - not part of the reference app's observed behavior, requested
+- [x] T231 (diagnostics, no F-number - not part of the reference app's observed behavior, requested
   directly by the user during T209's manual testing to unblock a reproducible crash they could not
   get any information about). When built with
   `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` (a pending, still-uncommitted
