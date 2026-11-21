@@ -10,6 +10,7 @@
 //! `Command::Delete` is wired to `Dialog::ConfirmDelete` (T20, F5.1-F5.5).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -68,6 +69,10 @@ use crate::settings::{
     WindowSettings,
 };
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
+use crate::viewer::embed::{
+    is_embeddable_name, EmbedSession, ExternalAppHost, HostError, HostWindow, LaunchedApp,
+    NoAppHost,
+};
 use crate::viewer::Viewer;
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -825,6 +830,22 @@ pub struct AppState {
     /// confused with a later one's. `AppState::new`/`new_with_repaint` start
     /// this at 1.
     next_viewer_id: u64,
+    /// F42 (T212, 5.22): launches a file's default application and manages
+    /// its reparented window. `AppState::new`/`new_with_repaint` install
+    /// [`NoAppHost`] (F42.11): its `supported()` is `false`, so
+    /// `open_internal_viewer`/`open_internal_viewer_shown` never start an
+    /// embedded viewer in a test that does not install a fake host, and F3
+    /// behaves exactly as F36. Only `main.rs` (T214) installs the real
+    /// `Win32AppHost`.
+    pub app_host: Arc<dyn ExternalAppHost>,
+    /// Where the background `host.launch` thread (`AppState::embed_host_
+    /// window`) sends its result - `(viewer id, launch result)`, mirroring
+    /// `edit_tx`/`edit_rx`'s own shape (5.22 "Launching"). `AppState::
+    /// poll_embeds` drains this. A result for a viewer id no longer in
+    /// `self.viewers` (closed before the launch finished) is dropped there
+    /// without ever touching `app_host` - see that method's own doc comment.
+    embed_tx: Sender<(u64, Result<LaunchedApp, HostError>)>,
+    embed_rx: Receiver<(u64, Result<LaunchedApp, HostError>)>,
     /// T186 (F40.8, Q208): allocates the temporary files an archive member's
     /// View/Open unpacks into (`start_unpack`). `new`/`new_with_repaint`
     /// default this to the real process-wide `archive::temp::session_dir()`
@@ -2200,6 +2221,7 @@ impl AppState {
         let (remote_tx, remote_rx) = mpsc::channel();
         let (remote_check_tx, remote_check_rx) = mpsc::channel();
         let (edit_tx, edit_rx) = mpsc::channel();
+        let (embed_tx, embed_rx) = mpsc::channel();
         let job_repaint = repaint.clone();
         Self {
             left,
@@ -2230,6 +2252,9 @@ impl AppState {
             key_help_focus_request: false,
             viewers: Vec::new(),
             next_viewer_id: 1,
+            app_host: Arc::new(NoAppHost),
+            embed_tx,
+            embed_rx,
             temp_files: TempFiles::new(crate::archive::temp::session_dir()),
             compares: Vec::new(),
             next_compare_id: 1,
@@ -7899,12 +7924,58 @@ session only."
     /// show_windows` calls this, outside its own per-viewer closure, for Esc,
     /// the native close button or Alt+F4 on that window. Removes only the
     /// `Viewer` with this `id`; every other open viewer (including another
-    /// one on the same file, F36.4) is untouched. Dropping the `Viewer` drops
-    /// its `FileSource`, which drops its open file handle - there is nothing
-    /// else to clean up (F36.4: "Nothing else changes: not the main window,
-    /// the other viewers, the panels, dialogs or jobs").
+    /// one on the same file, F36.4) is untouched.
+    ///
+    /// F42.8 (T212): now takes the `Viewer` out (rather than just dropping
+    /// it in place via `retain`) so its `embed`, when `Some`, can be given
+    /// back to `self.app_host` via [`EmbedSession::release`] before it is
+    /// dropped - restoring the embedded application's window and asking it
+    /// to close, never killing it. Every other state (including `None`)
+    /// simply drops whatever `embed` is holding, exactly as `retain` used
+    /// to. Dropping the `Viewer` itself drops its `FileSource`, which drops
+    /// its open file handle - there is nothing else to clean up (F36.4:
+    /// "Nothing else changes: not the main window, the other viewers, the
+    /// panels, dialogs or jobs").
     pub fn close_viewer(&mut self, id: u64) {
-        self.viewers.retain(|viewer| viewer.id != id);
+        let Some(pos) = self.viewers.iter().position(|viewer| viewer.id == id) else {
+            return;
+        };
+        let viewer = self.viewers.remove(pos);
+        if let Some(embed) = viewer.embed {
+            embed.release(&*self.app_host);
+        }
+    }
+
+    /// F42.2 (T212): builds `Viewer::embed` for a freshly opened viewer when
+    /// every F42.2 condition holds, judged by `shown`'s own file name - an
+    /// archive member or a remote file is judged by its own name, not the
+    /// temporary copy's path (F40.8/F41.13). `file` is the real path the
+    /// external application is actually launched on, which differs from
+    /// `shown` for exactly those two cases. The `Viewer` setting being empty
+    /// (F42.2 condition 1) is not checked here - both callers already only
+    /// reach this when it is, the same precondition `open_internal_viewer`/
+    /// `open_internal_viewer_shown` always had.
+    ///
+    /// Review round 1 (MINOR 3): uses [`display_file_name`] - the same
+    /// helper T202 added for exactly this (a remote `shown` is a URL, not a
+    /// Windows path) - not `Path::file_name()` directly. `Path::file_name()`
+    /// mis-parses a POSIX remote name that happens to contain a literal
+    /// backslash (truncating it, so every F42.4/F42.5/F42.7/Q235 message
+    /// would show the wrong name) and gives `None` outright for one ending
+    /// in `..` (so that file could never embed at all) - exactly the two
+    /// cases `display_file_name` exists to get right.
+    fn maybe_start_embed(&self, file: &Path, shown: &Path, now: Instant) -> Option<EmbedSession> {
+        if !self.settings.programs.embed_external_viewers {
+            return None;
+        }
+        if !self.app_host.supported() {
+            return None;
+        }
+        let name = display_file_name(shown)?;
+        if !is_embeddable_name(&name) {
+            return None;
+        }
+        Some(EmbedSession::new(file.to_path_buf(), name, now))
     }
 
     /// F36.1/F36.3 (T131): opens one more independent viewer window on
@@ -7913,34 +7984,172 @@ session only."
     /// pushes the new `Viewer` (F36.4: always one more, even for a file
     /// already open in another viewer) with the next never-reused id; on
     /// `Err`, shows F36.3's `Cannot open "<path>": <reason>` and opens no
-    /// viewer.
+    /// viewer - so, per F42.2, that error always comes before any embedded-
+    /// viewer launch could even be considered.
+    ///
+    /// F42.2 (T212): on success, also starts embedded mode
+    /// (`maybe_start_embed`) when every F42.2 condition holds, judged by
+    /// `path`'s own name (there is no separate "shown" name for a plain
+    /// local file).
     fn open_internal_viewer(&mut self, path: PathBuf) {
         let id = self.next_viewer_id;
         self.next_viewer_id += 1;
         match Viewer::open(id, path.clone()) {
-            Ok(viewer) => self.viewers.push(viewer),
+            Ok(mut viewer) => {
+                viewer.embed = self.maybe_start_embed(&path, &path, Instant::now());
+                self.viewers.push(viewer);
+            }
             Err(e) => self.show_error(format!("Cannot open \"{}\": {e}", path.display())),
         }
     }
 
     /// T186's own counterpart to [`AppState::open_internal_viewer`] (F40.8):
     /// opens the built-in viewer on `file` (an archive member's freshly
-    /// extracted temporary copy), with `shown` - the member's own archive
-    /// path - recorded separately via `Viewer::open_shown` (Q178's title
-    /// format, `ui/viewer_view.rs::viewer_title`). On the (practically
-    /// unreachable, since `file` was just written successfully) `Err` case,
-    /// shows `Cannot open "<shown>": <reason>`, consistently with every
-    /// other F40.8 error - never the real temporary path, which would be
-    /// meaningless to the user.
+    /// extracted temporary copy, or F41.13's downloaded remote copy), with
+    /// `shown` (the member's own archive path, or the remote file's own URL)
+    /// recorded separately via `Viewer::open_shown` (Q178's title format,
+    /// `ui/viewer_view.rs::viewer_title`). On the (practically unreachable,
+    /// since `file` was just written successfully) `Err` case, shows
+    /// `Cannot open "<shown>": <reason>`, consistently with every other
+    /// F40.8/F41.13 error - never the real temporary path, which would be
+    /// meaningless to the user. Also still comes before any embedded-viewer
+    /// launch (F42.2), since that only happens below, in the `Ok` arm.
+    ///
+    /// F42.2 (T212): on success, also starts embedded mode
+    /// (`maybe_start_embed`) when every F42.2 condition holds, judged by
+    /// `shown`'s own name - the member's or remote file's own name, not the
+    /// temporary copy's.
     fn open_internal_viewer_shown(&mut self, file: PathBuf, shown: PathBuf) {
         let id = self.next_viewer_id;
         self.next_viewer_id += 1;
-        match Viewer::open_shown(id, file, shown.clone()) {
-            Ok(viewer) => self.viewers.push(viewer),
+        match Viewer::open_shown(id, file.clone(), shown.clone()) {
+            Ok(mut viewer) => {
+                viewer.embed = self.maybe_start_embed(&file, &shown, Instant::now());
+                self.viewers.push(viewer);
+            }
             Err(e) => self.show_error(format!(
                 "Cannot open \"{}\": {e}",
                 self.display_path(&shown)
             )),
+        }
+    }
+
+    /// F42 (T212, 5.22 "Launching"): the UI reports the viewer's own native
+    /// window (or that it has none/gave up, `w: None`) for the viewer `
+    /// viewer_id`'s `embed` session - a no-op when that viewer no longer
+    /// exists, has no `embed` session, or `EmbedSession::set_host_window`
+    /// says there is nothing to launch yet (already past `WaitingForHost`,
+    /// a late or duplicate report, 5.22's own rule). Otherwise spawns the
+    /// background thread that actually calls `host.launch` (the only
+    /// blocking method on [`ExternalAppHost`], 5.22: "the app only ever
+    /// calls on a background thread"), with `cwd` the file's own folder; the
+    /// thread sends `(viewer_id, result)` on `embed_tx` and calls `repaint`
+    /// once done, mirroring `start_edit_watch`'s own shape.
+    ///
+    /// Two failure modes that are not an `ExternalAppHost::launch` `Err`
+    /// (review round 1, MAJOR 1) must still leave the session reaching a
+    /// final state, never stuck at `Launching` forever showing "Opening...
+    /// " with nothing to ever clear it:
+    /// - a panic inside `host.launch` itself (a real risk once T214's
+    ///   FFI-heavy `Win32AppHost` lands) is caught with `catch_unwind`,
+    ///   mirroring `jobs.rs`'s own "a panic inside a job executor must not
+    ///   leave it stuck running" rule, and reported as an ordinary
+    ///   `HostError::Other` result sent on `embed_tx` exactly as a real
+    ///   `Err` would be;
+    /// - the OS failing to create the thread at all (`Builder::spawn`'s own
+    ///   `Err`, vanishingly rare but possible) never even starts the
+    ///   closure above, so there is nothing left to send on `embed_tx` at
+    ///   all - this calls `on_launched` directly, synchronously, with the
+    ///   failure, so the session still reaches `Failed` right away.
+    pub fn embed_host_window(&mut self, viewer_id: u64, w: Option<HostWindow>, now: Instant) {
+        let Some(viewer) = self.viewers.iter_mut().find(|v| v.id == viewer_id) else {
+            return;
+        };
+        let Some(embed) = viewer.embed.as_mut() else {
+            return;
+        };
+        if !embed.set_host_window(w, now) {
+            return;
+        }
+        let file = embed.file.clone();
+        let cwd = file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| file.clone());
+        let host = self.app_host.clone();
+        let tx = self.embed_tx.clone();
+        let repaint = self.repaint.clone();
+        let spawned = std::thread::Builder::new()
+            .name("embed-launch".to_string())
+            .spawn(move || {
+                let result = panic::catch_unwind(AssertUnwindSafe(|| host.launch(&file, &cwd)))
+                    .unwrap_or_else(|_| {
+                        Err(HostError::Other(
+                            "the launch failed unexpectedly".to_string(),
+                        ))
+                    });
+                let _ = tx.send((viewer_id, result));
+                repaint();
+            });
+        if let Err(e) = spawned {
+            if let Some(viewer) = self.viewers.iter_mut().find(|v| v.id == viewer_id) {
+                if let Some(embed) = viewer.embed.as_mut() {
+                    embed.on_launched(Err(HostError::Launch(e.to_string())), &*self.app_host, now);
+                }
+            }
+        }
+    }
+
+    /// F42 (T212, 5.22 "poll_embeds"): drains `embed_rx` - every background
+    /// launch result since the last call - then runs one non-blocking
+    /// `EmbedSession::poll` pass for every viewer that still has one. Called
+    /// once per frame, independently of `poll_net`/any open dialog: an
+    /// embedded viewer's own progress has nothing to do with panel
+    /// navigation (unlike `poll_edit_watches`, which `poll_net` does drive,
+    /// this is `ui/viewer_view.rs`'s (T213) own call to make - T212 only
+    /// wires the method itself up).
+    ///
+    /// A result whose `viewer_id` no longer matches any open `Viewer` (it
+    /// was closed while the launch was still running) is dropped here
+    /// without ever calling anything on `self.app_host` - the `LaunchedApp`
+    /// the result carries (and, once T214 gives it a real process handle,
+    /// whatever that handle owns) is simply dropped at the end of this loop
+    /// iteration, exactly as "closing a viewer that is still at 'Opening...'
+    /// never touches the application" (F42.8) requires: if its window ever
+    /// does appear later, it stays an ordinary, separate window, never
+    /// reparented. A viewer whose `embed` is `None` (every viewer that never
+    /// started embedding at all) is likewise just skipped.
+    pub fn poll_embeds(&mut self, now: Instant) {
+        while let Ok((id, result)) = self.embed_rx.try_recv() {
+            let Some(viewer) = self.viewers.iter_mut().find(|v| v.id == id) else {
+                continue;
+            };
+            if let Some(embed) = viewer.embed.as_mut() {
+                embed.on_launched(result, &*self.app_host, now);
+            }
+        }
+        for viewer in &mut self.viewers {
+            if let Some(embed) = viewer.embed.as_mut() {
+                embed.poll(&*self.app_host, now);
+            }
+        }
+    }
+
+    /// F42.8 (T212): releases every currently embedded viewer's application
+    /// back to its own window - called once, on the frame the main window's
+    /// close is actually approved (`ui/mod.rs`, T213), before
+    /// `disconnect_all` and `ViewportCommand::Close`, within the F23.10 exit
+    /// budget. Takes (`Option::take`) each viewer's `embed`, so a `Viewer`
+    /// whose session was already `Fallback`/`Closed`/`Failed` (nothing to
+    /// give back) or had no `embed` at all is untouched; only `Embedded`
+    /// actually calls `self.app_host.release` (`EmbedSession::release`'s own
+    /// rule). `release` itself posts its restore/`WM_CLOSE` asynchronously
+    /// and does not wait, so this method never blocks.
+    pub fn release_all_embeds(&mut self) {
+        for viewer in &mut self.viewers {
+            if let Some(embed) = viewer.embed.take() {
+                embed.release(&*self.app_host);
+            }
         }
     }
 
@@ -8978,6 +9187,10 @@ mod tests {
     use crate::net::Mount;
     use crate::remote::RemoteListing;
     use crate::theme::{DARK, LIGHT};
+    use crate::viewer::embed::{
+        EmbedHandle, EmbedState, ForeignWindow, PhysRect, EMBED_ALIVE_POLL_INTERVAL,
+    };
+    use std::sync::Mutex;
 
     /// Review MINOR (round 2): `display_file_name` must give back a
     /// remote item's *real* name, backslash and all, rather than
@@ -11719,5 +11932,1101 @@ replaced by its administrator."
             ),
             None => panic!("a no-op F3 press must not clear an unrelated pending Archive"),
         }
+    }
+
+    // ---- T212 (F42): app wiring - Viewer::embed, the launch thread,
+    // poll_embeds, close_viewer's release, release_all_embeds -----------
+
+    /// T212's own fake [`ExternalAppHost`] - deliberately a fresh one, not
+    /// shared with `viewer::embed`'s own `#[cfg(test)]` fake or
+    /// `tests/viewer_embed.rs`'s, per this project's tester convention of
+    /// never leaning on a previous round's own fake. `launch` is the one
+    /// method actually invoked from a real background thread here
+    /// (`AppState::embed_host_window` spawns one, 5.22 "Launching") - every
+    /// other method mirrors `viewer::embed`'s own fake's shape.
+    struct FakeAppHost {
+        launch_result: Mutex<Option<Result<LaunchedApp, HostError>>>,
+        /// The default `launch` result's own `pid` (when `launch_result`
+        /// was never scripted) - a fresh one per call, so two viewers
+        /// launched through the same shared fake (the `release_all_embeds`
+        /// test) get distinct `LaunchedApp`s and so distinct `poll_calls`
+        /// keys below, exactly as two real, independent processes would.
+        next_pid: Mutex<u32>,
+        /// Review round 1 (MAJOR 1): when `true`, `launch` panics instead
+        /// of returning - proving `embed_host_window`'s background thread
+        /// catches that rather than silently dropping the result forever.
+        panic_on_launch: Mutex<bool>,
+        /// Review round 1 (MINOR 4): when `Some`, `launch` blocks on this
+        /// receiver before doing anything else, so a test can close the
+        /// viewer while the background thread is provably still in
+        /// `launch` itself, then release the gate and observe what happens
+        /// once the (now-late) result actually lands.
+        launch_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        find_window_at_poll: Mutex<Option<u32>>,
+        /// `find_window`'s own poll count, *per `LaunchedApp::pid`* (not a
+        /// single shared counter) - so scripting "found on poll 3" for one
+        /// session's `LaunchedApp` is never thrown off by another session's
+        /// own `find_window` calls on the same fake.
+        poll_calls: Mutex<HashMap<u32, u32>>,
+        exited: Mutex<bool>,
+        embed_err: Mutex<Option<HostError>>,
+        is_alive_result: Mutex<bool>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeAppHost {
+        fn new() -> Self {
+            Self {
+                launch_result: Mutex::new(None),
+                next_pid: Mutex::new(1000),
+                panic_on_launch: Mutex::new(false),
+                launch_gate: Mutex::new(None),
+                find_window_at_poll: Mutex::new(None),
+                poll_calls: Mutex::new(HashMap::new()),
+                exited: Mutex::new(false),
+                embed_err: Mutex::new(None),
+                is_alive_result: Mutex::new(true),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn clear_calls(&self) {
+            self.calls.lock().unwrap().clear();
+        }
+
+        /// Scripts `launch`'s own result for its *next* call; consumed once
+        /// (`Option::take`). Defaults to `Ok` with a fresh `pid` when never
+        /// called.
+        fn set_launch_result(&self, r: Result<LaunchedApp, HostError>) {
+            *self.launch_result.lock().unwrap() = Some(r);
+        }
+
+        /// Review round 1 (MAJOR 1): makes the next `launch` call panic
+        /// instead of returning.
+        fn set_panic_on_launch(&self, v: bool) {
+            *self.panic_on_launch.lock().unwrap() = v;
+        }
+
+        /// Review round 1 (MINOR 4): the next `launch` call blocks until
+        /// the returned `Sender` is sent to (or dropped).
+        fn gate_launch(&self) -> std::sync::mpsc::Sender<()> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            *self.launch_gate.lock().unwrap() = Some(rx);
+            tx
+        }
+
+        fn set_find_window_at_poll(&self, poll: u32) {
+            *self.find_window_at_poll.lock().unwrap() = Some(poll);
+        }
+
+        fn set_exited(&self, v: bool) {
+            *self.exited.lock().unwrap() = v;
+        }
+
+        fn set_embed_err(&self, e: HostError) {
+            *self.embed_err.lock().unwrap() = Some(e);
+        }
+
+        /// Review round 1 (MAJOR 2): was a dead knob (set, never read) -
+        /// this is the missing setter that actually lets a test drive
+        /// `is_alive` to `false` and reach `EmbedState::Closed`.
+        fn set_is_alive(&self, v: bool) {
+            *self.is_alive_result.lock().unwrap() = v;
+        }
+    }
+
+    impl ExternalAppHost for FakeAppHost {
+        fn supported(&self) -> bool {
+            true
+        }
+
+        fn launch(&self, file: &Path, cwd: &Path) -> Result<LaunchedApp, HostError> {
+            // MINOR 4: block here, before anything else is recorded, so a
+            // gated test can be sure the background thread is still inside
+            // `launch` itself while it closes the viewer.
+            if let Some(rx) = self.launch_gate.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            // MAJOR 1: a scripted panic, to prove the caller's own
+            // `catch_unwind` (not this fake) is what keeps the session from
+            // getting stuck.
+            if *self.panic_on_launch.lock().unwrap() {
+                panic!("FakeAppHost: scripted launch panic");
+            }
+            // MINOR 5: records `cwd` too, not just `file` - 5.22 "Launching"
+            // says `cwd` is the file's own folder.
+            self.calls.lock().unwrap().push(format!(
+                "launch({}, cwd={})",
+                file.display(),
+                cwd.display()
+            ));
+            if let Some(r) = self.launch_result.lock().unwrap().take() {
+                return r;
+            }
+            let mut next_pid = self.next_pid.lock().unwrap();
+            let pid = *next_pid;
+            *next_pid += 1;
+            Ok(LaunchedApp::new(Some(pid)))
+        }
+
+        fn handler_is_packaged(&self, _file: &Path) -> bool {
+            false
+        }
+
+        fn own_foreground_window(&self, _title: &str) -> Option<HostWindow> {
+            None
+        }
+
+        fn own_windows_titled(&self, _title: &str) -> Vec<HostWindow> {
+            Vec::new()
+        }
+
+        fn find_window(&self, app: &LaunchedApp) -> Option<ForeignWindow> {
+            let key = app.pid.unwrap_or(0);
+            let n = {
+                let mut calls = self.poll_calls.lock().unwrap();
+                let entry = calls.entry(key).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            let target = *self.find_window_at_poll.lock().unwrap();
+            let found = target == Some(n);
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("find_window(pid {key}, poll {n}) -> {found}"));
+            found.then_some(ForeignWindow(1))
+        }
+
+        fn has_exited(&self, _app: &LaunchedApp) -> bool {
+            *self.exited.lock().unwrap()
+        }
+
+        fn embed(
+            &self,
+            child: ForeignWindow,
+            parent: HostWindow,
+        ) -> Result<EmbedHandle, HostError> {
+            let result = match self.embed_err.lock().unwrap().clone() {
+                Some(e) => Err(e),
+                None => Ok(EmbedHandle::new(child)),
+            };
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("embed({child:?}, {parent:?}) -> {result:?}"));
+            result
+        }
+
+        fn place(&self, h: &EmbedHandle, rect: PhysRect) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("place({:?}, {rect:?})", h.window));
+        }
+
+        fn is_alive(&self, _h: &EmbedHandle, _app: &LaunchedApp) -> bool {
+            self.calls.lock().unwrap().push("is_alive".to_string());
+            *self.is_alive_result.lock().unwrap()
+        }
+
+        fn release(&self, h: EmbedHandle) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("release({:?})", h.window));
+        }
+    }
+
+    /// Writes `name` into `dir` and opens a fresh left panel on it with the
+    /// cursor already on that row - the shared setup every dispatch-driven
+    /// T212 test below starts from.
+    fn two_panel_state_with_left_file(
+        name: &str,
+        contents: &[u8],
+    ) -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+        let (left_dir, right_dir, mut state) = two_panel_state();
+        std::fs::write(left_dir.path().join(name), contents).expect("write file");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} must be listed"));
+        (left_dir, right_dir, state)
+    }
+
+    /// A fresh temp directory holding one file named exactly `name` (so a
+    /// test can assert on F42's own literal messages, which always name the
+    /// file by its real/shown name, never a test-only mangled one). The
+    /// `TempDir` must be kept alive (bound to a variable) for as long as the
+    /// returned path is used - it deletes the directory (and so the file)
+    /// on drop.
+    fn temp_named_file(name: &str, contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).expect("write temp file");
+        (dir, path)
+    }
+
+    /// Spins `state.poll_embeds` (real wall-clock `Instant`s, since a real
+    /// background thread is what `AppState::embed_host_window` actually
+    /// spawns) until viewer `id`'s own `embed` session has left
+    /// `EmbedState::Launching` - i.e. until the background `host.launch`
+    /// thread's result has actually landed and been applied.
+    fn wait_until_embed_left_launching(state: &mut AppState, id: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            state.poll_embeds(Instant::now());
+            let viewer = state
+                .viewers
+                .iter()
+                .find(|v| v.id == id)
+                .expect("the viewer must still be open");
+            let session = viewer
+                .embed
+                .as_ref()
+                .expect("the viewer must still be embedding");
+            if !matches!(session.state, EmbedState::Launching) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the background launch thread to finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn embed_state_of(state: &AppState, id: u64) -> &EmbedState {
+        &state
+            .viewers
+            .iter()
+            .find(|v| v.id == id)
+            .expect("viewer must still be open")
+            .embed
+            .as_ref()
+            .expect("viewer must still be embedding")
+            .state
+    }
+
+    /// F42.12 example 1: a plain text file never embeds, even with the
+    /// setting on and a fake host installed - `is_embeddable_name` rules it
+    /// out before `app_host` is ever consulted.
+    #[test]
+    fn f42_12_text_file_opens_in_text_mode_with_no_launch() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+        state.settings.programs.embed_external_viewers = true;
+
+        let (_dir, file) = temp_named_file("notes.txt", b"hello");
+        state.open_internal_viewer(file);
+
+        assert_eq!(state.viewers.len(), 1);
+        assert!(
+            state.viewers[0].embed.is_none(),
+            "notes.txt is not one of F42.3's types"
+        );
+        assert!(
+            host.calls().is_empty(),
+            "the fake host must never be consulted for a non-embeddable file"
+        );
+    }
+
+    /// F42.12: `photo.jpg` with the setting off never embeds.
+    #[test]
+    fn f42_12_photo_jpg_stays_text_mode_with_the_setting_off() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+        // `embed_external_viewers` left at its default `false`.
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+
+        assert_eq!(state.viewers.len(), 1);
+        assert!(state.viewers[0].embed.is_none());
+        assert!(host.calls().is_empty());
+    }
+
+    /// F42.12: with `NoAppHost` (`AppState::new`'s own default, F42.11),
+    /// `photo.jpg` stays Text mode even with the setting on.
+    #[test]
+    fn f42_12_photo_jpg_stays_text_mode_with_the_default_no_app_host() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        // `state.app_host` is left at its `NoAppHost` default.
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+
+        assert_eq!(state.viewers.len(), 1);
+        assert!(
+            state.viewers[0].embed.is_none(),
+            "NoAppHost::supported() is false"
+        );
+    }
+
+    /// F42.12: `setup.exe` stays Text mode and is never handed to the
+    /// embed host - F42.10's "F42 can never run a program" invariant, from
+    /// the app-wiring side.
+    #[test]
+    fn f42_12_setup_exe_stays_text_mode_and_never_launches() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+        state.settings.programs.embed_external_viewers = true;
+
+        let (_dir, file) = temp_named_file("setup.exe", b"MZ");
+        state.open_internal_viewer(file);
+
+        assert_eq!(state.viewers.len(), 1);
+        assert!(state.viewers[0].embed.is_none());
+        assert!(host.calls().is_empty());
+    }
+
+    /// F42.12: `photo.jpg` with `Viewer` set to `notepad.exe` runs the
+    /// external program instead (F36.2/F42.2 condition 1) - no built-in
+    /// viewer opens at all, and the embed host is never even asked.
+    #[test]
+    fn f42_12_photo_jpg_with_a_viewer_program_set_never_touches_the_embed_host() {
+        let (_left_dir, _right_dir, mut state) =
+            two_panel_state_with_left_file("photo.jpg", b"bytes");
+        state.settings.programs.embed_external_viewers = true;
+        state.settings.programs.viewer = "notepad.exe".to_string();
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        struct RecordingLauncher {
+            requests: Arc<Mutex<Vec<LaunchRequest>>>,
+        }
+        impl Launcher for RecordingLauncher {
+            fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+                self.requests.lock().unwrap().push(request.clone());
+                Ok(())
+            }
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        state.launcher = Box::new(RecordingLauncher {
+            requests: requests.clone(),
+        });
+
+        state.dispatch(Command::View);
+
+        assert_eq!(
+            state.viewers.len(),
+            0,
+            "a Viewer program set must never open the built-in viewer"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(
+            host.calls().is_empty(),
+            "F42.2 condition 1: a custom Viewer always wins, before F42 is ever consulted"
+        );
+    }
+
+    /// F36.3/F42.2: a file deleted since the last refresh gives its usual
+    /// error, and neither opens a viewer nor ever asks the embed host
+    /// anything.
+    #[test]
+    fn f42_2_missing_file_error_comes_before_any_launch_attempt() {
+        let (left_dir, _right_dir, mut state) =
+            two_panel_state_with_left_file("photo.jpg", b"bytes");
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        std::fs::remove_file(left_dir.path().join("photo.jpg")).expect("remove photo.jpg");
+
+        state.dispatch(Command::View);
+
+        assert!(
+            state.viewers.is_empty(),
+            "no viewer must open for a missing file"
+        );
+        assert!(
+            host.calls().is_empty(),
+            "F36.3's error must come before any F42 launch attempt"
+        );
+        assert!(
+            matches!(state.dialog, Some(Dialog::Error { .. })),
+            "the F22.6/F36.3 missing-file error must still show"
+        );
+    }
+
+    /// F42.12: `photo.jpg` launches, the fake reports its window after 3
+    /// polls (embedding it), and closing the viewer releases it - the
+    /// app-level parts of F42.12's main example (the exact `place()` pixel
+    /// geometry is `ui/viewer_view.rs`'s own job, T213).
+    #[test]
+    fn f42_12_photo_jpg_launches_embeds_after_three_polls_then_releases_on_close() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        host.set_find_window_at_poll(3);
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file.clone());
+        assert_eq!(state.viewers.len(), 1);
+        let id = state.viewers[0].id;
+        {
+            let session = state.viewers[0].embed.as_ref().expect("must embed");
+            assert!(matches!(session.state, EmbedState::WaitingForHost { .. }));
+            assert_eq!(
+                session.message(),
+                Some(format!(
+                    "Opening {} with its default application...",
+                    file.file_name().unwrap().to_string_lossy()
+                ))
+            );
+        }
+
+        // T213 (not yet landed) is normally what reports the viewer's own
+        // native window each frame; T212 only wires `embed_host_window`
+        // itself up, so the test plays that part directly.
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+
+        assert_eq!(
+            host.calls()
+                .iter()
+                .filter(|c| c.starts_with("launch("))
+                .count(),
+            1,
+            "exactly one launch: {:?}",
+            host.calls()
+        );
+        assert!(matches!(
+            embed_state_of(&state, id),
+            EmbedState::Searching { .. }
+        ));
+
+        let now = Instant::now();
+        for i in 1..=3u64 {
+            state.poll_embeds(now + Duration::from_millis(i));
+        }
+        assert!(matches!(
+            embed_state_of(&state, id),
+            EmbedState::Embedded { .. }
+        ));
+        assert!(host.calls().iter().any(|c| c.starts_with("embed(")));
+
+        state.close_viewer(id);
+        assert!(state.viewers.is_empty());
+        assert!(
+            host.calls().iter().any(|c| c.starts_with("release(")),
+            "closing an Embedded viewer must release it: {:?}",
+            host.calls()
+        );
+    }
+
+    /// Review round 1 (MINOR 5): checks `launch`'s own arguments precisely
+    /// (5.22 "Launching": `cwd` is the file's own folder) - every other
+    /// test here only counts `launch(` calls, never the exact file/cwd.
+    #[test]
+    fn f42_launch_receives_the_opened_files_own_path_and_its_parent_as_cwd() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file.clone());
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+
+        let expected = format!(
+            "launch({}, cwd={})",
+            file.display(),
+            file.parent().unwrap().display()
+        );
+        assert!(
+            host.calls().iter().any(|c| c == &expected),
+            "expected {expected:?} among {:?}",
+            host.calls()
+        );
+    }
+
+    /// F42.12: `paper.pdf`'s process exits after 1 poll with no window ever
+    /// found - falls back, and `embed()` is never called.
+    #[test]
+    fn f42_12_paper_pdf_process_exits_before_a_window_is_found_falls_back() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("paper.pdf", b"%PDF");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+
+        host.set_exited(true);
+        state.poll_embeds(Instant::now());
+
+        assert!(matches!(embed_state_of(&state, id), EmbedState::Fallback));
+        let viewer = state.viewers.iter().find(|v| v.id == id).unwrap();
+        assert_eq!(
+            viewer.embed.as_ref().unwrap().message(),
+            Some(
+                "paper.pdf could not be shown inside this window, so it opened in its own window."
+                    .to_string()
+            )
+        );
+        assert!(host.calls().iter().all(|c| !c.starts_with("embed(")));
+    }
+
+    /// F42.12: `clip.mp4` never gets a window found at all, so searching
+    /// times out at `EMBED_FIND_TIMEOUT` - falls back, and stays Fallback
+    /// (no `embed()` call) even if the fake would then report a window.
+    #[test]
+    fn f42_12_clip_mp4_times_out_with_no_window_ever_found() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("clip.mp4", b"movie");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+
+        let since = match embed_state_of(&state, id) {
+            EmbedState::Searching { since, .. } => *since,
+            other => panic!("expected Searching, got {other:?}"),
+        };
+
+        state.poll_embeds(since + Duration::from_millis(9_999));
+        assert!(
+            matches!(embed_state_of(&state, id), EmbedState::Searching { .. }),
+            "9.999s must not yet time out"
+        );
+        state.poll_embeds(since + Duration::from_secs(10));
+        assert!(matches!(embed_state_of(&state, id), EmbedState::Fallback));
+
+        // Even if the window then "shows up", Fallback is final.
+        host.set_find_window_at_poll(1_000_000);
+        state.poll_embeds(since + Duration::from_secs(20));
+        assert!(matches!(embed_state_of(&state, id), EmbedState::Fallback));
+        assert!(host.calls().iter().all(|c| !c.starts_with("embed(")));
+    }
+
+    /// F42.12: `embed()` itself fails (`AccessDenied`) - falls back, and
+    /// nothing more is ever recorded for that window (no `place`/`release`).
+    #[test]
+    fn f42_12_embed_error_falls_back_with_nothing_more_for_the_window() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        host.set_find_window_at_poll(1);
+        host.set_embed_err(HostError::AccessDenied);
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+        state.poll_embeds(Instant::now());
+
+        assert!(matches!(embed_state_of(&state, id), EmbedState::Fallback));
+        let leftover: Vec<_> = host
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("place(") || c.starts_with("release("))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "nothing more for the window once embed() itself failed: {leftover:?}"
+        );
+    }
+
+    /// The background launch thread's `Err` result (Q235) is forwarded into
+    /// `on_launched` exactly like `Ok` - the app wiring must not only know
+    /// how to handle a successful launch.
+    #[test]
+    fn f42_launch_error_from_the_background_thread_moves_to_failed() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        host.set_launch_result(Err(HostError::Cancelled));
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+
+        assert!(matches!(embed_state_of(&state, id), EmbedState::Failed(_)));
+        let viewer = state.viewers.iter().find(|v| v.id == id).unwrap();
+        assert_eq!(
+            viewer.embed.as_ref().unwrap().message(),
+            Some("No application was chosen to open photo.jpg.".to_string())
+        );
+    }
+
+    /// F42.12's last example: closing the main window with two embedded
+    /// viewers releases each exactly once.
+    #[test]
+    fn f42_12_release_all_embeds_releases_every_embedded_viewer_once() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        host.set_find_window_at_poll(1);
+        state.app_host = host.clone();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.jpg");
+        let b = dir.path().join("b.jpg");
+        std::fs::write(&a, b"1").expect("write a");
+        std::fs::write(&b, b"2").expect("write b");
+
+        state.open_internal_viewer(a);
+        state.open_internal_viewer(b);
+        assert_eq!(state.viewers.len(), 2);
+        let ids: Vec<u64> = state.viewers.iter().map(|v| v.id).collect();
+
+        for &id in &ids {
+            state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+            wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+            state.poll_embeds(Instant::now());
+            assert!(
+                matches!(embed_state_of(&state, id), EmbedState::Embedded { .. }),
+                "viewer {id} must be Embedded before release_all_embeds"
+            );
+        }
+
+        state.release_all_embeds();
+
+        let releases = host
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("release("))
+            .count();
+        assert_eq!(
+            releases, 2,
+            "release must be called once for each embedded viewer"
+        );
+        assert_eq!(
+            state.viewers.len(),
+            2,
+            "release_all_embeds must not close the viewers themselves"
+        );
+        for id in ids {
+            assert!(
+                state
+                    .viewers
+                    .iter()
+                    .find(|v| v.id == id)
+                    .unwrap()
+                    .embed
+                    .is_none(),
+                "release_all_embeds must take embed, leaving nothing left to release again"
+            );
+        }
+    }
+
+    /// Required by T212's own task text: an archive member is judged by its
+    /// own shown name (the member's path inside the archive), not the
+    /// temporary extracted copy's path - driven directly through
+    /// `finish_unpack`, `UnpackFor::View`'s own success path (5.20
+    /// "Unpack"), T201 being out of scope for the *archive* case (T186
+    /// landed well before T212).
+    ///
+    /// Review round 1 (MINOR 5): also drives the launch itself, and checks
+    /// it actually runs on `file` - the real temporary extracted copy - not
+    /// `shown`, which only names and judges the session.
+    #[test]
+    fn f42_2_judges_an_archive_member_by_its_own_shown_name() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let file = left_dir.path().join("extracted.tmp");
+        std::fs::write(&file, b"data").expect("write extracted member");
+        let shown = PathBuf::from(r"D:\x\archive.zip\photo.jpg");
+
+        state.finish_unpack(UnpackFor::View, file.clone(), shown);
+
+        assert_eq!(state.viewers.len(), 1);
+        let id = state.viewers[0].id;
+        {
+            let session = state.viewers[0]
+                .embed
+                .as_ref()
+                .expect("the member's own name (photo.jpg) is embeddable");
+            assert_eq!(session.name, "photo.jpg");
+        }
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+        let expected = format!(
+            "launch({}, cwd={})",
+            file.display(),
+            file.parent().unwrap().display()
+        );
+        assert!(
+            host.calls().iter().any(|c| c == &expected),
+            "expected the temporary copy's own path in {expected:?}, got {:?}",
+            host.calls()
+        );
+    }
+
+    /// Required by T212's own task text: a remote file is judged by its own
+    /// shown name (the URL), not the temporary downloaded copy's path -
+    /// driven directly through `finish_remote_download`, `For::View`'s own
+    /// success path (T201, using its own `remote_skipped_test_loc` fixture
+    /// for the unused `loc` parameter).
+    ///
+    /// Review round 1 (MINOR 5): also drives the launch itself, and checks
+    /// it actually runs on `file` - the real temporary downloaded copy -
+    /// not `shown`.
+    #[test]
+    fn f42_2_judges_a_remote_file_by_its_own_shown_name() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let file = left_dir.path().join("downloaded.tmp");
+        std::fs::write(&file, b"data").expect("write downloaded file");
+        let shown = "sftp://bob@srv/home/bob/clip.mp4".to_string();
+
+        state.finish_remote_download(For::View, file.clone(), remote_skipped_test_loc(), shown);
+
+        assert_eq!(state.viewers.len(), 1);
+        let id = state.viewers[0].id;
+        {
+            let session = state.viewers[0]
+                .embed
+                .as_ref()
+                .expect("the remote file's own name (clip.mp4) is embeddable");
+            assert_eq!(session.name, "clip.mp4");
+        }
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+        let expected = format!(
+            "launch({}, cwd={})",
+            file.display(),
+            file.parent().unwrap().display()
+        );
+        assert!(
+            host.calls().iter().any(|c| c == &expected),
+            "expected the temporary copy's own path in {expected:?}, got {:?}",
+            host.calls()
+        );
+    }
+
+    /// Review round 1 (MINOR 3): a remote file's name - unlike a local
+    /// path - is a POSIX string, and can legally contain a literal
+    /// backslash, which `Path::file_name()` would mis-parse (truncating the
+    /// name at it). `display_file_name` (T202) is what `maybe_start_embed`
+    /// must use instead, so this still embeds, and is still named, correctly.
+    #[test]
+    fn f42_2_judges_a_remote_file_with_a_literal_backslash_in_its_name_correctly() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let file = left_dir.path().join("downloaded.tmp");
+        std::fs::write(&file, b"data").expect("write downloaded file");
+        // A POSIX server can legally have a literal backslash in a file
+        // name - never a path separator there.
+        let shown = r"sftp://bob@srv/home/bob/x\clip.mp4".to_string();
+
+        state.finish_remote_download(For::View, file, remote_skipped_test_loc(), shown);
+
+        assert_eq!(state.viewers.len(), 1);
+        let session = state.viewers[0].embed.as_ref().expect(
+            "Path::file_name() would wrongly see no `.mp4` extension past the \
+             backslash and refuse to embed this file at all",
+        );
+        assert_eq!(
+            session.name, r"x\clip.mp4",
+            "the embeddable name must be the real remote name, not Path::file_name()'s \
+             mis-parse of it"
+        );
+    }
+
+    /// Independent tester pass (T212): `display_file_name`'s own fix for
+    /// MINOR 3 (above) must not make `is_embeddable_name`'s extension check
+    /// any less strict. A remote name ending in a literal `..`, with no real
+    /// extension before it, is exactly the case `display_file_name`'s own
+    /// doc-comment example (`a\..`) exists for: `Path::file_name()` would
+    /// give `None` for it (so it could never even reach `is_embeddable_name`
+    /// at all), while `display_file_name` correctly recovers the whole name.
+    /// That recovered name's own *last* extension is still empty
+    /// (`rsplit_once('.')` on `"report.."` splits right before the final
+    /// dot), so it must still correctly refuse to embed, not be fooled into
+    /// thinking the recovered name is now embeddable just because it exists.
+    #[test]
+    fn f42_2_remote_name_ending_in_dotdot_with_no_real_extension_is_not_embeddable() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let file = left_dir.path().join("downloaded.tmp");
+        std::fs::write(&file, b"data").expect("write downloaded file");
+        let shown = r"sftp://bob@srv/home/bob/report..".to_string();
+
+        state.finish_remote_download(For::View, file, remote_skipped_test_loc(), shown);
+
+        assert_eq!(state.viewers.len(), 1);
+        assert!(
+            state.viewers[0].embed.is_none(),
+            "a name ending in \"..\" has an empty extension after the final dot, so \
+             it must never embed, even though display_file_name correctly recovers \
+             the whole name rather than giving None the way Path::file_name() would"
+        );
+        assert!(host.calls().is_empty());
+    }
+
+    /// Independent tester pass (T212): the complement of the test just
+    /// above - an unusual double dot immediately *before* a real extension
+    /// must not confuse the extension check the other way either.
+    /// `rsplit_once('.')` on `"report..docx"` still finds the real `docx`
+    /// after the last dot, so this must embed, and be named by its whole
+    /// recovered name (not just `docx`, and not truncated at the first dot).
+    #[test]
+    fn f42_2_remote_name_with_a_double_dot_before_a_real_extension_still_embeds() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let file = left_dir.path().join("downloaded.tmp");
+        std::fs::write(&file, b"data").expect("write downloaded file");
+        let shown = r"sftp://bob@srv/home/bob/report..docx".to_string();
+
+        state.finish_remote_download(For::View, file, remote_skipped_test_loc(), shown);
+
+        assert_eq!(state.viewers.len(), 1);
+        let session = state.viewers[0]
+            .embed
+            .as_ref()
+            .expect("report..docx's own last extension (docx) is embeddable");
+        assert_eq!(session.name, "report..docx");
+    }
+
+    /// Independent tester pass (T212): a non-ASCII character immediately
+    /// before the extension (legal in a real remote file name) must not
+    /// upset `is_embeddable_name`'s plain byte-level `rsplit_once('.')` -
+    /// the ASCII `.` it looks for is unambiguous regardless of what
+    /// multi-byte characters sit on either side of it.
+    #[test]
+    fn f42_2_remote_name_with_a_non_ascii_character_before_the_extension_still_embeds() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let file = left_dir.path().join("downloaded.tmp");
+        std::fs::write(&file, b"data").expect("write downloaded file");
+        let shown = "sftp://bob@srv/home/bob/fot\u{f6}.jpg".to_string();
+
+        state.finish_remote_download(For::View, file, remote_skipped_test_loc(), shown);
+
+        assert_eq!(state.viewers.len(), 1);
+        let session = state.viewers[0]
+            .embed
+            .as_ref()
+            .expect("fotö.jpg's own extension (jpg) is embeddable");
+        assert_eq!(session.name, "fot\u{f6}.jpg");
+    }
+
+    /// Review round 1 (MAJOR 1): a panic inside `host.launch` itself (a
+    /// real risk once T214's FFI-heavy `Win32AppHost` lands) must not leave
+    /// the session stuck at `Launching` forever - `embed_host_window`'s own
+    /// `catch_unwind` must turn it into an ordinary `Err` result instead.
+    #[test]
+    fn f42_a_panic_inside_launch_itself_still_reaches_failed_not_stuck_forever() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        host.set_panic_on_launch(true);
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+
+        assert!(
+            matches!(embed_state_of(&state, id), EmbedState::Failed(_)),
+            "a panicking launch must still resolve to Failed, not stay stuck \
+             at Launching forever"
+        );
+    }
+
+    /// Review round 1 (MAJOR 2): F42.12's "the fake reports the process
+    /// exited" example - the one that proves `close_viewer` on an already-
+    /// `Closed` session does **not** call `host.release` (F42.8: the handle
+    /// is already gone, `poll_embedded`'s own doc comment).
+    #[test]
+    fn f42_12_process_exit_while_embedded_moves_to_closed_and_close_viewer_never_releases() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        host.set_find_window_at_poll(1);
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+        wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
+        state.poll_embeds(Instant::now());
+        assert!(matches!(
+            embed_state_of(&state, id),
+            EmbedState::Embedded { .. }
+        ));
+
+        host.set_is_alive(false);
+        state.poll_embeds(Instant::now() + EMBED_ALIVE_POLL_INTERVAL);
+
+        assert!(matches!(embed_state_of(&state, id), EmbedState::Closed));
+        let viewer = state.viewers.iter().find(|v| v.id == id).unwrap();
+        assert_eq!(
+            viewer.embed.as_ref().unwrap().message(),
+            Some("The application showing photo.jpg was closed.".to_string())
+        );
+
+        host.clear_calls();
+        state.close_viewer(id);
+        assert!(
+            host.calls().iter().all(|c| !c.starts_with("release(")),
+            "closing an already-Closed viewer must never call release(): {:?}",
+            host.calls()
+        );
+    }
+
+    /// Required by T212's own task text: a late launch result for a viewer
+    /// already closed is dropped, never touching the host at all. This is
+    /// `poll_embeds`'s own stale-id branch, driven directly by injecting a
+    /// result on `embed_tx` by hand (deterministic, no real thread) - see
+    /// the next test for the same guarantee driven through a genuinely
+    /// still-in-flight background thread.
+    #[test]
+    fn f42_late_launch_result_for_a_closed_viewer_is_dropped_not_leaked() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+        assert!(state.viewers[0].embed.is_some());
+
+        // Closed before any launch result (late or otherwise) ever arrives.
+        state.close_viewer(id);
+        assert!(state.viewers.is_empty());
+
+        // The background thread's result finally lands, as if it had been
+        // in flight the whole time.
+        state
+            .embed_tx
+            .send((id, Ok(LaunchedApp::new(Some(4242)))))
+            .expect("send");
+        state.poll_embeds(Instant::now());
+
+        assert!(
+            state.viewers.is_empty(),
+            "no viewer must be resurrected by a late result"
+        );
+        assert!(
+            host.calls().is_empty(),
+            "a stale result must never touch the host at all: {:?}",
+            host.calls()
+        );
+    }
+
+    /// Review round 1 (MINOR 4): the same guarantee as the test just above,
+    /// but through a genuinely still-in-flight background thread, not a
+    /// by-hand `embed_tx` injection - `host.launch` is gated so the test can
+    /// be sure the spawned thread is still inside `launch` itself when
+    /// `close_viewer` runs, then only lets it proceed afterwards.
+    ///
+    /// What this cannot yet check: that the stale `LaunchedApp`'s own
+    /// process handle is actually closed, not merely leaked - `LaunchedApp`
+    /// has no real handle at all until T214 gives it one (its `os` field is
+    /// still `()`), so there is nothing yet to observe there. T214's own
+    /// tests are where that becomes checkable.
+    #[test]
+    fn f42_a_genuinely_in_flight_late_launch_result_is_dropped_not_leaked() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.settings.programs.embed_external_viewers = true;
+        let host = Arc::new(FakeAppHost::new());
+        let open_gate = host.gate_launch();
+        state.app_host = host.clone();
+
+        let (_dir, file) = temp_named_file("photo.jpg", b"bytes");
+        state.open_internal_viewer(file);
+        let id = state.viewers[0].id;
+
+        // The background thread is now spawned and blocked inside
+        // `launch`, waiting on the gate.
+        state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
+
+        // Closed while the launch is still genuinely in flight.
+        state.close_viewer(id);
+        assert!(state.viewers.is_empty());
+
+        // Let the gated launch proceed and actually run.
+        open_gate.send(()).expect("open the launch gate");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            state.poll_embeds(Instant::now());
+            if host.calls().iter().any(|c| c.starts_with("launch(")) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the gated launch to actually run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give the thread's `embed_tx` send (and `repaint`) a moment to
+        // land, and keep draining so a slightly later send is still caught.
+        let drain_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < drain_until {
+            state.poll_embeds(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            state.viewers.is_empty(),
+            "no viewer must be resurrected by the now-late result"
+        );
+        assert!(
+            host.calls()
+                .iter()
+                .all(|c| !c.starts_with("embed(") && !c.starts_with("release(")),
+            "a stale result must never reach find_window/embed/release: {:?}",
+            host.calls()
+        );
     }
 }

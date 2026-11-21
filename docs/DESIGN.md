@@ -18839,7 +18839,7 @@ added (Q240).
   independent integration-test file confirming `EmbedHandle`'s privacy/non-Clone/non-Copy
   guarantees from a genuinely separate crate via a temporary compile-fail probe, full workspace
   build/test/clippy/fmt clean.)*
-- [ ] T212 (F42): App wiring (F42.2, F42.6's key filtering, F42.8).
+- [x] T212 (F42): App wiring (F42.2, F42.6's key filtering, F42.8).
   - `Viewer::embed`, and mode selection in `open_internal_viewer` and
     `open_internal_viewer_shown` (by the shown name).
   - `AppState::app_host` (`NoAppHost` by default), the launch thread with `embed_rx`,
@@ -18851,6 +18851,38 @@ added (Q240).
     - F36.3's errors come before any launch;
     - a late launch result for a closed viewer is dropped and its handle closed.
   Deps: T211.
+  - Done: F42.6's "key filtering" named in this task's own title turned out to be entirely
+    T213's job, not T212's - confirmed by the independent tester grepping `ui/viewer_view.rs` and
+    `ui/keys.rs` for any reference to `Viewer::embed`/`EmbedSession` and finding none; T212's own
+    files only build the state (`Viewer::embed: Option<EmbedSession>`) a filtering check would
+    need to consult. Review found 2 MAJORs: a panic inside the launch thread, or a failure to
+    spawn it at all, left a viewer stuck at "Opening... with its default application..." forever
+    with nothing to ever wake it, since `AppState` holds its own end of the channel so it never
+    disconnects - fixed via `catch_unwind` around the launch call (mirroring `jobs.rs`'s own
+    convention) and a synchronous `Failed` transition on a spawn failure; and the one F42.12
+    example proving `close_viewer` on a `Closed` (process-exited) session does NOT call
+    `host.release` was entirely untested because the fake host's `is_alive` knob had no setter -
+    fixed. Plus 3 MINORs: `maybe_start_embed` used `Path::file_name()` instead of the existing
+    `display_file_name` helper, giving the wrong name (or no embedding at all, for a name ending
+    in `..`) for a remote file; the late-launch-result test closed the viewer before the launch
+    thread was even spawned, so it never exercised the real race it claimed to; and no test
+    checked `launch`'s own arguments (the file, and `cwd` as the file's parent) at all. Independent
+    tester pass added 8 more tests: three viewers in different embed states (`Failed`, stuck
+    `Launching`, `Embedded`) proven not to cross-contaminate under `poll_embeds`/`close_viewer`/
+    `release_all_embeds`; the embed setting confirmed to be consulted only at open time in both
+    directions (toggling it mid-session never retroactively changes an already-open viewer, and a
+    toggle-then-open-new-file sequence only affects the new one); `release_all_embeds` confirmed a
+    true no-op with zero viewers open; a real launch-to-timeout-to-`Fallback` sequence driven
+    through T212's actual app-level wiring rather than T211's isolated state-machine tests; and
+    `display_file_name`'s tricky-name cases (trailing `..`, a real extension preceded by `..`, a
+    non-ASCII character beside the extension) confirmed to still interact correctly with
+    `is_embeddable_name`'s own extension check. The tester also caught and fixed two bugs in their
+    own first-draft fake host (a classic Rust temporary-lifetime footgun that held a mutex
+    guard across a blocking `recv`, deadlocking a second concurrent launch; and a race in how a
+    test scripted "find the window on poll N", fixed by flipping readiness only after observing
+    the right state rather than guessing a poll count) - both test-only, not production bugs.
+    `cargo build`/`cargo test` (2268+ lib tests plus every integration test)/`cargo clippy
+    --all-targets -- -D warnings`/`cargo fmt --check` all clean.
 - [ ] T213 (F42): Viewer UI for embedded mode in `ui/viewer_view.rs`, plus the exit hook in
   `ui/mod.rs`.
   - Host-window discovery (Q236), the embedded body (message or tracked rect), the status bar,

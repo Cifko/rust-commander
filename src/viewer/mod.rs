@@ -496,6 +496,20 @@ pub struct Viewer {
     /// Reset to 0 wherever `pending_rows` is (`Viewer::finish_move`/
     /// `Viewer::toggle_mode`), for the same reason.
     pub pending_page_rows: i64,
+    /// F42 (T212): `Some` exactly while this viewer is showing (or trying
+    /// to show) an external application embedded in its content area,
+    /// instead of the Text/Hex panes above - `ui/viewer_view.rs` (T213)
+    /// checks this first and, while it is `Some`, renders
+    /// [`embed::EmbedSession::message`]/the tracked child window instead of
+    /// `mode`'s own Text/Hex body, and filters every key but `Close`
+    /// (F42.6). Set once, by `AppState::open_internal_viewer`/
+    /// `open_internal_viewer_shown` right after construction (F42.2); never
+    /// set for any other `Viewer`, including every one built directly by a
+    /// test that does not go through those two (`Viewer::open`/`open_shown`/
+    /// `from_source`/`from_source_shown` all leave it `None`). `AppState::
+    /// close_viewer` takes it and calls [`embed::EmbedSession::release`]
+    /// when it is `Some` (F42.8).
+    pub embed: Option<embed::EmbedSession>,
 }
 
 /// Distinguishes a page-sized speculative step ([`Viewer::step_tall_line_
@@ -636,6 +650,7 @@ impl Viewer {
             page_up_anchor: None,
             pending_rows: 0,
             pending_page_rows: 0,
+            embed: None,
         }
     }
 
