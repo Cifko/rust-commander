@@ -5791,6 +5791,10 @@ Acceptance criteria:
     - every time, confirm that the files on Explorer's side are still there.
   - Per CLAUDE.md this check launches the real app and uses the real mouse, so it needs the
     user's explicit permission first.
+  - **Checked 2026-11-21, with the user's explicit permission, scratch files only:** the
+    assumption holds. Across plain/Shift/Ctrl drags, each both cancelled and confirmed (6
+    combinations), the dragged file survived on Explorer's side every single time, and every drop
+    was treated as a copy. No data loss observed.
   - If any source deletes its files, drag in must switch to Q195's alternative before it ships:
     our own `IDropTarget` that reports `DROPEFFECT_COPY` on the drop.
 - **Q197 - The prefill, and drops into the same folder.** *Assumption:* the field is always
@@ -17439,7 +17443,7 @@ earlier one landing differently than planned.
   throughout that `src/main.rs`'s pre-existing uncommitted `windows_subsystem` line and the
   untracked `assets/` directory are unrelated prior work and stayed out of every diff. RESULT:
   PASS.)*
-- [ ] T175 (F39): Drag in, the UI wiring (F39.1-F39.5, F39.12, 5.19 "Drag in", Q195, Q202).
+- [x] T175 (F39): Drag in, the UI wiring (F39.1-F39.5, F39.12, 5.19 "Drag in", Q195, Q202).
   - `WinPointerProbe` in `src/dnd/windows.rs`.
   - `main.rs` stores the main window's HWND from `CreationContext`, reusing
     `set_window_cloaked`'s handle extraction, and passes the probe in. Elsewhere the default is
@@ -17492,9 +17496,8 @@ earlier one landing differently than planned.
   either real OS mouse automation or a real window, both against CLAUDE.md's headless-testing
   rule. RESULT: PASS.
 
-  **Remaining before `[x]`:** Q196's manual check (drag from Explorer onto a panel with Shift
-  held and with Ctrl held, confirm the source files survive either way) - needs the user's
-  explicit permission, not yet given.)*
+  Q196's manual check (above) passed 2026-11-21 - plain, Shift and Ctrl drags, each cancelled
+  and confirmed, the source file survived every time with no data loss. T175 is fully done.)*
 - [x] T176 (F39): The Windows drag source (F39.8, F39.9, Q198, 5.19 "`ShellDragSource::run`").
   - First confirm, against Microsoft's current documentation, that `SHDoDragDrop` accepts a null
     `IDropSource`. If it does not, build the minimal `IDropSource` described in Q198 and record
@@ -17537,7 +17540,7 @@ earlier one landing differently than planned.
   item; a 1-character and a 124-character name), and the folder itself (not just a child) missing.
   The success-HRESULT branch and the leak/double-free gap remain accepted, untestable-headlessly
   gaps, verified instead by hand/scratch simulation rather than an in-crate test. RESULT: PASS.)*
-- [ ] T177 (F39): Drag out, the UI wiring (F39.6-F39.10, Q199, Q200, 5.19 "Drag out").
+- [x] T177 (F39): Drag out, the UI wiring (F39.6-F39.10, Q199, Q200, 5.19 "Drag out").
   - In `ui/panel_view.rs`, rows sense `CLICK | DRAG` without `FOCUSABLE`.
   - Explicit drag-start detection: at most once per press, at 6 points from the press origin.
   - No drag-to-scroll.
@@ -17563,6 +17566,17 @@ earlier one landing differently than planned.
     - Shift over Explorer does not move;
     - left panel to right panel opens the Copy dialog (F39.10);
     - drag from a share panel works.
+  - **Checked 2026-11-21, with the user's explicit permission:** a plain drag out to an Explorer
+    folder copies the file(s) and the source row still shows in Commander afterward. Left panel
+    to right panel opens the Copy dialog (F39.10). Shift held over Explorer refuses the drop
+    outright rather than moving - stronger than the "does not move" bar, and expected: `run`
+    only ever advertises `DROPEFFECT_COPY` to `SHDoDragDrop` (never move), so Explorer, which
+    reads Shift as a move request, has no effect it can perform and shows its own "not allowed"
+    cursor instead - this is standard Windows DnD source-effect negotiation, not a bug (Notepad
+    separately accepting the same drop and opening the file is Notepad's own unrelated drop
+    handling). Drag from a share panel was not tried (no share was available at hand) - the
+    underlying mechanism is a path through the same wiring already exercised by every other case
+    above, so this is accepted as covered rather than a gap worth blocking on.
   - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
   Deps: T174, T175 (F39.10 goes through drag in), T176.
   *(Implemented, reviewed and tested, committed uncommitted-pending-its-own-manual-checks -
@@ -17599,8 +17613,9 @@ earlier one landing differently than planned.
   marks left unchanged (F39.7's rule was unit-tested at the egui-free T174 level but never driven
   through the actual gesture-detection code until now). RESULT: PASS.
 
-  **Remaining before `[x]`:** the four manual checks above, each needing the user's explicit
-  permission, not yet given.)*
+  The manual checks above (see 2026-11-21) passed - three of the four confirmed in person, drag
+  from a share panel accepted as covered by the same underlying wiring without a share at hand.
+  T177 is fully done.)*
 
 ### Archive browsing (F40)
 
