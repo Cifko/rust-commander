@@ -18843,6 +18843,38 @@ verifier). Each one must be noted and justified in that task's report.
     the other.
   Deps: T201, T204, T205, T206, T208.
 
+- [ ] T231 (diagnostics, no F-number - not part of the reference app's observed behavior, requested
+  directly by the user during T209's manual testing to unblock a reproducible crash they could not
+  get any information about). When built with
+  `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` (a pending, still-uncommitted
+  line in the user's own working tree - every commit in this project excludes it, so it is not yet
+  part of what's documented here or in Q74; T231's own commit must exclude it too, same as always),
+  a release build has no console, so a panic's message and backtrace currently go nowhere visible
+  outside a debugger. The hook this task adds helps regardless of whether that line ever lands.
+  - Install a `std::panic::set_hook` early in `main()` that writes the panic message, location,
+    and a forced backtrace (`std::backtrace::Backtrace::force_capture()`, which captures
+    regardless of `RUST_BACKTRACE`) to a log file, then still calls the previous hook so existing
+    behavior (e.g. any console output in debug builds) is unchanged.
+  - Log file location: `default_app_dir()`'s folder (`%APPDATA%\Commander`) joined with
+    `crash.log`, falling back to the system temp dir if `default_app_dir()` returns `None` (F6.9's
+    edge case). Append, don't truncate, so repeated crashes during one debugging session all land
+    in the same file with a timestamp per entry.
+  - This is debugging infrastructure, not a feature from SPEC.md - keep it minimal (no new crate;
+    `std::backtrace` and `std::panic` are both in `std`) and do not wire it into any UI.
+  Deps: none.
+  *(Done - `src/crash_log.rs` (new), `src/lib.rs`, `src/main.rs`. Review round 1: CHANGES_REQUESTED
+  (MAJOR - the primary log path's parent folder was never created, so a crash before the first
+  settings save wrote nothing anywhere, silently defeating the feature on a fresh install; fixed
+  with `create_dir_all` plus a one-time retry at the system temp dir; 2 MINORs on test rigor -
+  fixed). Review round 2: APPROVE, one more non-blocking MINOR (a test's recording hook stayed
+  installed through its own assertions, able to swallow another test's real panic message) -
+  closed anyway since it was a one-line fix. Tester RESULT: PASS - independently proved, via a
+  real separate re-executed OS process (not `catch_unwind` in-process), that a genuine panic
+  produces a real `crash.log` with the right message, location and a multi-line backtrace, and
+  that the temp-dir fallback branch is reachable when the primary path's directory truly cannot be
+  created. `cargo build`/`cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean
+  throughout.)*
+
 ### Tasks for F42 (embedded external viewers) (T210-T215)
 
 The tasks that touch `src/ui/**` (T210, T213) also need the ux-reviewer's APPROVE. No crate is

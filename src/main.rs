@@ -31,6 +31,13 @@ fn main_window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // T231 (diagnostics, no F-number): installed first, before anything
+    // else, so even a panic very early in startup still lands in
+    // `crash.log` - a release build has no console
+    // (`windows_subsystem = "windows"` above) for a panic's message and
+    // backtrace to go to otherwise.
+    commander::crash_log::install();
+
     // Both panels start at the process's current working directory (F1.1,
     // Q17).
     let cwd = std::env::current_dir()
