@@ -57,6 +57,18 @@ pub enum Chords {
     /// menu's A-Z row, F20.3) - checked the same way `Keys` is, but without
     /// writing out all 26 pairs by hand.
     Letters(Mods),
+    /// T221 (F44 deferred follow-up): one or more keys, each checked the
+    /// `egui::InputState::consume_key`/`Modifiers::matches_logically` way -
+    /// Shift and/or Alt held alongside still matches, only Ctrl/Command
+    /// blocks it - rather than `Keys`' own `Modifiers::matches_exact`. Used
+    /// by the `Dialogs`, `Settings window` and `Queue window` sections,
+    /// whose ad-hoc handlers always read Enter/Esc via `consume_key`, even
+    /// before T221 moved that recognition into a `ui/keys.rs::map_*`
+    /// function. Expands to the 4 concrete `(key, NONE | SHIFT | ALT |
+    /// SHIFT|ALT)` pairs `all_modifier_sets`'s own 7 combinations can ever
+    /// match this way (Ctrl/Ctrl+anything never does), checked the same two
+    /// directions `Keys` is.
+    KeysLogicalNone(&'static [Key]),
     /// Handled outside `ui/keys.rs` - a comment on the row names the
     /// function. Exempt from the coverage test in both directions.
     Unchecked,
@@ -89,14 +101,19 @@ pub enum HelpContext {
     DriveMenu,
     /// `ui/keys.rs::map_bookmark_menu_key`.
     BookmarkPopup,
-    /// No mapper (`handle_path_edit_keyboard`).
+    /// `ui/keys.rs::map_path_field_key` (T221; Tab/Shift+Tab-equivalent
+    /// cancel-and-switch is this row too, but there is no separate egui
+    /// focus traversal to fall back on here as there is in `Dialogs`/
+    /// `Settings`).
     PathField,
-    /// No mapper (`handle_keyboard`'s dialog step, egui's own focus
-    /// traversal).
+    /// `ui/keys.rs::map_dialog_key` for Enter/Esc (T221); Tab/Shift+Tab is
+    /// still unchecked (egui's own focus traversal, not this app's code).
     Dialogs,
-    /// No mapper (`settings_view.rs`).
+    /// `ui/keys.rs::map_settings_key` for Enter/Esc (T221); Tab/Shift+Tab is
+    /// still unchecked (`settings_view.rs`'s own control order, not a key
+    /// mapping).
     Settings,
-    /// No mapper (`queue_view.rs`).
+    /// `ui/keys.rs::map_queue_key` (T221).
     Queue,
     /// `ui/keys.rs::map_viewer_key`.
     Viewer,
@@ -149,7 +166,7 @@ const LETTERS: [Key; 26] = [
     Key::Z,
 ];
 
-use Chords::{Keys, Letters, Unchecked};
+use Chords::{Keys, KeysLogicalNone, Letters, Unchecked};
 use Mods::{Alt, Ctrl, CtrlShift, None as NoMods, Shift};
 
 /// The exact rows of DESIGN.md 5.23 "KEY_HELP's rows", in F44.4's order -
@@ -319,7 +336,22 @@ pub const KEY_HELP: &[HelpSection] = &[
             HelpRow {
                 keys: "Alt+letter, Alt+digit",
                 action: "Start a quick search",
-                // handle_panel_keyboard, F8.1.
+                // T221 (F44 deferred follow-up): the arming decision itself
+                // is now `ui/keys.rs::is_quick_search_arm_key`, with its own
+                // direct tests, but this row stays Unchecked. F8.1's real
+                // rule arms on any key that produces a character while Alt
+                // is held, not just letters and digits - Alt does not
+                // suppress text production, so Alt+punctuation (Alt+Minus,
+                // Alt+Comma, ...) genuinely arms and starts a quick search
+                // with that character too, wider than this row's "Alt+
+                // letter, Alt+digit" text (which also, harmlessly, leaves
+                // out that a handful of non-character Alt keys, e.g.
+                // Alt+F9, technically arm but produce no character at all -
+                // see that function's own doc comment). Checking this row
+                // would need either narrowing real behaviour to match the
+                // text or a new `Chords` model for "any character-producing
+                // key", both beyond this refactor's scope; handle_panel_
+                // keyboard, F8.1.
                 chords: Unchecked,
             },
             HelpRow {
@@ -370,14 +402,17 @@ pub const KEY_HELP: &[HelpSection] = &[
             HelpRow {
                 keys: "Enter",
                 action: "Run the command (cd <path> changes this panel's folder; anything else runs in a new terminal window)",
-                // handle_command_line_keyboard, F12.5, F21.
-                chords: Unchecked,
+                // T221: checked against map_command_line_enter_esc_key;
+                // handle_command_line_keyboard, F12.5, F21 still decide when
+                // and how to act on it.
+                chords: Keys(&[(Key::Enter, NoMods)]),
             },
             HelpRow {
                 keys: "Esc",
                 action: "Clear the command line",
-                // handle_command_line_keyboard.
-                chords: Unchecked,
+                // T221: checked against map_command_line_enter_esc_key;
+                // handle_command_line_keyboard still does the clearing.
+                chords: Keys(&[(Key::Escape, NoMods)]),
             },
             HelpRow {
                 keys: "Tab",
@@ -566,20 +601,24 @@ pub const KEY_HELP: &[HelpSection] = &[
             HelpRow {
                 keys: "Enter",
                 action: "Go to the typed path",
-                // handle_path_edit_keyboard, F23.2.
-                chords: Unchecked,
+                // T221: checked against map_path_field_key;
+                // handle_path_edit_keyboard, F23.2 still does the navigation.
+                chords: Keys(&[(Key::Enter, NoMods)]),
             },
             HelpRow {
                 keys: "Esc",
                 action: "Cancel",
-                // handle_path_edit_keyboard, F23.2.
-                chords: Unchecked,
+                // T221: checked against map_path_field_key;
+                // handle_path_edit_keyboard, F23.2 still cancels.
+                chords: Keys(&[(Key::Escape, NoMods)]),
             },
             HelpRow {
                 keys: "Tab",
                 action: "Cancel and switch to the other panel",
-                // handle_path_edit_keyboard, F23.2.
-                chords: Unchecked,
+                // T221: checked against map_path_field_key;
+                // handle_path_edit_keyboard, F23.2 still cancels and
+                // dispatches SwitchPanel.
+                chords: Keys(&[(Key::Tab, NoMods)]),
             },
         ],
     },
@@ -590,14 +629,18 @@ pub const KEY_HELP: &[HelpSection] = &[
             HelpRow {
                 keys: "Enter",
                 action: "Press the default button",
-                // handle_keyboard's dialog step, 5.4.
-                chords: Unchecked,
+                // T221: checked against map_dialog_key (matched the
+                // matches_logically way, like consume_key always was);
+                // handle_keyboard's dialog step, 5.4 still decides which
+                // button that is.
+                chords: KeysLogicalNone(&[Key::Enter]),
             },
             HelpRow {
                 keys: "Esc",
                 action: "Cancel",
-                // handle_keyboard's dialog step, 5.4.
-                chords: Unchecked,
+                // T221: checked against map_dialog_key; handle_keyboard's
+                // dialog step, 5.4 still cancels.
+                chords: KeysLogicalNone(&[Key::Escape]),
             },
             HelpRow {
                 keys: "Tab / Shift+Tab",
@@ -614,14 +657,18 @@ pub const KEY_HELP: &[HelpSection] = &[
             HelpRow {
                 keys: "Enter",
                 action: "Save and close (OK)",
-                // settings_view.rs, F10.4.
-                chords: Unchecked,
+                // T221: checked against map_settings_key (matched the
+                // matches_logically way, like consume_key always was);
+                // settings_view.rs, F10.4 still decides OK vs a focused
+                // Cancel and does the saving.
+                chords: KeysLogicalNone(&[Key::Enter]),
             },
             HelpRow {
                 keys: "Esc",
                 action: "Close without saving (Cancel)",
-                // settings_view.rs, F10.4.
-                chords: Unchecked,
+                // T221: checked against map_settings_key; settings_view.rs,
+                // F10.4 still cancels.
+                chords: KeysLogicalNone(&[Key::Escape]),
             },
             HelpRow {
                 keys: "Tab / Shift+Tab",
@@ -637,8 +684,10 @@ pub const KEY_HELP: &[HelpSection] = &[
         rows: &[HelpRow {
             keys: "Esc",
             action: "Close",
-            // queue_view.rs, F16.7.
-            chords: Unchecked,
+            // T221: checked against map_queue_key (matched the
+            // matches_logically way, like consume_key always was);
+            // queue_view.rs, F16.7 still closes the window.
+            chords: KeysLogicalNone(&[Key::Escape]),
         }],
     },
     HelpSection {
@@ -769,8 +818,14 @@ mod tests {
 
     /// The 7 modifier combinations the coverage test tries every key with
     /// (DESIGN.md 5.23/F44.8) - every combination this app ever assigns a
-    /// meaning to anywhere, plus the two AltGr-shaped ones (Ctrl+Alt,
-    /// Shift+Alt) that must always come back `None`.
+    /// meaning to anywhere, plus Ctrl+Alt (the AltGr-shaped one that must
+    /// always come back `None` everywhere) and Shift+Alt. T221 (F44 deferred
+    /// follow-up): Shift+Alt is no longer *always* `None` - `Chords::
+    /// KeysLogicalNone`'s rows (`Dialogs`/`Settings window`/`Queue window`'s
+    /// Enter/Esc, matched the same `Modifiers::matches_logically` way
+    /// `egui::InputState::consume_key` always matched them, even before
+    /// T221) correctly map it to `Some` too, since only Ctrl/Command blocks
+    /// that match - see `Chords::KeysLogicalNone`'s own doc comment.
     fn all_modifier_sets() -> [Modifiers; 7] {
         [
             Modifiers::NONE,
@@ -784,17 +839,13 @@ mod tests {
     }
 
     /// Whether `context` has a `ui/keys.rs` mapper the coverage test can
-    /// check against - `false` for `Everywhere` and the four other
-    /// no-mapper sections (`PathField`, `Dialogs`, `Settings`, `Queue`).
+    /// check against - `false` only for `Everywhere` (F1 is covered by its
+    /// own dedicated test below, `plain_f1_and_is_key_help_key`; Alt+F4 is
+    /// OS-level and genuinely has no mapper). T221 (F44 deferred follow-up)
+    /// gave `PathField`, `Dialogs`, `Settings` and `Queue` their own mapper
+    /// each, so they are no longer exempt.
     fn has_mapper(context: HelpContext) -> bool {
-        !matches!(
-            context,
-            HelpContext::Everywhere
-                | HelpContext::PathField
-                | HelpContext::Dialogs
-                | HelpContext::Settings
-                | HelpContext::Queue
-        )
+        !matches!(context, HelpContext::Everywhere)
     }
 
     /// Whether `context`'s mapper maps `key`/`mods` to `Some`. Only called
@@ -803,30 +854,53 @@ mod tests {
         match context {
             HelpContext::Panels => keys::map_key(key, mods).is_some(),
             HelpContext::QuickSearch => keys::map_search_key(key, mods).is_some(),
-            HelpContext::CommandLine => keys::map_command_line_key(key, mods).is_some(),
+            // T221: Enter/Esc are recognised by the dedicated
+            // `map_command_line_enter_esc_key` rather than
+            // `map_command_line_key` itself (see that function's own doc
+            // comment for why) - combined here so this section's coverage
+            // check still sees exactly one mapper's worth of chords.
+            HelpContext::CommandLine => {
+                keys::map_command_line_key(key, mods).is_some()
+                    || keys::map_command_line_enter_esc_key(key, mods).is_some()
+            }
             HelpContext::HistoryPopup => keys::map_history_menu_key(key, mods).is_some(),
             HelpContext::DriveMenu => keys::map_drive_menu_key(key, mods).is_some(),
             HelpContext::BookmarkPopup => keys::map_bookmark_menu_key(key, mods).is_some(),
+            // T221 (F44 deferred follow-up): PathField/Dialogs/Settings/
+            // Queue each got their own `ui/keys.rs::map_*` function.
+            HelpContext::PathField => keys::map_path_field_key(key, mods).is_some(),
+            HelpContext::Dialogs => keys::map_dialog_key(key, mods).is_some(),
+            HelpContext::Settings => keys::map_settings_key(key, mods).is_some(),
+            HelpContext::Queue => keys::map_queue_key(key, mods).is_some(),
             HelpContext::Viewer => keys::map_viewer_key(key, mods).is_some(),
             HelpContext::Compare => keys::map_compare_key(key, mods).is_some(),
             HelpContext::KeyHelp => keys::map_key_help_key(key, mods).is_some(),
-            HelpContext::Everywhere
-            | HelpContext::PathField
-            | HelpContext::Dialogs
-            | HelpContext::Settings
-            | HelpContext::Queue => {
+            HelpContext::Everywhere => {
                 unreachable!("{:?} has no mapper - check has_mapper first", context)
             }
         }
+    }
+
+    /// The 4 modifier combinations a `Chords::KeysLogicalNone` key matches
+    /// under `Modifiers::matches_logically(Modifiers::NONE)` - every
+    /// combination in [`all_modifier_sets`] with Ctrl/Command unheld.
+    fn logical_none_modifier_sets() -> [Modifiers; 4] {
+        [
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            Modifiers::ALT,
+            Modifiers::SHIFT | Modifiers::ALT,
+        ]
     }
 
     /// Every `(Key, Modifiers)` pair a section's rows list - `Chords::Keys`
     /// rows contribute their pairs directly, `Chords::Letters(mods)`
     /// expands to all 26 `(A..Z, mods)` pairs (the judgment call T218 makes
     /// for the drive menu's A-Z row: it only needs to cover those 26 pairs
-    /// in both directions, not every other key), and `Chords::Unchecked`
-    /// rows contribute nothing - they are exempt from the coverage test by
-    /// construction.
+    /// in both directions, not every other key), `Chords::KeysLogicalNone`
+    /// (T221) expands each key to its 4 `logical_none_modifier_sets`
+    /// pairs, and `Chords::Unchecked` rows contribute nothing - they are
+    /// exempt from the coverage test by construction.
     fn listed_chords(section: &HelpSection) -> Vec<(Key, Modifiers)> {
         let mut out = Vec::new();
         for row in section.rows {
@@ -839,6 +913,13 @@ mod tests {
                 Chords::Letters(mods) => {
                     for key in LETTERS {
                         out.push((key, mods.to_modifiers()));
+                    }
+                }
+                Chords::KeysLogicalNone(keys) => {
+                    for &key in *keys {
+                        for mods in logical_none_modifier_sets() {
+                            out.push((key, mods));
+                        }
                     }
                 }
                 Chords::Unchecked => {}
@@ -949,6 +1030,102 @@ mod tests {
         );
     }
 
+    /// T221 independent acceptance check (tester): `all_modifier_sets` above
+    /// lists only 7 of the 8 possible (Shift, Ctrl, Alt) boolean
+    /// combinations - Ctrl+Shift+Alt is missing entirely, so the generic
+    /// coverage loop (`coverage_every_checked_section_matches_its_mapper_
+    /// exactly`) never tries it against any section. This fills that one gap
+    /// directly: for every section with a mapper, Ctrl+Shift+Alt must map to
+    /// `None` in every section *except* it never needs to be "listed"
+    /// anywhere, since every mapper gives it `None` - including the
+    /// `KeysLogicalNone` sections (Dialogs/Settings/Queue), where Ctrl held
+    /// (even alongside Shift+Alt) blocks the match the same way plain Ctrl
+    /// alone does.
+    #[test]
+    fn ctrl_shift_alt_the_combo_missing_from_all_modifier_sets_maps_to_none_everywhere() {
+        let combo = Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT;
+        for section in KEY_HELP {
+            if !has_mapper(section.context) {
+                continue;
+            }
+            for &key in Key::ALL {
+                assert!(
+                    !is_mapped(section.context, key, combo),
+                    "{:?}: {:?}/Ctrl+Shift+Alt unexpectedly maps to Some - \
+                     all_modifier_sets's own missing 8th combo",
+                    section.title,
+                    key
+                );
+            }
+        }
+    }
+
+    /// T221 independent acceptance check (tester): proves the `Chords::
+    /// KeysLogicalNone`/`logical_none_modifier_sets` machinery genuinely
+    /// distinguishes `matches_logically` from `matches_exact`, rather than
+    /// merely confirming "some chord is checked" - for every
+    /// `KeysLogicalNone` row in the 3 sections that use it (Dialogs,
+    /// Settings window, Queue window), 3 of its 4 listed modifier
+    /// combinations (Shift, Alt, Shift+Alt) are *not* `matches_exact(NONE)`
+    /// but the row's own mapper still maps them to `Some` - so if a future
+    /// change narrowed that mapper from `matches_logically` back to
+    /// `matches_exact` (the regression DESIGN.md 5.23 and the T221 report
+    /// warn about), each of these 3 assertions per key would start failing
+    /// (the mapper would return `None` for them), and
+    /// `coverage_every_checked_section_matches_its_mapper_exactly`'s own
+    /// direction (a) - "every listed chord maps to `Some`" - would catch it
+    /// too, for the exact same reason. This test fails on its own even
+    /// without that generic coverage test existing at all, which is the
+    /// point: it is not a tautology that only re-states "some chord is
+    /// checked".
+    #[test]
+    fn keys_logical_none_rows_need_matches_logically_not_matches_exact() {
+        let sections_using_keys_logical_none = [
+            HelpContext::Dialogs,
+            HelpContext::Settings,
+            HelpContext::Queue,
+        ];
+        let mut checked_at_least_one = false;
+        for section in KEY_HELP {
+            if !sections_using_keys_logical_none.contains(&section.context) {
+                continue;
+            }
+            for row in section.rows {
+                let Chords::KeysLogicalNone(keys) = &row.chords else {
+                    continue;
+                };
+                for &key in *keys {
+                    for mods in logical_none_modifier_sets() {
+                        if mods == Modifiers::NONE {
+                            continue;
+                        }
+                        assert!(
+                            !mods.matches_exact(Modifiers::NONE),
+                            "{:?}/{:?} must not be an exact-NONE match itself, or this \
+                             test would not be exercising anything beyond matches_exact",
+                            key,
+                            mods
+                        );
+                        assert!(
+                            is_mapped(section.context, key, mods),
+                            "{:?}: {:?}/{:?} must still map to Some - if the mapper were \
+                             narrowed to matches_exact this would now be None",
+                            section.title,
+                            key,
+                            mods
+                        );
+                        checked_at_least_one = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_at_least_one,
+            "sanity: at least one KeysLogicalNone row across Dialogs/Settings/Queue \
+             must have been exercised"
+        );
+    }
+
     /// Structural checks: no empty section, no duplicate chord within a
     /// section, every row's `keys`/`action` is non-empty.
     #[test]
@@ -975,6 +1152,14 @@ mod tests {
                     Chords::Letters(mods) => LETTERS
                         .iter()
                         .map(|&key| (key, mods.to_modifiers()))
+                        .collect(),
+                    Chords::KeysLogicalNone(keys) => keys
+                        .iter()
+                        .flat_map(|&key| {
+                            logical_none_modifier_sets()
+                                .into_iter()
+                                .map(move |mods| (key, mods))
+                        })
                         .collect(),
                     Chords::Unchecked => Vec::new(),
                 };

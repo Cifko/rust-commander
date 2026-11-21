@@ -54,7 +54,7 @@ fn row_full(context: HelpContext) -> Vec<RowFull> {
         .map(|r| {
             let chords = match &r.chords {
                 Chords::Keys(pairs) => pairs.iter().map(|&(k, m)| (k, m.to_modifiers())).collect(),
-                Chords::Letters(_) | Chords::Unchecked => Vec::new(),
+                Chords::Letters(_) | Chords::KeysLogicalNone(_) | Chords::Unchecked => Vec::new(),
             };
             (r.keys, r.action, chords)
         })
@@ -251,9 +251,16 @@ fn command_line_rows_match_design_doc_5_23_section_4() {
             (
                 "Enter",
                 "Run the command (cd <path> changes this panel's folder; anything else runs in a new terminal window)",
-                vec![]
+                // T221 (F44 deferred follow-up): now checked against
+                // `map_command_line_enter_esc_key`, so this row has a real
+                // chord (previously `Chords::Unchecked`, an empty `vec![]`).
+                vec![(Key::Enter, Modifiers::NONE)]
             ),
-            ("Esc", "Clear the command line", vec![]),
+            (
+                "Esc",
+                "Clear the command line",
+                vec![(Key::Escape, Modifiers::NONE)]
+            ),
             (
                 "Tab",
                 "Switch to the other panel",

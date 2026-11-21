@@ -19240,7 +19240,7 @@ sections), T228 (scroll-to-section on F1 from another window).
     open; the map functions' existing tables are unchanged.
   - Needs ux-reviewer APPROVE.
   Deps: T219.
-- [ ] T221 (F44): **Deferred follow-up - do not pick up without the user's go-ahead (Q248).**
+- [x] T221 (F44): **Deferred follow-up - do not pick up without the user's go-ahead (Q248).**
   Move the keys that are handled ad hoc today (the command line's Enter/Esc, the path field's
   Enter/Esc/Tab, the dialog Enter/Esc step, the Settings window's Enter/Esc, the Queue window's
   Esc, quick-search arming) into `map_*`-style functions in `ui/keys.rs`, and turn their
@@ -19249,6 +19249,39 @@ sections), T228 (scroll-to-section on F1 from another window).
   Behaviour must not change.
   - Needs ux-reviewer APPROVE.
   Deps: T218, T220.
+  - Done (with the user's go-ahead): 5 of the 6 areas moved into `map_*`-style functions in
+    `ui/keys.rs` with checked `KEY_HELP` chords; quick-search arming was extracted into
+    `is_quick_search_arm_key` (directly tested) but its row stays `Chords::Unchecked` - its real
+    condition (Alt held, Ctrl not held, any key but Space) is genuinely wider than its "Alt+letter,
+    Alt+digit" documented text, since Alt does not suppress text production and Alt+punctuation
+    (e.g. Alt+Minus) also arms and visibly starts a quick search per F8.1's actual rule - checking
+    the row would mean either narrowing real behavior (forbidden by this task's own "behaviour
+    must not change" constraint) or a new `Chords` model for "any character-producing key," both
+    out of scope for a pure refactor. A new `Chords::KeysLogicalNone` variant was added to
+    honestly represent the Dialogs/Settings/Queue rows' real matching rule: egui's
+    `matches_logically` (only Ctrl/Command blocks a match; Shift and/or Alt held alongside still
+    matches), which differs from every other `map_*` function's `matches_exact` and was
+    deliberately preserved, not "fixed," since changing it would itself be an observable behavior
+    change. Review found no behavior change anywhere: the ux-reviewer independently compiled both
+    the old and new code into a comparison harness and diffed full per-frame traces byte-for-byte
+    identical (49,728 lines main-window, 14,555 lines real-viewport, every key x 6 modifier sets)
+    before finding the same zero-diff result; the code reviewer separately traced every conversion
+    call-by-call against egui's actual `matches_logically`/`matches_exact` source. Only 2 MINORs
+    (both stale/incomplete doc comments), no code changes needed. Independent tester pass added
+    exhaustive 8-modifier-combination tables for all 5 new mappers (own `is_bare_none`/
+    `is_logically_none` helpers, not calling the trait method under test - a genuine independent
+    check, not a tautology); mutation-tested the coverage machinery itself three ways (switching
+    `matches_logically` to `matches_exact`, a wrong chord, wrong row text) and confirmed each one
+    is still caught; drove Alt+Minus/Alt+Comma end to end through the real `handle_keyboard`
+    dispatch to confirm the quick-search-arming claim holds in practice, not just at the pure-
+    function level. Found (not a T221 regression, pre-existing from T218/T224's own machinery):
+    `all_modifier_sets` was missing the 8th combination, Ctrl+Shift+Alt, so the generic coverage
+    test's "every mapped Some is listed" direction never actually tried it against any mapper -
+    closed with a dedicated test confirming every mapper correctly gives `None` for it (no live
+    bug found), with a note that `all_modifier_sets` itself could use the same fix in a future
+    task so the generic loop covers it going forward too. `cargo build`/`cargo test` (2328+ lib
+    tests plus every integration test)/`cargo clippy --all-targets -- -D warnings`/
+    `cargo fmt --check` all clean throughout.
 - [x] T226 (F44): **Deferred follow-up - optional, low priority.** Add row-by-row spot-check
   tests (the `row_texts`-style exact text/chord comparison T218's tester already wrote for
   History popup, Bookmark popup and Viewer, and T224's fix round added for Panels and Command

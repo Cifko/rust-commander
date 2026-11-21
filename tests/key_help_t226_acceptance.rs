@@ -1,19 +1,32 @@
 //! T226 (F44, deferred follow-up filed during T224's tester pass): row-by-row
-//! spot-check tests for the 4 `KEY_HELP` sections that have no `ui/keys.rs`
-//! mapper and so are entirely `Chords::Unchecked` - Settings window, Dialogs,
-//! Path field and Queue window. `has_mapper` in `src/ui/key_help.rs`'s own
-//! coverage test excludes these 4 sections by construction (there is no
-//! mapper to check them against), so before this file nothing verified that
-//! their displayed text actually matched DESIGN.md 5.23 - confirmed by hand
-//! during T224's tester pass: swapping Settings' `Enter`/`Esc` text left
-//! `cargo test` green.
+//! spot-check tests for the 4 `KEY_HELP` sections that, at the time, had no
+//! `ui/keys.rs` mapper and so were entirely `Chords::Unchecked` - Settings
+//! window, Dialogs, Path field and Queue window. `has_mapper` in
+//! `src/ui/key_help.rs`'s own coverage test excluded these 4 sections by
+//! construction (there was no mapper to check them against), so before this
+//! file nothing verified that their displayed text actually matched
+//! DESIGN.md 5.23 - confirmed by hand during T224's tester pass: swapping
+//! Settings' `Enter`/`Esc` text left `cargo test` green.
+//!
+//! T221 (F44 deferred follow-up, landed after this file) gave each of these
+//! 4 sections its own `ui/keys.rs::map_*` function and turned their Enter/
+//! Esc(/Tab) rows into checked chords, so `src/ui/key_help.rs`'s coverage
+//! test now covers their chords too (`has_mapper` no longer excludes them).
+//! This file's own job is unchanged by that and still worth keeping: it only
+//! ever compared *text* (`row.keys`/`row.action`), which the coverage test
+//! still does not check at all - a swapped action string with a correct
+//! chord would still pass `coverage_every_checked_section_matches_its_mapper_
+//! exactly` silently, exactly the gap T226 originally closed.
 //!
 //! This mirrors the `row_texts`-style exact-text comparison
 //! `tests/key_help_t218_acceptance.rs` already uses for the History popup,
 //! Bookmark popup and Viewer sections (chosen there, and here, over the
 //! chord-including `row_full` helper used for Panels/Command line, because
-//! every row in all 4 of these sections is `Chords::Unchecked` - there are
-//! no chords to compare).
+//! at the time every row in all 4 of these sections was `Chords::Unchecked` -
+//! there were no chords to compare; still used here rather than switching to
+//! `row_full` now, since this file's purpose is text-only coverage, not a
+//! second copy of the chord checks `src/ui/key_help.rs`'s own test already
+//! does).
 
 use commander::ui::key_help::{HelpContext, KEY_HELP};
 

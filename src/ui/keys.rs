@@ -251,6 +251,189 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
     None
 }
 
+/// What a plain Enter or Esc press means while the command line (F12) has
+/// keyboard focus (5.4 "Keyboard (F10-F12)" step 3, F12.5, F21): Enter runs
+/// the command line (`cd <path>` changes this panel's folder, anything else
+/// runs in a new terminal window), Esc clears it. Kept separate from
+/// [`map_command_line_key`] (T221, F44 deferred follow-up) rather than folded
+/// into it, because running/clearing the command line is not a plain
+/// [`Command`] dispatch - `ui/mod.rs::handle_command_line_keyboard` still
+/// decides *when* to actually act on Enter itself (it may defer a same-batch
+/// Enter that follows a text edit the field hasn't applied yet, T123) and
+/// calls [`crate::app::AppState::run_command_line`]/clears `command_line`
+/// directly; this function only answers "which of the two keys is this",
+/// exactly matching the `Modifiers::matches_exact(Modifiers::NONE)` guard
+/// `handle_command_line_keyboard` always checked these two keys with, even
+/// before T221.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandLineEnterEscAction {
+    Enter,
+    Escape,
+}
+
+pub fn map_command_line_enter_esc_key(
+    key: Key,
+    mods: Modifiers,
+) -> Option<CommandLineEnterEscAction> {
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::Enter => Some(CommandLineEnterEscAction::Enter),
+        Key::Escape => Some(CommandLineEnterEscAction::Escape),
+        _ => None,
+    }
+}
+
+/// What a plain Enter, Esc or Tab press means while a panel's path field
+/// (F23) has keyboard focus (5.9 "Path field", F23.2): Enter confirms the
+/// typed path, Esc cancels with no navigation, Tab cancels and switches to
+/// the other panel (T221, F44 deferred follow-up). This only answers "which
+/// of the three keys is this" - `ui/mod.rs::handle_path_edit_keyboard` still
+/// owns *when* to act on Enter (it may defer a same-batch Enter the same way
+/// the command line does, T123) and calls
+/// [`crate::app::AppState::confirm_path_edit`]/`cancel_path_edit` directly,
+/// exactly matching the `Modifiers::matches_exact(Modifiers::NONE)` guard
+/// that function always checked these three keys with, even before T221.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathFieldKeyAction {
+    Enter,
+    Escape,
+    Tab,
+}
+
+pub fn map_path_field_key(key: Key, mods: Modifiers) -> Option<PathFieldKeyAction> {
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::Enter => Some(PathFieldKeyAction::Enter),
+        Key::Escape => Some(PathFieldKeyAction::Escape),
+        Key::Tab => Some(PathFieldKeyAction::Tab),
+        _ => None,
+    }
+}
+
+/// What a plain Enter or Esc press means while a modal dialog (5.4
+/// "Keyboard") is open: Enter is the dialog's own OK/Yes/whichever button
+/// currently has focus, Esc cancels (T221, F44 deferred follow-up). Unlike
+/// every other `map_*` function in this module, this is matched the way
+/// [`egui::InputState::consume_key`] matches a key -
+/// [`Modifiers::matches_logically`], not [`Modifiers::matches_exact`] -
+/// because `ui/mod.rs::handle_keyboard`'s dialog step always read these two
+/// keys with `input.consume_key(Modifiers::NONE, ..)`, even before T221, and
+/// that is what `matches_logically` does: it only requires Ctrl/Command to be
+/// unheld, so (unlike every other mapped chord in this app) a dialog's Enter
+/// or Esc still fires with Shift and/or Alt also held. This function only
+/// answers "which of the two keys is this" - `handle_keyboard` still owns
+/// *when* and *how* to act on it (the defer/grace/focused-button logic in
+/// its own dialog-open branch is unchanged by this refactor).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKeyAction {
+    Enter,
+    Escape,
+}
+
+pub fn map_dialog_key(key: Key, mods: Modifiers) -> Option<DialogKeyAction> {
+    if !mods.matches_logically(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::Enter => Some(DialogKeyAction::Enter),
+        Key::Escape => Some(DialogKeyAction::Escape),
+        _ => None,
+    }
+}
+
+/// What a plain Enter or Esc press means while the Settings window (F10) has
+/// keyboard focus: Enter means OK, Esc means Cancel (T221, F44 deferred
+/// follow-up). Matched the same `Modifiers::matches_logically`
+/// ([`map_dialog_key`]'s own doc comment explains why) way
+/// `ui/settings_view.rs::show_window` always read these two keys with
+/// `input.consume_key(Modifiers::NONE, ..)`, even before T221. This function
+/// only answers "which of the two keys is this" - `show_window` still owns
+/// *when* and *how* to act on it (the focus-move defer and focused-button
+/// logic there is unchanged by this refactor).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsKeyAction {
+    Enter,
+    Escape,
+}
+
+pub fn map_settings_key(key: Key, mods: Modifiers) -> Option<SettingsKeyAction> {
+    if !mods.matches_logically(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::Enter => Some(SettingsKeyAction::Enter),
+        Key::Escape => Some(SettingsKeyAction::Escape),
+        _ => None,
+    }
+}
+
+/// What a plain Esc press means while the Queue window (F16) has keyboard
+/// focus: it closes the window (F16.7, T221, F44 deferred follow-up).
+/// Matched the same `Modifiers::matches_logically` ([`map_dialog_key`]'s own
+/// doc comment explains why) way `ui/queue_view.rs::show_window` always read
+/// this key with `input.consume_key(Modifiers::NONE, Key::Escape)`, even
+/// before T221.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueKeyAction {
+    Escape,
+}
+
+pub fn map_queue_key(key: Key, mods: Modifiers) -> Option<QueueKeyAction> {
+    if !mods.matches_logically(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::Escape => Some(QueueKeyAction::Escape),
+        _ => None,
+    }
+}
+
+/// Whether `key`/`mods` arms a quick search (F8.1): Alt held, Ctrl not held,
+/// and the key is not Space (Alt+Space is reserved for Windows' own
+/// system-menu shortcut, left to run natively - see the call site's own
+/// comment for why). T221 (F44 deferred follow-up) extracts this exact,
+/// pre-existing condition out of `ui/mod.rs::handle_panel_keyboard` verbatim.
+///
+/// It is genuinely broader than the `KEY_HELP` row it backs ("Alt+letter,
+/// Alt+digit") - not just in the harmless way that it also arms on, say,
+/// Alt+F9 or Shift+Alt+Backspace, which then simply never produce a
+/// quick-search character ([`alt_fallback_char`] gives `None` for them, and
+/// in practice Windows never pairs a `Text` event with one of those either).
+/// Alt does *not* suppress text production: Alt+punctuation (Alt+Minus,
+/// Alt+Comma, ...) genuinely arms *and* gets a paired `Text` event, visibly
+/// starting a quick search with that punctuation character - correct per
+/// F8.1's real rule ("a key press that produces a character while Alt is
+/// held"), but wider than "letter, digit" the row's own text names. Checking
+/// this row would need either narrowing the real condition to match that
+/// text (a real behaviour change this task must not make) or a new `Chords`
+/// variant for "any key that produces a character" (beyond this refactor's
+/// scope), so this row stays `Chords::Unchecked` in `ui/key_help.rs::
+/// KEY_HELP` rather than joining the other 5 T221 areas as a checked one;
+/// see that row's own comment, and the T221 task report, for the full
+/// reasoning.
+pub fn is_quick_search_arm_key(key: Key, mods: Modifiers) -> bool {
+    mods.alt && !mods.ctrl && key != Key::Space
+}
+
 /// Whether `key`/`mods` is exactly plain F1 (`Modifiers::NONE`) - F44.1's
 /// "open (or focus) the Keyboard shortcuts window" key. `map_key`/
 /// `map_command_line_key` already map it through their own plain-F1 arm
@@ -1802,6 +1985,352 @@ mod tests {
             assert_eq!(map_key_help_key(key, Modifiers::SHIFT), None);
             assert_eq!(map_key_help_key(key, Modifiers::CTRL), None);
             assert_eq!(map_key_help_key(key, Modifiers::ALT), None);
+        }
+    }
+
+    /// T221 (F44 deferred follow-up): `map_command_line_enter_esc_key`'s
+    /// plain Enter/Esc, and `None` for every other key or modified Enter/Esc,
+    /// mirroring the exact-`NONE` guard `handle_command_line_keyboard`
+    /// already checked these two keys with before this function existed.
+    #[test]
+    fn map_command_line_enter_esc_key_table() {
+        let none = Modifiers::NONE;
+        assert_eq!(
+            map_command_line_enter_esc_key(Key::Enter, none),
+            Some(CommandLineEnterEscAction::Enter)
+        );
+        assert_eq!(
+            map_command_line_enter_esc_key(Key::Escape, none),
+            Some(CommandLineEnterEscAction::Escape)
+        );
+        assert_eq!(map_command_line_enter_esc_key(Key::Tab, none), None);
+        assert_eq!(
+            map_command_line_enter_esc_key(Key::Enter, Modifiers::SHIFT),
+            None
+        );
+        assert_eq!(
+            map_command_line_enter_esc_key(Key::Escape, Modifiers::ALT),
+            None
+        );
+    }
+
+    /// T221: `map_path_field_key`'s plain Enter/Esc/Tab, and `None` for
+    /// everything else - mirrors the exact-`NONE` guard `handle_path_edit_
+    /// keyboard` already checked these three keys with.
+    #[test]
+    fn map_path_field_key_table() {
+        let none = Modifiers::NONE;
+        assert_eq!(
+            map_path_field_key(Key::Enter, none),
+            Some(PathFieldKeyAction::Enter)
+        );
+        assert_eq!(
+            map_path_field_key(Key::Escape, none),
+            Some(PathFieldKeyAction::Escape)
+        );
+        assert_eq!(
+            map_path_field_key(Key::Tab, none),
+            Some(PathFieldKeyAction::Tab)
+        );
+        assert_eq!(map_path_field_key(Key::A, none), None);
+        assert_eq!(map_path_field_key(Key::Enter, Modifiers::CTRL), None);
+        assert_eq!(map_path_field_key(Key::Tab, Modifiers::SHIFT), None);
+    }
+
+    /// T221: `map_dialog_key`'s plain Enter/Esc. Unlike every other `map_*`
+    /// function in this module, Ctrl/Command is the only thing that blocks a
+    /// match - Shift and/or Alt held alongside still match, mirroring
+    /// `egui::InputState::consume_key`'s own `Modifiers::matches_logically`,
+    /// which is what `ui/mod.rs::handle_keyboard`'s dialog step always used
+    /// for these two keys, even before this function existed.
+    #[test]
+    fn map_dialog_key_matches_logically() {
+        assert_eq!(
+            map_dialog_key(Key::Enter, Modifiers::NONE),
+            Some(DialogKeyAction::Enter)
+        );
+        assert_eq!(
+            map_dialog_key(Key::Escape, Modifiers::NONE),
+            Some(DialogKeyAction::Escape)
+        );
+        // Shift and/or Alt held alongside still match (matches_logically).
+        assert_eq!(
+            map_dialog_key(Key::Enter, Modifiers::SHIFT),
+            Some(DialogKeyAction::Enter)
+        );
+        assert_eq!(
+            map_dialog_key(Key::Escape, Modifiers::ALT),
+            Some(DialogKeyAction::Escape)
+        );
+        assert_eq!(
+            map_dialog_key(Key::Enter, Modifiers::SHIFT | Modifiers::ALT),
+            Some(DialogKeyAction::Enter)
+        );
+        // Ctrl (including the mirrored `CTRL | COMMAND` form real Windows
+        // events carry) blocks the match.
+        assert_eq!(map_dialog_key(Key::Enter, Modifiers::CTRL), None);
+        assert_eq!(
+            map_dialog_key(Key::Escape, Modifiers::CTRL | Modifiers::COMMAND),
+            None
+        );
+        assert_eq!(map_dialog_key(Key::Tab, Modifiers::NONE), None);
+    }
+
+    /// T221: `map_settings_key` matches the same `matches_logically` way as
+    /// `map_dialog_key` - see that test's own comment.
+    #[test]
+    fn map_settings_key_matches_logically() {
+        assert_eq!(
+            map_settings_key(Key::Enter, Modifiers::NONE),
+            Some(SettingsKeyAction::Enter)
+        );
+        assert_eq!(
+            map_settings_key(Key::Escape, Modifiers::NONE),
+            Some(SettingsKeyAction::Escape)
+        );
+        assert_eq!(
+            map_settings_key(Key::Enter, Modifiers::SHIFT | Modifiers::ALT),
+            Some(SettingsKeyAction::Enter)
+        );
+        assert_eq!(map_settings_key(Key::Enter, Modifiers::CTRL), None);
+        assert_eq!(map_settings_key(Key::Tab, Modifiers::NONE), None);
+    }
+
+    /// T221: `map_queue_key` matches the same `matches_logically` way as
+    /// `map_dialog_key` - see that test's own comment. Only Esc has a
+    /// meaning here.
+    #[test]
+    fn map_queue_key_matches_logically() {
+        assert_eq!(
+            map_queue_key(Key::Escape, Modifiers::NONE),
+            Some(QueueKeyAction::Escape)
+        );
+        assert_eq!(
+            map_queue_key(Key::Escape, Modifiers::SHIFT | Modifiers::ALT),
+            Some(QueueKeyAction::Escape)
+        );
+        assert_eq!(map_queue_key(Key::Escape, Modifiers::CTRL), None);
+        assert_eq!(map_queue_key(Key::Enter, Modifiers::NONE), None);
+    }
+
+    /// F8.1/T221: `is_quick_search_arm_key` arms on Alt held with Ctrl not
+    /// held and the key not Space - the documented "Alt+letter, Alt+digit"
+    /// chords, but (deliberately, see this function's own doc comment) also
+    /// other Alt combinations that never actually produce a quick-search
+    /// character.
+    #[test]
+    fn is_quick_search_arm_key_table() {
+        assert!(is_quick_search_arm_key(Key::C, Modifiers::ALT));
+        assert!(is_quick_search_arm_key(Key::Num5, Modifiers::ALT));
+        // Shift+Alt also arms (F8.2 never excludes Shift here).
+        assert!(is_quick_search_arm_key(
+            Key::C,
+            Modifiers::SHIFT | Modifiers::ALT
+        ));
+        // Broader than the documented row, but harmless - alt_fallback_char
+        // gives None for these, so arming has no observable effect.
+        assert!(is_quick_search_arm_key(Key::F9, Modifiers::ALT));
+        assert!(is_quick_search_arm_key(Key::Backspace, Modifiers::ALT));
+        // Alt+Space never arms (reserved for the OS system menu).
+        assert!(!is_quick_search_arm_key(Key::Space, Modifiers::ALT));
+        // AltGr (Ctrl+Alt on Windows) never arms.
+        assert!(!is_quick_search_arm_key(
+            Key::C,
+            Modifiers::CTRL | Modifiers::ALT
+        ));
+        // No Alt held: never arms.
+        assert!(!is_quick_search_arm_key(Key::C, Modifiers::NONE));
+    }
+
+    /// Independent T221 acceptance check (tester, not the programmer's own
+    /// tests above): `is_quick_search_arm_key`'s exact boundary one more
+    /// time, with real punctuation keys rather than only the letter/digit/
+    /// non-character examples the programmer's own `is_quick_search_arm_key_
+    /// table` already used - Alt+Minus, Alt+Comma and Alt+Equals all arm,
+    /// confirming the function's own doc comment's claim that Alt does not
+    /// suppress text production for punctuation either (not just letters/
+    /// digits). `alt_c_with_text_event_opens_search_with_c`-style end-to-end
+    /// coverage (a real `Event::Text` actually reaching the panel and
+    /// opening a quick search with that punctuation character) lives in
+    /// `ui/mod.rs`'s own test module, next to that exact test, since this
+    /// module has no `AppState`/`handle_panel_keyboard` to drive the real
+    /// dispatch through.
+    #[test]
+    fn is_quick_search_arm_key_arms_on_alt_punctuation() {
+        assert!(is_quick_search_arm_key(Key::Minus, Modifiers::ALT));
+        assert!(is_quick_search_arm_key(Key::Comma, Modifiers::ALT));
+        assert!(is_quick_search_arm_key(Key::Equals, Modifiers::ALT));
+        // Ctrl held alongside still blocks arming for these too (AltGr).
+        assert!(!is_quick_search_arm_key(
+            Key::Minus,
+            Modifiers::CTRL | Modifiers::ALT
+        ));
+    }
+
+    /// The 8 possible (shift, ctrl, alt) boolean combinations, independent of
+    /// `key_help.rs::tests::all_modifier_sets` (which only lists 7 - it is
+    /// missing Ctrl+Shift+Alt entirely, see this task's own report) - used by
+    /// every exhaustive table below to check each of the 5 T221 mapper
+    /// functions against every modifier combination the chord's own
+    /// matching rule (`matches_exact`/`matches_logically`) could possibly
+    /// treat differently, not just the handful of combinations the
+    /// programmer's own tests above already tried.
+    fn eight_modifier_combos() -> [Modifiers; 8] {
+        [
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            Modifiers::CTRL,
+            Modifiers::ALT,
+            Modifiers::SHIFT | Modifiers::CTRL,
+            Modifiers::SHIFT | Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::ALT,
+            Modifiers::SHIFT | Modifiers::CTRL | Modifiers::ALT,
+        ]
+    }
+
+    /// Whether `mods` is bare `Modifiers::NONE` under `matches_exact` -
+    /// spelled out independently (not by calling `Modifiers::matches_exact`
+    /// itself) so this table is a genuine independent check of
+    /// `map_command_line_enter_esc_key`/`map_path_field_key`'s own exact-NONE
+    /// guard, not a tautology that would pass even if that guard were
+    /// swapped for something else that happened to agree with
+    /// `matches_exact` by coincidence.
+    fn is_bare_none(mods: Modifiers) -> bool {
+        !mods.shift && !mods.ctrl && !mods.alt && !mods.command && !mods.mac_cmd
+    }
+
+    /// Whether `mods` has Ctrl (or the mirrored Command bit) unheld - the
+    /// `matches_logically(Modifiers::NONE)` rule `map_dialog_key`/
+    /// `map_settings_key`/`map_queue_key` use, spelled out independently of
+    /// `Modifiers::matches_logically` itself for the same reason
+    /// `is_bare_none` is spelled out independently above.
+    fn is_logically_none(mods: Modifiers) -> bool {
+        !mods.ctrl && !mods.command
+    }
+
+    /// T221 acceptance check 1 of 5: `map_command_line_enter_esc_key`'s
+    /// Enter/Escape (and Tab, which it never maps at all) against all 8
+    /// modifier combinations - `Some` only for the bare-`NONE` combination,
+    /// `None` for the other 7, exactly matching `matches_exact`.
+    #[test]
+    fn map_command_line_enter_esc_key_matches_exact_over_all_eight_combos() {
+        for mods in eight_modifier_combos() {
+            let expect_enter = if is_bare_none(mods) {
+                Some(CommandLineEnterEscAction::Enter)
+            } else {
+                None
+            };
+            let expect_escape = if is_bare_none(mods) {
+                Some(CommandLineEnterEscAction::Escape)
+            } else {
+                None
+            };
+            assert_eq!(
+                map_command_line_enter_esc_key(Key::Enter, mods),
+                expect_enter,
+                "Enter/{mods:?}"
+            );
+            assert_eq!(
+                map_command_line_enter_esc_key(Key::Escape, mods),
+                expect_escape,
+                "Escape/{mods:?}"
+            );
+            // Tab is never mapped here (the command line's own Tab meaning
+            // comes from `map_command_line_key` instead), regardless of
+            // modifiers.
+            assert_eq!(map_command_line_enter_esc_key(Key::Tab, mods), None);
+        }
+    }
+
+    /// T221 acceptance check 2 of 5: `map_path_field_key`'s Enter/Escape/Tab
+    /// against all 8 modifier combinations - `Some` only for bare `NONE`.
+    #[test]
+    fn map_path_field_key_matches_exact_over_all_eight_combos() {
+        for mods in eight_modifier_combos() {
+            let bare = is_bare_none(mods);
+            assert_eq!(
+                map_path_field_key(Key::Enter, mods),
+                bare.then_some(PathFieldKeyAction::Enter),
+                "Enter/{mods:?}"
+            );
+            assert_eq!(
+                map_path_field_key(Key::Escape, mods),
+                bare.then_some(PathFieldKeyAction::Escape),
+                "Escape/{mods:?}"
+            );
+            assert_eq!(
+                map_path_field_key(Key::Tab, mods),
+                bare.then_some(PathFieldKeyAction::Tab),
+                "Tab/{mods:?}"
+            );
+        }
+    }
+
+    /// T221 acceptance check 3 of 5: `map_dialog_key`'s Enter/Escape against
+    /// all 8 modifier combinations - `Some` whenever Ctrl (and the mirrored
+    /// Command bit) is unheld, regardless of Shift/Alt, exactly matching
+    /// `matches_logically`. This is the direct, independent counterpart to
+    /// `key_help.rs`'s `Chords::KeysLogicalNone` coverage machinery: see this
+    /// task's report for the dedicated test proving that machinery itself
+    /// would catch a regression to `matches_exact`.
+    #[test]
+    fn map_dialog_key_matches_logically_over_all_eight_combos() {
+        for mods in eight_modifier_combos() {
+            let logical = is_logically_none(mods);
+            assert_eq!(
+                map_dialog_key(Key::Enter, mods),
+                logical.then_some(DialogKeyAction::Enter),
+                "Enter/{mods:?}"
+            );
+            assert_eq!(
+                map_dialog_key(Key::Escape, mods),
+                logical.then_some(DialogKeyAction::Escape),
+                "Escape/{mods:?}"
+            );
+        }
+        // The mirrored real-Windows form (Ctrl also sets Command) blocks the
+        // match too, the same way `ctrl_comma_opens_settings_with_mirrored_
+        // command_modifier` checks `map_key`'s own Ctrl branch.
+        assert_eq!(
+            map_dialog_key(Key::Enter, Modifiers::CTRL | Modifiers::COMMAND),
+            None
+        );
+    }
+
+    /// T221 acceptance check 4 of 5: `map_settings_key`'s Enter/Escape
+    /// against all 8 modifier combinations - same shape as
+    /// `map_dialog_key_matches_logically_over_all_eight_combos`.
+    #[test]
+    fn map_settings_key_matches_logically_over_all_eight_combos() {
+        for mods in eight_modifier_combos() {
+            let logical = is_logically_none(mods);
+            assert_eq!(
+                map_settings_key(Key::Enter, mods),
+                logical.then_some(SettingsKeyAction::Enter),
+                "Enter/{mods:?}"
+            );
+            assert_eq!(
+                map_settings_key(Key::Escape, mods),
+                logical.then_some(SettingsKeyAction::Escape),
+                "Escape/{mods:?}"
+            );
+        }
+    }
+
+    /// T221 acceptance check 5 of 5: `map_queue_key`'s Escape against all 8
+    /// modifier combinations - same shape as the two above (only Escape has
+    /// a meaning here).
+    #[test]
+    fn map_queue_key_matches_logically_over_all_eight_combos() {
+        for mods in eight_modifier_combos() {
+            let logical = is_logically_none(mods);
+            assert_eq!(
+                map_queue_key(Key::Escape, mods),
+                logical.then_some(QueueKeyAction::Escape),
+                "Escape/{mods:?}"
+            );
+            // Enter has no meaning in the Queue window, under any modifiers.
+            assert_eq!(map_queue_key(Key::Enter, mods), None, "Enter/{mods:?}");
         }
     }
 }

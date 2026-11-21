@@ -5426,13 +5426,40 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             });
         }
 
-        // Listed as an unchecked row ("Enter"/"Esc") in the `Dialogs`
-        // section of `ui/key_help.rs::KEY_HELP` (F44) - update it by hand.
+        // T221 (F44 deferred follow-up): which key this is comes from
+        // `keys::map_dialog_key`, listed as a checked row in the `Dialogs`
+        // section of `ui/key_help.rs::KEY_HELP` (F44) - change both
+        // together; its coverage test fails otherwise. The actual consuming
+        // below still matches `map_dialog_key`'s own `Modifiers::
+        // matches_logically` semantics exactly (removing every matching
+        // event, not just the first), the same as the two `consume_key`
+        // calls this replaced.
         let (enter, esc) = ctx.input_mut(|input| {
-            (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
+            let mut enter = false;
+            let mut esc = false;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    match keys::map_dialog_key(*key, *modifiers) {
+                        Some(keys::DialogKeyAction::Enter) => {
+                            enter = true;
+                            return false;
+                        }
+                        Some(keys::DialogKeyAction::Escape) => {
+                            esc = true;
+                            return false;
+                        }
+                        None => {}
+                    }
+                }
+                true
+            });
+            (enter, esc)
         });
         if enter {
             if should_defer_enter {
@@ -6023,11 +6050,12 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         // test below, which would otherwise swallow it.
                         state.dispatch(cmd);
                         false
-                    } else if modifiers.alt && !modifiers.ctrl && key != egui::Key::Space {
+                    } else if keys::is_quick_search_arm_key(key, modifiers) {
                         // Alt+Space is deliberately excluded from arming a
-                        // quick search: Windows treats it as the window's
-                        // system-menu shortcut regardless of what this app
-                        // consumes at the egui level (the same
+                        // quick search (`is_quick_search_arm_key`'s own
+                        // `key != Space` check): Windows treats it as the
+                        // window's system-menu shortcut regardless of what
+                        // this app consumes at the egui level (the same
                         // can't-be-overridden-without-unsafe-Win32-hooking
                         // situation as Alt+F4). Arming it anyway would
                         // make the app ALSO open a quick search with a
@@ -6038,9 +6066,13 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         // Text(" "), via the guard below) unconsumed lets
                         // Windows/winit handle Alt+Space purely natively.
                         //
-                        // Listed as an unchecked row ("Alt+letter,
-                        // Alt+digit") in `ui/key_help.rs::KEY_HELP` (F44) -
-                        // update it by hand.
+                        // T221 (F44 deferred follow-up) extracted this
+                        // condition into `keys::is_quick_search_arm_key`
+                        // verbatim, with its own direct tests - but the row
+                        // still stays an unchecked one ("Alt+letter,
+                        // Alt+digit") in `ui/key_help.rs::KEY_HELP` (F44);
+                        // see that row's own comment and that function's
+                        // own doc comment for why.
                         armed = Some(key);
                         false
                     } else if let Some(cmd) = keys::map_key(key, modifiers) {
@@ -6383,8 +6415,10 @@ fn apply_bookmark_menu_outcome(state: &mut AppState, choice: Option<usize>, dism
 /// replayable or not (UX review MAJOR, same round) - see that function's doc
 /// comment.
 ///
-/// Listed as an unchecked row in `ui/key_help.rs::KEY_HELP` (F44) - update
-/// it by hand.
+/// T221 (F44 deferred follow-up): Enter/Esc are recognised by
+/// `keys::map_command_line_enter_esc_key`, listed as checked rows in
+/// `ui/key_help.rs::KEY_HELP` (F44) - change both together; its coverage
+/// test fails otherwise.
 fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F11.3/F12.3: every key this function handles is an ordinary command
     // (or acts like one) as far as a Shift sweep is concerned, so this ends
@@ -6462,27 +6496,30 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         if let Some(cmd) = keys::map_command_line_key(key, modifiers) {
                             state.dispatch(cmd);
                             false
-                        } else if modifiers.matches_exact(egui::Modifiers::NONE)
-                            && key == egui::Key::Enter
+                        } else if let Some(action) =
+                            keys::map_command_line_enter_esc_key(key, modifiers)
                         {
-                            if seen_text_edit {
-                                // T123: this frame's `TextEdit` has not
-                                // applied the preceding edit yet - defer.
-                                // T149 (Finding 48): record which side was
-                                // active at defer time.
-                                state.command_line_pending_enter = Some(state.active);
-                                after_deferred_enter = true;
-                                defer_repaint = true;
-                            } else {
-                                state.run_command_line(state.active);
-                                surrender_focus = true;
+                            match action {
+                                keys::CommandLineEnterEscAction::Enter => {
+                                    if seen_text_edit {
+                                        // T123: this frame's `TextEdit` has
+                                        // not applied the preceding edit yet
+                                        // - defer. T149 (Finding 48): record
+                                        // which side was active at defer
+                                        // time.
+                                        state.command_line_pending_enter = Some(state.active);
+                                        after_deferred_enter = true;
+                                        defer_repaint = true;
+                                    } else {
+                                        state.run_command_line(state.active);
+                                        surrender_focus = true;
+                                    }
+                                }
+                                keys::CommandLineEnterEscAction::Escape => {
+                                    state.command_line.clear();
+                                    surrender_focus = true;
+                                }
                             }
-                            false
-                        } else if modifiers.matches_exact(egui::Modifiers::NONE)
-                            && key == egui::Key::Escape
-                        {
-                            state.command_line.clear();
-                            surrender_focus = true;
                             false
                         } else {
                             // F12.3: every other key (typing, Backspace, Delete, the
@@ -6568,8 +6605,10 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
 /// this frame's real pointer state, so replaying it risks a phantom second
 /// click next frame.
 ///
-/// Listed as an unchecked row in `ui/key_help.rs::KEY_HELP` (F44) - update
-/// it by hand.
+/// T221 (F44 deferred follow-up): Enter/Esc/Tab are recognised by
+/// `keys::map_path_field_key`, listed as checked rows in `ui/key_help.rs::
+/// KEY_HELP` (F44) - change both together; its coverage test fails
+/// otherwise.
 fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F7.4/F11.3-style: every key this function handles on its own (Enter/
     // Esc/Tab) acts like an ordinary command as far as a Shift sweep is
@@ -6608,8 +6647,8 @@ fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
                     pressed: true,
                     modifiers,
                     ..
-                } if modifiers.matches_exact(egui::Modifiers::NONE) => match key {
-                    egui::Key::Enter => {
+                } => match keys::map_path_field_key(*key, *modifiers) {
+                    Some(keys::PathFieldKeyAction::Enter) => {
                         if seen_text_edit {
                             // T123: this frame's `TextEdit` has not applied
                             // the preceding edit yet - defer.
@@ -6623,16 +6662,16 @@ fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         }
                         false
                     }
-                    egui::Key::Escape => {
+                    Some(keys::PathFieldKeyAction::Escape) => {
                         state.cancel_path_edit();
                         false
                     }
-                    egui::Key::Tab => {
+                    Some(keys::PathFieldKeyAction::Tab) => {
                         state.cancel_path_edit();
                         state.dispatch(Command::SwitchPanel);
                         false
                     }
-                    _ => true,
+                    None => true,
                 },
                 _ => true,
             };
@@ -14913,6 +14952,103 @@ mod quick_search_keyboard_tests {
         assert!(
             !state.left.is_marked(1),
             "Alt+Space must not toggle a mark either"
+        );
+    }
+
+    /// T221 independent acceptance check (tester): drives Alt+Minus plus its
+    /// real `Text("-")` event through the actual `handle_keyboard` dispatch
+    /// path (not just `keys::is_quick_search_arm_key` in isolation) to
+    /// confirm end-to-end that Alt+punctuation really does arm *and* start a
+    /// quick search with that punctuation character, exactly the way
+    /// `alt_c_with_text_event_opens_search_with_c` above proves for a
+    /// letter - the review's claim this is "wider than the row's own text
+    /// but correct per F8.1" is checked here at the application level, not
+    /// only the pure-function level.
+    #[test]
+    fn alt_minus_with_text_event_opens_search_with_minus() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Minus, egui::Modifiers::ALT));
+        raw_input.events.push(egui::Event::Text("-".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        let search = state.search.expect(
+            "Alt+Minus should have opened the search (F8.1: any \
+                     character-producing key while Alt is held)",
+        );
+        assert_eq!(search.query, "-");
+    }
+
+    /// Same as `alt_minus_with_text_event_opens_search_with_minus`, for
+    /// Alt+Comma - a second real punctuation key, independent of Minus, in
+    /// case the fallback-vs-real-text-event priority logic treats some keys
+    /// differently.
+    #[test]
+    fn alt_comma_with_text_event_opens_search_with_comma() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Comma, egui::Modifiers::ALT));
+        raw_input.events.push(egui::Event::Text(",".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        let search = state
+            .search
+            .expect("Alt+Comma should have opened the search");
+        assert_eq!(search.query, ",");
+    }
+
+    /// Same again for Alt+Equals, and this time *without* an accompanying
+    /// `Text` event (mirroring `alt_c_with_no_text_event_uses_the_fallback`):
+    /// `alt_fallback_char` has no arm for `Key::Equals` (it only covers
+    /// A-Z/Num0-9), so F8.1's "a key that produces no character... starts
+    /// nothing" half applies here even though the key *arms*: the real app
+    /// always pairs an actual punctuation key press with a real `Text`
+    /// event (checked by the two tests above), so this platform-without-text
+    /// case is only reachable for letters/digits in practice - this confirms
+    /// the search arms (per `is_quick_search_arm_key`) but starts nothing
+    /// observable without a paired text event, exactly as documented.
+    #[test]
+    fn alt_equals_with_no_text_event_starts_nothing_but_still_armed_the_key() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Equals, egui::Modifiers::ALT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.search.is_none(),
+            "Key::Equals has no alt_fallback_char entry, so with no Text \
+             event this frame nothing opens - matching is_quick_search_arm_\
+             key's own doc comment"
         );
     }
 
@@ -27670,6 +27806,42 @@ mod path_edit_tests {
 
         assert!(app.state.path_edit.is_none());
         assert_eq!(app.state.active, Side::Right);
+    }
+
+    /// T221 independent acceptance check (tester): Shift+Tab, unlike plain
+    /// Tab just above, is correctly left unmapped by `map_path_field_key`
+    /// (exact-`NONE` only, Shift held breaks the match) - so
+    /// `handle_path_edit_keyboard`'s own retain pass leaves the key event in
+    /// the queue (`None => true`) for egui's own focus traversal, rather than
+    /// being silently swallowed here the way plain Tab is. This only checks
+    /// the one thing under this function's own control: on this same frame,
+    /// the field is *not* cancelled and the active panel does *not* switch -
+    /// the opposite of plain Tab's own behaviour one test up. (Whether egui's
+    /// own Shift+Tab focus traversal then actually moves focus somewhere
+    /// else is a separate, pre-existing T109/F32 concern this task does not
+    /// touch - see the many `shift_tab`-named tests elsewhere in this file.)
+    #[test]
+    fn shift_tab_does_not_close_the_field_or_switch_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+        assert_eq!(app.state.active, Side::Left);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::SHIFT)],
+        );
+
+        assert!(
+            app.state.path_edit.is_some(),
+            "Shift+Tab must not be mistaken for plain Tab and cancel the field"
+        );
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "Shift+Tab must not switch panels either - that is plain Tab's \
+             own, different chord"
+        );
     }
 
     /// F23.2 (5.9 "Path field"): a click on a row closes the field - egui's

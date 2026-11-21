@@ -56,7 +56,7 @@ use crate::app::{AppState, JobMeta, OpsStripState};
 use crate::format::format_size;
 use crate::jobs::{ConflictChoice, Progress};
 use crate::ops::OpKind;
-use crate::ui::keys::consume_key_help_key;
+use crate::ui::keys::{consume_key_help_key, map_queue_key, QueueKeyAction};
 use crate::ui::ops_strip::{
     finished_clean_text, finished_error_summary_text, operation_noun, progress_fraction,
     progress_unit_label, OpsStripAction,
@@ -114,10 +114,33 @@ pub fn show_window(
         // F6.4's exception to protect (see this module's doc comment), so
         // this is read unconditionally.
         //
-        // Listed as an unchecked row ("Esc") in the `Queue window` section
-        // of `ui/key_help.rs::KEY_HELP` (F44) - update it by hand.
-        let esc = child_ctx
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        // T221 (F44 deferred follow-up): which key this is comes from
+        // `map_queue_key`, listed as a checked row in the `Queue window`
+        // section of `ui/key_help.rs::KEY_HELP` (F44) - change both
+        // together; its coverage test fails otherwise. The actual consuming
+        // below still matches `map_queue_key`'s own `Modifiers::
+        // matches_logically` semantics exactly (removing every matching
+        // event, not just the first), the same as the `consume_key` call
+        // this replaced.
+        let esc = child_ctx.input_mut(|input| {
+            let mut esc = false;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if let Some(QueueKeyAction::Escape) = map_queue_key(*key, *modifiers) {
+                        esc = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            esc
+        });
 
         // See `settings_view::show_window`'s doc comment for exactly why
         // this is only read on `Immediate`/`Deferred`, never on the

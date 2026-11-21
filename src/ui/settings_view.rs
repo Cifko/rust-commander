@@ -75,7 +75,7 @@ use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_T
 use crate::ui::dialogs::{
     dialog_button_row, focused_button, DialogButton, DialogButtons, DialogOutcome,
 };
-use crate::ui::keys::consume_key_help_key;
+use crate::ui::keys::{consume_key_help_key, map_settings_key, SettingsKeyAction};
 use crate::ui::palette::{
     set_list_selection, set_text_field_selection, Palette, ThemeSync, CONTROL_RADIUS,
 };
@@ -208,17 +208,43 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
                 false
             });
 
-        // Listed as an unchecked row ("Enter"/"Esc") in the `Settings
-        // window` section of `ui/key_help.rs::KEY_HELP` (F44) - update it
-        // by hand.
+        // T221 (F44 deferred follow-up): which key this is comes from
+        // `map_settings_key`, listed as a checked row in the `Settings
+        // window` section of `ui/key_help.rs::KEY_HELP` (F44) - change both
+        // together; its coverage test fails otherwise. The actual consuming
+        // below still matches `map_settings_key`'s own `Modifiers::
+        // matches_logically` semantics exactly (removing every matching
+        // event, not just the first), the same as the two `consume_key`
+        // calls this replaced.
         let (enter, esc) = if popup_open {
             (false, false)
         } else {
             child_ctx.input_mut(|input| {
-                (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                )
+                let mut enter = false;
+                let mut esc = false;
+                input.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        match map_settings_key(*key, *modifiers) {
+                            Some(SettingsKeyAction::Enter) => {
+                                enter = true;
+                                return false;
+                            }
+                            Some(SettingsKeyAction::Escape) => {
+                                esc = true;
+                                return false;
+                            }
+                            None => {}
+                        }
+                    }
+                    true
+                });
+                (enter, esc)
             })
         };
 
