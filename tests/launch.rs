@@ -264,7 +264,7 @@ fn f22_8_quoted_viewer_with_spaces_is_unquoted_and_gets_the_file() {
     );
     assert_eq!(
         start_line(&request),
-        r#"start "" "C:\Program Files\View\v.exe" "D:\x\a.txt""#
+        r#"start "" "C:\Program Files\View\v.exe" "%COMMANDER_LAUNCH_FILE%""#
     );
 }
 
@@ -276,11 +276,11 @@ fn f22_8_editor_notepad_start_line_and_default_association() {
     let cwd = Path::new(r"D:\x");
     assert_eq!(
         start_line(&file_request("notepad.exe", file, cwd)),
-        r#"start "" "notepad.exe" "D:\x\a.txt""#
+        r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
     );
     assert_eq!(
         start_line(&file_request("", file, cwd)),
-        r#"start "" "D:\x\a.txt""#
+        r#"start "" "%COMMANDER_LAUNCH_FILE%""#
     );
 }
 
@@ -291,6 +291,253 @@ fn program_text_quoted_blank_is_none_and_a_lone_quote_is_kept() {
     assert_eq!(program_text(r#""   ""#), None);
     assert_eq!(program_text(r#""""#), None);
     assert_eq!(program_text(r#""abc"#), Some(PathBuf::from(r#""abc"#)));
+}
+
+/// Q74's documented cost: Enter/F38 and F3/F4 open a file through
+/// `LaunchRequest::Associated`/`LaunchArgs::File`, whose path is real file
+/// system data, not shell text - a file literally named with a
+/// `%NAME%`-shaped substring (here `%TEMP%`, almost always a defined
+/// environment variable) must still reach the right path, not get expanded
+/// or silently rewritten by the hidden `cmd /C` line. Fixed structurally:
+/// the file's own text never appears on the line at all, whatever it
+/// contains - `start_line` always emits the `%COMMANDER_LAUNCH_FILE%`
+/// placeholder, which `launch_system` resolves through the real
+/// environment variable it sets on the hidden `cmd`'s own environment (see
+/// `real_cmd_exe_expands_the_launch_file_env_var_exactly_once` below for an
+/// empirical check of that mechanism against a real, hidden `cmd.exe`).
+#[test]
+fn file_association_start_line_never_embeds_a_percent_named_files_text() {
+    let file = Path::new(r"D:\x\report%TEMP%.txt");
+    let cwd = Path::new(r"D:\x");
+    assert_eq!(
+        start_line(&file_request("", file, cwd)),
+        r#"start "" "%COMMANDER_LAUNCH_FILE%""#
+    );
+    assert_eq!(
+        start_line(&file_request("notepad.exe", file, cwd)),
+        r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
+    );
+}
+
+/// Empirically confirms, against a real (hidden, windowless) `cmd.exe`
+/// rather than just string shapes, the behaviour the env-var fix above
+/// relies on: `cmd` expands a `%NAME%` environment-variable reference
+/// exactly once and does not re-scan the substituted value for further
+/// `%`-patterns, and a metacharacter (`&`) inside the quotes that wrap the
+/// reference stays literal rather than being treated as a command
+/// separator. Uses the exact `<ComSpec> /C ...`, `CREATE_NO_WINDOW` shape
+/// `launch_system` itself uses (duplicated here rather than calling it,
+/// since `launch_system` fires-and-forgets with no way to capture output);
+/// no window is ever shown and nothing but `cmd.exe` is spawned.
+///
+/// This test previously would have caught the broken `%%`-doubling
+/// approach it replaced: doubling every `%` in the file's text and
+/// embedding that directly turned `report%TEMP%.txt` -> `report%%TEMP%%.txt`,
+/// which `cmd` does NOT collapse back to a single `%` on a `/C` line (that
+/// rule is batch-file-only) - the inner `%TEMP%` still expanded, and an
+/// unrelated plain `%` in a file name (`100%done.txt` -> `100%%done.txt`)
+/// was corrupted into a name that no longer existed on disk.
+#[cfg(windows)]
+#[test]
+fn real_cmd_exe_expands_the_launch_file_env_var_exactly_once() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    for value in [
+        r"D:\x\report%TEMP%.txt",
+        r"D:\x\100%done.txt",
+        r"D:\x\a & b.txt",
+    ] {
+        // `cmd.exe` directly, not `comspec()`: this test is about real
+        // `cmd.exe` behaviour, and `comspec_reads_the_environment_and_
+        // falls_back_to_cmd_exe` below briefly sets `ComSpec` to a fake
+        // path while it runs (in the same test binary, possibly in
+        // parallel) - going through `comspec()` here would risk an
+        // intermittent spawn failure against that fake path.
+        let output = std::process::Command::new("cmd.exe")
+            .raw_arg(format!(
+                r#"/C echo "%{}%""#,
+                commander::launch::LAUNCH_FILE_ENV_VAR
+            ))
+            .env(commander::launch::LAUNCH_FILE_ENV_VAR, value)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .expect("cmd.exe should run for this test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim(), format!("\"{value}\""), "value={value}");
+    }
+}
+
+/// Decodes the bytes `cmd.exe /U ...` writes to a redirected pipe: UTF-16LE,
+/// with no BOM observed in practice on this machine, trimmed of the
+/// trailing `\r\n` `echo` appends. `/U` is what lets this test round-trip
+/// non-ASCII text through `cmd.exe`'s redirected output reliably, instead of
+/// depending on whatever OEM code page the console would otherwise use.
+#[cfg(windows)]
+fn decode_cmd_u_output(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    if units.first() == Some(&0xFEFF) {
+        units.remove(0); // a BOM, if this cmd.exe build emits one.
+    }
+    String::from_utf16_lossy(&units)
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
+/// Runs `cmd.exe /U /C echo "%COMMANDER_LAUNCH_FILE%"` in a hidden,
+/// windowless console with `LAUNCH_FILE_ENV_VAR` set to `value`, and returns
+/// the decoded, trimmed output - the same shape `launch_system` itself
+/// spawns, duplicated here (as the existing
+/// `real_cmd_exe_expands_the_launch_file_env_var_exactly_once` already does)
+/// since `launch_system` fires-and-forgets with no way to capture output.
+#[cfg(windows)]
+fn echo_launch_file_env_var(value: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new("cmd.exe")
+        .raw_arg(format!(
+            r#"/U /C echo "%{}%""#,
+            commander::launch::LAUNCH_FILE_ENV_VAR
+        ))
+        .env(commander::launch::LAUNCH_FILE_ENV_VAR, value)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .expect("cmd.exe should run for this test");
+    decode_cmd_u_output(&output.stdout)
+}
+
+/// Point 5 of the acceptance pass: more adversarial values through real,
+/// windowless `cmd.exe`, beyond what
+/// `real_cmd_exe_expands_the_launch_file_env_var_exactly_once` already
+/// covers - a file literally named the placeholder text itself, multiple
+/// separate `%NAME%` patterns in one name, a non-ASCII name alongside a `%`,
+/// and a 260+ character path (Windows' traditional `MAX_PATH`). A literal
+/// `"` cannot legitimately appear in a real Windows file name - `"` is one
+/// of the reserved characters (`< > : " / \ | ? *`) the file system itself
+/// rejects - so that case is not exercised here; it is not a real file-
+/// launching scenario to capture from the reference app.
+#[cfg(windows)]
+#[test]
+fn real_cmd_exe_expands_the_launch_file_env_var_for_more_adversarial_values() {
+    let long_name = format!(r"D:\x\{}.txt", "a".repeat(260));
+    assert!(
+        long_name.len() > 260,
+        "the value itself must exceed MAX_PATH"
+    );
+
+    for value in [
+        r"D:\x\%COMMANDER_LAUNCH_FILE%.txt".to_string(),
+        r"D:\x\%TEMP%_%HOMEPATH%_report.txt".to_string(),
+        r"D:\x\résumé%TEMP%日本語.txt".to_string(),
+        long_name,
+    ] {
+        assert_eq!(
+            echo_launch_file_env_var(&value),
+            format!("\"{value}\""),
+            "value={value}"
+        );
+    }
+}
+
+/// Point 4 of the acceptance pass: each launch gets a correct, fresh value
+/// for `LAUNCH_FILE_ENV_VAR` - a second file launched after a first does not
+/// leak or concatenate the first value. `launch_system` sets the variable
+/// with `Command::env` on each spawned child independently (never through a
+/// process-wide `std::env::set_var`), so this is true by construction, but
+/// this proves it empirically against real `cmd.exe`, two separate spawns in
+/// a row, the same windowless shape as the other real-`cmd.exe` tests here.
+#[cfg(windows)]
+#[test]
+fn real_cmd_exe_second_launch_does_not_leak_or_stack_the_first_files_value() {
+    let first = echo_launch_file_env_var(r"D:\x\first.txt");
+    assert_eq!(first, r#""D:\x\first.txt""#);
+
+    let second = echo_launch_file_env_var(r"D:\x\second%TEMP%.txt");
+    assert_eq!(second, r#""D:\x\second%TEMP%.txt""#);
+    assert_ne!(
+        second, first,
+        "the second launch's child must not still see the first launch's value"
+    );
+
+    // And a third, back to a value sharing a prefix with the first, to rule
+    // out any accidental "sticky" value left over from the second spawn.
+    let third = echo_launch_file_env_var(r"D:\x\first_again.txt");
+    assert_eq!(third, r#""D:\x\first_again.txt""#);
+}
+
+/// Point 5 continued: the "empty-ish" edge case a real file path cannot
+/// legitimately hit (a file's path is never the empty string, and
+/// `launch_system` always sets the variable before spawning, so it is never
+/// literally unset either) - captured anyway as a defensive, documentary
+/// check of `cmd.exe`'s own behaviour at that boundary.
+///
+/// This test's first assertion (`env_remove`, truly never set) was written
+/// expecting a *second*, different outcome for `Command::env(VAR, "")`
+/// (defined but empty): that `%NAME%` would expand to nothing. Running it
+/// for real on Windows disproved that - `Command::env` with an empty value
+/// produces the exact same literal, unexpanded `%COMMANDER_LAUNCH_FILE%`
+/// text as never setting the variable at all. That tracks with the Win32
+/// environment block, which cannot represent a `NAME=` entry with an empty
+/// value - `SetEnvironmentVariableW` (which `Command::env` ultimately uses)
+/// documents that an empty value deletes the variable instead of setting it
+/// to empty - so "defined but empty" is not actually a distinct state to
+/// test on Windows at all. The test now asserts the single, correct
+/// outcome instead of the wrong one it started with.
+#[cfg(windows)]
+#[test]
+fn real_cmd_exe_leaves_an_undefined_or_empty_reference_as_literal_text() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn echo_without_setting_the_var() -> String {
+        let output = std::process::Command::new("cmd.exe")
+            .raw_arg(format!(
+                r#"/U /C echo "%{}%""#,
+                commander::launch::LAUNCH_FILE_ENV_VAR
+            ))
+            // Guards against the (unlikely) case where this very variable
+            // happens to already be set in the ambient environment this
+            // test binary inherited.
+            .env_remove(commander::launch::LAUNCH_FILE_ENV_VAR)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .expect("cmd.exe should run for this test");
+        decode_cmd_u_output(&output.stdout)
+    }
+
+    assert_eq!(
+        echo_without_setting_the_var(),
+        r#""%COMMANDER_LAUNCH_FILE%""#,
+        "a truly undefined %NAME% reference is left as literal text"
+    );
+    assert_eq!(
+        echo_launch_file_env_var(""),
+        r#""%COMMANDER_LAUNCH_FILE%""#,
+        "Command::env with an empty value is indistinguishable from never \
+         setting the variable at all on Windows (Win32 cannot represent an \
+         empty-valued entry), so it is also left as literal text"
+    );
 }
 
 /// F21.3: `ComSpec` names the interpreter; when it is unset or empty, the

@@ -12331,6 +12331,170 @@ replaced by its administrator."
         );
     }
 
+    /// Installs a `RecordingLauncher` on `state` and returns the shared
+    /// `Vec` it appends every launched `LaunchRequest` to. Added by the
+    /// tester (Q74 bug-fix acceptance pass) to drive the *full*
+    /// request-building pipeline - `AppState::dispatch` down through
+    /// `open_entered_file`/`open_cursor_file` and `launch::file_request` -
+    /// rather than calling `launch::file_request` directly, so these tests
+    /// prove the real F38/F22 entry points classify a file path correctly,
+    /// not just the pure helper in isolation.
+    fn install_recording_launcher(state: &mut AppState) -> Arc<Mutex<Vec<LaunchRequest>>> {
+        struct RecordingLauncher {
+            requests: Arc<Mutex<Vec<LaunchRequest>>>,
+        }
+        impl Launcher for RecordingLauncher {
+            fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+                self.requests.lock().unwrap().push(request.clone());
+                Ok(())
+            }
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        state.launcher = Box::new(RecordingLauncher {
+            requests: requests.clone(),
+        });
+        requests
+    }
+
+    /// Q74 bug-fix acceptance (tester, independent pass): Enter (F38) on a
+    /// file whose real on-disk name is shaped like a `%NAME%` environment
+    /// reference goes, through the real `Command::Enter` ->
+    /// `open_entered_file` path (never a hand-built request), to
+    /// `LaunchRequest::Associated` carrying that exact literal name as data.
+    /// `launch::start_line` on that very request still emits the fixed
+    /// `%COMMANDER_LAUNCH_FILE%` placeholder, never the file's own text, so
+    /// the full pipeline, not just `start_line`/`launch_file` tested in
+    /// isolation, resolves to the env-var mechanism.
+    #[test]
+    fn enter_on_a_percent_named_file_routes_it_through_the_env_var_end_to_end() {
+        let (_left_dir, _right_dir, mut state) =
+            two_panel_state_with_left_file("report%TEMP%.txt", b"data");
+        let requests = install_recording_launcher(&mut state);
+
+        state.dispatch(Command::Enter);
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        match &recorded[0] {
+            LaunchRequest::Associated { file, .. } => {
+                assert_eq!(file.file_name().unwrap(), "report%TEMP%.txt");
+            }
+            other => panic!("expected Associated, got {other:?}"),
+        }
+        assert_eq!(
+            launch::start_line(&recorded[0]),
+            r#"start "" "%COMMANDER_LAUNCH_FILE%""#
+        );
+    }
+
+    /// Q74 bug-fix acceptance: F4 with no `Editor` setting (the association,
+    /// same request shape as Enter) on a `%NAME%`-shaped file name, through
+    /// the real `Command::Edit` -> `open_cursor_file(OpenKey::Edit)` path.
+    #[test]
+    fn f4_with_no_editor_set_routes_a_percent_named_file_through_the_env_var_end_to_end() {
+        let (_left_dir, _right_dir, mut state) =
+            two_panel_state_with_left_file("100%done.txt", b"data");
+        // `state.settings.programs.editor` is left at its default (empty) -
+        // F22.3's program-file check does not apply (`.txt` is never a
+        // program extension), so this reaches the launcher.
+        let requests = install_recording_launcher(&mut state);
+
+        state.dispatch(Command::Edit);
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        match &recorded[0] {
+            LaunchRequest::Associated { file, .. } => {
+                assert_eq!(file.file_name().unwrap(), "100%done.txt");
+            }
+            other => panic!("expected Associated, got {other:?}"),
+        }
+        assert_eq!(
+            launch::start_line(&recorded[0]),
+            r#"start "" "%COMMANDER_LAUNCH_FILE%""#
+        );
+    }
+
+    /// Q74 bug-fix acceptance: F3 with a custom `Viewer` program set, on a
+    /// `%NAME%`-shaped file name, through the real `Command::View` ->
+    /// `open_cursor_file(OpenKey::View)` path - the `Program{File}` shape,
+    /// distinct from the `Associated` shape the two tests above exercise,
+    /// also resolves to the env-var placeholder end to end.
+    #[test]
+    fn f3_with_a_viewer_program_routes_a_percent_named_file_through_the_env_var_end_to_end() {
+        let (_left_dir, _right_dir, mut state) =
+            two_panel_state_with_left_file("report%TEMP%_%HOMEPATH%.txt", b"data");
+        state.settings.programs.viewer = "notepad.exe".to_string();
+        let requests = install_recording_launcher(&mut state);
+
+        state.dispatch(Command::View);
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        match &recorded[0] {
+            LaunchRequest::Program { program, args, .. } => {
+                assert_eq!(program, Path::new("notepad.exe"));
+                match args {
+                    launch::LaunchArgs::File(file) => {
+                        assert_eq!(file.file_name().unwrap(), "report%TEMP%_%HOMEPATH%.txt");
+                    }
+                    other => panic!("expected LaunchArgs::File, got {other:?}"),
+                }
+            }
+            other => panic!("expected Program, got {other:?}"),
+        }
+        assert_eq!(
+            launch::start_line(&recorded[0]),
+            r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
+        );
+    }
+
+    /// Q74 bug-fix acceptance: F4 with a custom `Editor` program set behaves
+    /// the same way as F3's custom program above (`Program{File}`), through
+    /// `Command::Edit` -> `open_cursor_file(OpenKey::Edit)`.
+    #[test]
+    fn f4_with_an_editor_program_routes_a_percent_named_file_through_the_env_var_end_to_end() {
+        let (_left_dir, _right_dir, mut state) =
+            two_panel_state_with_left_file("résumé%TEMP%日本語.txt", b"data");
+        state.settings.programs.editor = "notepad.exe".to_string();
+        let requests = install_recording_launcher(&mut state);
+
+        state.dispatch(Command::Edit);
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            launch::start_line(&recorded[0]),
+            r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
+        );
+    }
+
+    /// Q74 bug-fix acceptance: the terminal's own `Arguments:` text
+    /// (`LaunchArgs::Raw`) is the deliberately-unfixed case - it is shell
+    /// text, not a real file path, so a literal `%NAME%` in it is expected
+    /// to still expand the way a real `cmd` prompt would (F21.9/Q74 cost
+    /// (b)). This drives it through the real `terminal_request` builder
+    /// (not a hand-built `LaunchRequest`) to confirm that pipeline still
+    /// produces ordinary, unescaped `%`-text, clearly distinct from the
+    /// `Program{File}`/`Associated` cases above, which this bug fix now
+    /// protects.
+    #[test]
+    fn terminal_request_pipeline_leaves_a_percent_pattern_in_raw_arguments_unprotected() {
+        let cwd = Path::new(r"D:\Code\proj");
+        let comspec = Path::new(r"C:\Windows\system32\cmd.exe");
+        let request = launch::terminal_request(
+            &crate::settings::ProgramSettings::default(),
+            "echo %TEMP%",
+            cwd,
+            comspec,
+        );
+        assert_eq!(
+            launch::start_line(&request),
+            r#"start "" "C:\Windows\system32\cmd.exe" /K echo %TEMP%"#,
+            "Raw arguments keep `%` unescaped, unlike a real file path"
+        );
+    }
+
     /// F36.3/F42.2: a file deleted since the last refresh gives its usual
     /// error, and neither opens a viewer nor ever asks the embed host
     /// anything.

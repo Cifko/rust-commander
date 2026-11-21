@@ -19988,8 +19988,15 @@ and the code, not a choice (like Q41).
       message, not the app (F21.6, F22.6);
     - (b) the hidden `cmd` parses the text once more. So `^ & | < > ( )` outside quotes are
       escaped for it. And `%NAME%`, where NAME is a defined environment variable, is expanded
-      once by it. With `cmd` as the terminal, the result is the same. With another shell, or in
-      a file path containing such a `%NAME%`, it may differ;
+      once by it. With `cmd` as the terminal, the result is the same. With another shell it may
+      differ. A real file's own path is never affected by this: it is never embedded in the
+      command text at all, only referenced through the `%COMMANDER_LAUNCH_FILE%` environment
+      variable `launch_system` sets on the child before starting it (cmd expands a `%NAME%`
+      reference exactly once and never re-scans the value it substitutes, so a path containing
+      its own `%`-looking text, `&`, or anything else survives unchanged) - the launched program
+      inherits this variable, which is harmless. A user-typed `program`/`Arguments` setting is
+      still parsed as shell text, where that one-time `%NAME%` expansion is the existing,
+      documented behaviour;
     - (c) it needs `cmd.exe`.
   - *Alternatives:*
     - a direct spawn with `CREATE_NEW_CONSOLE`, which needs a check that the output goes to the

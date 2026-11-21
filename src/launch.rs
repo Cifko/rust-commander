@@ -31,6 +31,17 @@ const EXTRA_PROGRAM_EXTENSIONS: [&str; 3] = ["msi", "scr", "lnk"];
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The environment variable [`launch_system`] carries a real file path
+/// through, instead of putting the path's own text on the hidden `cmd /C`
+/// line (Q74, 5.8 "Launching"). `cmd` expands a `%NAME%` reference exactly
+/// once and does not re-scan the substituted value for further
+/// `%`-patterns, so a file name that happens to look like a reference
+/// itself (for example `report%TEMP%.txt`) reaches `start` unchanged -
+/// unlike embedding the path's text directly, where `cmd`'s own pass over
+/// the quoted command line would expand such a substring before `start`
+/// ever saw it.
+pub const LAUNCH_FILE_ENV_VAR: &str = "COMMANDER_LAUNCH_FILE";
+
 /// What the launcher is asked to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchRequest {
@@ -84,14 +95,23 @@ fn launch_system(request: &LaunchRequest) -> Result<(), String> {
     };
     let interpreter = comspec();
     let line = start_line(request);
-    let spawned = Command::new(&interpreter)
+    let mut command = Command::new(&interpreter);
+    command
         .raw_arg(format!("/C {line}"))
         .current_dir(cwd)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    // The real file path, if this request has one, travels as an
+    // environment variable rather than as text on `line` (see
+    // `LAUNCH_FILE_ENV_VAR`'s doc comment for why). The started program
+    // inherits it along with the rest of this process's environment, which
+    // is harmless.
+    if let Some(file) = launch_file(request) {
+        command.env(LAUNCH_FILE_ENV_VAR, file);
+    }
+    let spawned = command.spawn();
     // The child is dropped without being waited for. On Windows that neither
     // waits for nor kills the process, which is what F21.5 and F22.5 need.
     match spawned {
@@ -211,9 +231,30 @@ pub fn is_program_file(file_name: &str, pathext: Option<&str>) -> bool {
         .any(|entry| entry.eq_ignore_ascii_case(ext))
 }
 
+/// The real file path `request` needs carried through
+/// [`LAUNCH_FILE_ENV_VAR`]: [`LaunchRequest::Associated`]'s `file`, and
+/// [`LaunchArgs::File`]'s path. `None` for [`LaunchArgs::Raw`], whose text is
+/// shell-like and already expands the way a real `cmd` prompt would (Q74),
+/// so it is put on `line` as text, not carried through the environment.
+fn launch_file(request: &LaunchRequest) -> Option<&Path> {
+    match request {
+        LaunchRequest::Associated { file, .. } => Some(file),
+        LaunchRequest::Program {
+            args: LaunchArgs::File(file),
+            ..
+        } => Some(file),
+        LaunchRequest::Program {
+            args: LaunchArgs::Raw(_),
+            ..
+        } => None,
+    }
+}
+
 /// Escapes `text` for the hidden `cmd /C` line (5.8 "Launching"): outside
 /// double quotes, each of `^ & | < > ( )` gets a `^` in front. Inside quotes
-/// nothing changes, and `%` is not escaped (Q74).
+/// nothing changes, and `%` is not escaped (Q74) - see
+/// [`LAUNCH_FILE_ENV_VAR`] for why a real file path is handled differently
+/// (it never reaches this function at all).
 pub fn escape_cmd_metachars(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_quotes = false;
@@ -234,19 +275,25 @@ pub fn escape_cmd_metachars(text: &str) -> String {
 /// The text that follows `/C ` on the hidden `cmd` line (5.8 "Launching"
 /// step 1). The line starts with `start`, never with a quote, so `cmd /C`'s
 /// quote-stripping rule does not apply.
+///
+/// A real file path ([`LaunchRequest::Associated`]'s `file`, or
+/// [`LaunchArgs::File`]'s path) never appears as text here, whatever
+/// characters it contains - it is referenced as `%COMMANDER_LAUNCH_FILE%`
+/// ([`LAUNCH_FILE_ENV_VAR`]), which [`launch_system`] sets to the real path
+/// on the child's environment before starting it.
 pub fn start_line(request: &LaunchRequest) -> String {
+    let file_placeholder = format!("%{LAUNCH_FILE_ENV_VAR}%");
     match request {
-        LaunchRequest::Associated { file, .. } => {
-            format!("start \"\" \"{}\"", file.display())
+        LaunchRequest::Associated { .. } => {
+            format!("start \"\" \"{file_placeholder}\"")
         }
         LaunchRequest::Program {
             program,
-            args: LaunchArgs::File(file),
+            args: LaunchArgs::File(_),
             ..
         } => format!(
-            "start \"\" \"{}\" \"{}\"",
-            program.display(),
-            file.display()
+            "start \"\" \"{}\" \"{file_placeholder}\"",
+            program.display()
         ),
         LaunchRequest::Program {
             program,
@@ -335,14 +382,20 @@ mod tests {
         }
     }
 
-    /// 5.8 "Launching" step 1: one `start` line per request shape.
+    /// 5.8 "Launching" step 1: one `start` line per request shape. A real
+    /// file path is never embedded as text - it is always the
+    /// `%COMMANDER_LAUNCH_FILE%` placeholder (see
+    /// `start_line_never_embeds_a_file_paths_own_text` below for why).
     #[test]
     fn start_line_for_an_associated_file() {
         let request = LaunchRequest::Associated {
             file: PathBuf::from(r"D:\x\a b.txt"),
             cwd: PathBuf::from(r"D:\x"),
         };
-        assert_eq!(start_line(&request), r#"start "" "D:\x\a b.txt""#);
+        assert_eq!(
+            start_line(&request),
+            r#"start "" "%COMMANDER_LAUNCH_FILE%""#
+        );
     }
 
     #[test]
@@ -354,7 +407,7 @@ mod tests {
         };
         assert_eq!(
             start_line(&request),
-            r#"start "" "notepad.exe" "D:\x\a.txt""#
+            r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
         );
     }
 
@@ -363,6 +416,205 @@ mod tests {
         assert_eq!(
             start_line(&program_request("/K dir & pause")),
             r#"start "" "C:\Windows\system32\cmd.exe" /K dir ^& pause"#
+        );
+    }
+
+    /// Q74's documented cost - a real file name shaped like a `%NAME%`
+    /// environment-variable reference getting expanded (or worse, since
+    /// `TEMP` is near-universally defined, turned into a different path
+    /// entirely) - is avoided structurally: whatever the file path's text
+    /// is, `start_line` never puts it on the `cmd /C` line at all, so there
+    /// is nothing there for `cmd` to (mis)expand. `launch_file` is what
+    /// `launch_system` uses to find the real path and carry it through
+    /// `LAUNCH_FILE_ENV_VAR` instead (not exercised here, since that needs a
+    /// real `cmd.exe`; see `tests/launch.rs` for that empirical check).
+    #[test]
+    fn start_line_never_embeds_a_file_paths_own_text() {
+        for file in [
+            r"D:\x\report%TEMP%.txt",
+            r"D:\x\100%done.txt",
+            r"D:\x\a & b.txt",
+        ] {
+            let associated = LaunchRequest::Associated {
+                file: PathBuf::from(file),
+                cwd: PathBuf::from(r"D:\x"),
+            };
+            assert_eq!(
+                start_line(&associated),
+                r#"start "" "%COMMANDER_LAUNCH_FILE%""#,
+                "{file}"
+            );
+
+            let with_program = LaunchRequest::Program {
+                program: PathBuf::from("notepad.exe"),
+                args: LaunchArgs::File(PathBuf::from(file)),
+                cwd: PathBuf::from(r"D:\x"),
+            };
+            assert_eq!(
+                start_line(&with_program),
+                r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#,
+                "{file}"
+            );
+        }
+    }
+
+    /// The program path itself (the user's `Program:` setting, shell-like
+    /// text per Q74) and a `Raw` arguments tail keep `%` unescaped - a real
+    /// file path is the only thing protected from `cmd`'s expansion, and
+    /// it's protected by never being embedded at all (see above).
+    #[test]
+    fn start_line_leaves_percent_alone_in_the_program_path_and_raw_arguments() {
+        let request = LaunchRequest::Program {
+            program: PathBuf::from(r"C:\Tools\%EDITOR_HOME%\e.exe"),
+            args: LaunchArgs::Raw("%TEMP%".to_string()),
+            cwd: PathBuf::from(r"D:\x"),
+        };
+        assert_eq!(
+            start_line(&request),
+            r#"start "" "C:\Tools\%EDITOR_HOME%\e.exe" %TEMP%"#
+        );
+    }
+
+    /// `launch_file`: the real path for `Associated` and `File` args, and
+    /// `None` for `Raw` (so `launch_system` knows when to set the env var).
+    #[test]
+    fn launch_file_finds_the_real_path_for_associated_and_file_args_only() {
+        let file = PathBuf::from(r"D:\x\a.txt");
+        let cwd = PathBuf::from(r"D:\x");
+        assert_eq!(
+            launch_file(&LaunchRequest::Associated {
+                file: file.clone(),
+                cwd: cwd.clone(),
+            }),
+            Some(file.as_path())
+        );
+        assert_eq!(
+            launch_file(&LaunchRequest::Program {
+                program: PathBuf::from("notepad.exe"),
+                args: LaunchArgs::File(file.clone()),
+                cwd: cwd.clone(),
+            }),
+            Some(file.as_path())
+        );
+        assert_eq!(
+            launch_file(&LaunchRequest::Program {
+                program: PathBuf::from("cmd.exe"),
+                args: LaunchArgs::Raw("/K dir".to_string()),
+                cwd,
+            }),
+            None
+        );
+    }
+
+    // ---- Added by the tester (Q74 bug-fix acceptance pass, independent of
+    // the tests above): the full `file_request` pipeline, and adversarial
+    // filenames beyond `report%TEMP%.txt`/`100%done.txt`/`a & b.txt`. ------
+
+    /// Point 1 of the acceptance pass: not just `start_line` or `launch_file`
+    /// checked separately, but the full `file_request` pipeline - Enter/F38
+    /// (empty setting) and F3/F4 with a custom `Program:` setting both go
+    /// through `file_request`, and both correctly classify a `%NAME%`-shaped
+    /// file name as a real file path: `launch_file` finds it, and
+    /// `start_line` never embeds its text.
+    #[test]
+    fn file_request_pipeline_routes_a_percent_named_file_through_the_env_var_for_every_shape() {
+        let file = Path::new(r"D:\x\report%TEMP%.txt");
+        let cwd = Path::new(r"D:\x");
+
+        let associated = file_request("", file, cwd);
+        assert_eq!(launch_file(&associated), Some(file));
+        assert_eq!(
+            start_line(&associated),
+            r#"start "" "%COMMANDER_LAUNCH_FILE%""#
+        );
+
+        let with_program = file_request("notepad.exe", file, cwd);
+        assert_eq!(launch_file(&with_program), Some(file));
+        assert_eq!(
+            start_line(&with_program),
+            r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
+        );
+    }
+
+    /// Point 2: a file whose actual on-disk name IS exactly the placeholder
+    /// text `start_line` itself emits (`%COMMANDER_LAUNCH_FILE%`) cannot be
+    /// confused with the env-var reference - the real value only ever lives
+    /// in the environment variable `launch_system` sets (never re-parsed
+    /// from the file's name), so `start_line` still emits the fixed
+    /// placeholder text no matter what the file is actually named, and
+    /// `launch_file` still reports the real, literal name (placeholder text
+    /// and all) as the path to carry through that variable.
+    #[test]
+    fn launch_file_and_start_line_are_unconfused_by_a_file_literally_named_the_placeholder() {
+        let cwd = Path::new(r"D:\x");
+
+        let file = Path::new(r"D:\x\%COMMANDER_LAUNCH_FILE%.txt");
+        let associated = file_request("", file, cwd);
+        assert_eq!(launch_file(&associated), Some(file));
+        assert_eq!(
+            start_line(&associated),
+            r#"start "" "%COMMANDER_LAUNCH_FILE%""#
+        );
+
+        // No extension at all: the file's name is *exactly* the placeholder.
+        let exact = Path::new(r"D:\x\%COMMANDER_LAUNCH_FILE%");
+        let with_program = file_request("notepad.exe", exact, cwd);
+        assert_eq!(launch_file(&with_program), Some(exact));
+        assert_eq!(
+            start_line(&with_program),
+            r#"start "" "notepad.exe" "%COMMANDER_LAUNCH_FILE%""#
+        );
+    }
+
+    /// Point 2 continued: multiple separate `%NAME%`-shaped patterns in one
+    /// file name, and a non-ASCII name alongside a `%`, are both still
+    /// carried through whole, structurally - `launch_file` finds the exact
+    /// path and `start_line` never embeds any part of its text.
+    #[test]
+    fn launch_file_and_start_line_handle_multiple_percent_patterns_and_unicode_names() {
+        let cwd = Path::new(r"D:\x");
+        for file in [
+            Path::new(r"D:\x\%TEMP%_%HOMEPATH%_report.txt"),
+            Path::new(r"D:\x\résumé%TEMP%日本語.txt"),
+        ] {
+            let associated = file_request("", file, cwd);
+            assert_eq!(launch_file(&associated), Some(file), "{file:?}");
+            assert_eq!(
+                start_line(&associated),
+                r#"start "" "%COMMANDER_LAUNCH_FILE%""#,
+                "{file:?}"
+            );
+        }
+    }
+
+    /// Point 3: `terminal_request`'s `Arguments:` text (`LaunchArgs::Raw`) is
+    /// genuinely excluded from the env-var mechanism even when it contains a
+    /// `%NAME%`-shaped substring - the exact text that WOULD be protected if
+    /// it were a real file's name instead. The distinction is about which
+    /// `LaunchRequest` shape a request is, built through the real
+    /// `terminal_request`/`file_request` functions, not about the text's
+    /// own shape.
+    #[test]
+    fn terminal_request_raw_arguments_are_excluded_even_when_percent_shaped() {
+        let settings = ProgramSettings {
+            terminal: "pwsh.exe".to_string(),
+            terminal_arguments: "-NoExit -Command {command}".to_string(),
+            ..ProgramSettings::default()
+        };
+        let request = terminal_request(
+            &settings,
+            "echo %TEMP%",
+            Path::new(r"D:\x"),
+            Path::new(r"C:\Windows\system32\cmd.exe"),
+        );
+        assert_eq!(launch_file(&request), None);
+
+        // The very same text, if it were instead a real file's name, IS
+        // carried through the env var.
+        let as_file_name = file_request("", Path::new(r"D:\x\echo %TEMP%"), Path::new(r"D:\x"));
+        assert_eq!(
+            launch_file(&as_file_name),
+            Some(Path::new(r"D:\x\echo %TEMP%"))
         );
     }
 
