@@ -359,6 +359,7 @@ fn bookmark_popup_rows_match_design_doc_5_23_section_7() {
                 "Ctrl+Up / Ctrl+Down",
                 "Move the highlighted bookmark up / down"
             ),
+            ("Ctrl+P", "Save/forget the highlighted bookmark's password"),
             ("Esc, Ctrl+D", "Close"),
         ]
     );

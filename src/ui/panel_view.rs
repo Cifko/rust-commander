@@ -15,6 +15,7 @@
 //! opening a window, matching the egui-free-where-possible approach already
 //! used in `panel.rs`/`app.rs`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
@@ -26,8 +27,8 @@ use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
 use crate::net::server_of_path;
 use crate::panel::PanelState;
-use crate::remote::SkipKind;
-use crate::settings::{DriveSelector, MatchMode};
+use crate::remote::{ServerKey, SkipKind};
+use crate::settings::{bookmark_password_key, DriveSelector, MatchMode};
 use crate::ui::icons::{IconCache, ICON_SIZE};
 use crate::ui::palette::{
     blend_towards, set_list_selection, set_text_field_selection, Palette, CONTAINER_RADIUS,
@@ -198,6 +199,12 @@ pub struct PanelChrome<'a> {
     /// same "pass the real data, `show` only reads it when relevant" contract
     /// `drives` already has for buttons mode.
     pub bookmarks: &'a [String],
+    /// F41.17's cache (Q230, task T208): `AppState::saved_password_keys`,
+    /// read while `bookmark_menu` above is `Some`, exactly the way
+    /// `bookmarks` is - every key with a saved password, so
+    /// [`bookmark_menu_popup`] can show each remote bookmark's own
+    /// [`PASSWORD_SAVED_MARKER`] without a store round-trip of its own.
+    pub saved_password_keys: &'a HashSet<ServerKey>,
     /// F23.3: the status text of this panel's pending network read, shown in
     /// place of F1.14's status text on the same line (`AppState::pending_status`).
     pub pending: Option<&'a str>,
@@ -298,6 +305,7 @@ pub fn show(
         drive_menu,
         bookmark_menu,
         bookmarks,
+        saved_password_keys,
         pending,
         shown_path,
         path_edit,
@@ -979,7 +987,10 @@ pub fn show(
         Some(menu) => bookmark_menu_popup(
             ui.ctx(),
             menu,
-            bookmarks,
+            BookmarkRows {
+                bookmarks,
+                saved_password_keys,
+            },
             side,
             list_rect,
             !bookmark_menu_was_open,
@@ -1138,13 +1149,36 @@ fn drive_menu_popup(
 }
 
 /// F24.2/F24.3's hint line (5.10 "Bookmark popup"), wrapped to the popup's
-/// width.
-const BOOKMARK_HINT: &str =
-    "Enter: go to folder · Insert: add current folder · Delete: remove · Ctrl+Up/Down: move · Esc: close";
+/// width. F41.17 (Q230, task T208) adds the `Ctrl+P` clause.
+///
+/// ux-review round 2 (MINOR): every space *within* a clause is `\u{00A0}`
+/// (non-breaking), so epaint's own line breaker - which skips
+/// `Whitespace::NON_BREAKING_SPACE` when it looks for a place to wrap
+/// (epaint 0.36's `text_layout.rs`) - can never split a clause itself
+/// across two lines; only the plain spaces around each ` · ` separator are
+/// real break points, so a line only ever breaks between whole clauses.
+/// Keep `ui/mod.rs`'s `bookmark_menu_tests::HINT` (a hand-duplicated copy
+/// of this exact literal, for that module's own tests) in sync with any
+/// future change here.
+const BOOKMARK_HINT: &str = "Enter:\u{a0}go\u{a0}to\u{a0}folder · Insert:\u{a0}add\u{a0}current\u{a0}folder · Delete:\u{a0}remove · Ctrl+Up/Down:\u{a0}move · Ctrl+P:\u{a0}save/forget\u{a0}password · Esc:\u{a0}close";
 
 /// F24.2's empty-list text, in `muted_text`, shown instead of any rows while
 /// the bookmark list is empty (and nothing is highlighted then).
 const NO_BOOKMARKS_TEXT: &str = "No bookmarks yet.";
+
+/// F41.17's own trailing marker (Q230, task T208), appended in `muted_text`
+/// to a remote bookmark row with a saved password.
+const PASSWORD_SAVED_MARKER: &str = " · password saved";
+
+/// [`bookmark_menu_popup`]'s own `bookmarks`/`saved_password_keys` pair,
+/// bundled into one parameter (clippy's `too_many_arguments`, task T208) -
+/// both are read-only snapshots `show` already has to hand, the same
+/// "pass the real data" contract `PanelChrome::bookmarks`'s own doc comment
+/// already follows.
+struct BookmarkRows<'a> {
+    bookmarks: &'a [String],
+    saved_password_keys: &'a HashSet<ServerKey>,
+}
 
 /// The height `text` would occupy wrapped to `wrap_width` in `font_id`, via
 /// the same per-context font metrics [`measure_text`] uses for its own
@@ -1177,10 +1211,12 @@ fn wrapped_text_height(ui: &Ui, text: &str, font_id: FontId, wrap_width: f32) ->
 /// `Area`'s, since unlike [`drive_menu_popup`] this popup also has the
 /// hint/error lines outside the list, which must stay in the default
 /// selection colours - then one `selectable_label` per bookmark, front-elided
-/// to the row's own width with a hover tooltip when elided, or
+/// to the row's own width (reserving room for [`PASSWORD_SAVED_MARKER`]
+/// first, F41.17/Q230/task T208, when `saved_password_keys` has that row's
+/// own [`bookmark_password_key`]) with a hover tooltip when elided, or
 /// [`NO_BOOKMARKS_TEXT`] in `muted_text` with an empty list - nothing
 /// highlighted then), [`BOOKMARK_HINT`] in `muted_text`, and - only when
-/// `menu.error` is `Some` - the F24.7 error line in `error_text`, both
+/// `menu.error` is `Some` - the F24.7/F41.17 error line in `error_text`, both
 /// wrapped to the popup's width. The scroll area's `max_height` leaves room
 /// below it for the hint/error lines (measured with [`wrapped_text_height`]
 /// before the scroll area is built, since both are drawn below it) so they
@@ -1188,12 +1224,16 @@ fn wrapped_text_height(ui: &Ui, text: &str, font_id: FontId, wrap_width: f32) ->
 fn bookmark_menu_popup(
     ctx: &egui::Context,
     menu: &BookmarkMenu,
-    bookmarks: &[String],
+    rows: BookmarkRows<'_>,
     side: Side,
     list_rect: egui::Rect,
     just_opened: bool,
     palette: &Palette,
 ) -> (Option<usize>, bool) {
+    let BookmarkRows {
+        bookmarks,
+        saved_password_keys,
+    } = rows;
     let id = egui::Id::new(match side {
         Side::Left => "bookmark_menu_left",
         Side::Right => "bookmark_menu_right",
@@ -1274,11 +1314,76 @@ fn bookmark_menu_popup(
                                     let row_width = (ui.available_width()
                                         - 2.0 * ui.spacing().button_padding.x)
                                         .max(0.0);
+                                    // F41.17/Q230 (task T208): reserve
+                                    // `PASSWORD_SAVED_MARKER`'s own width
+                                    // first, so a saved-password row's front
+                                    // elision leaves room for it instead of
+                                    // measuring the path text alone and then
+                                    // overflowing once the marker is
+                                    // appended.
+                                    let has_password = bookmark_password_key(path)
+                                        .is_some_and(|key| saved_password_keys.contains(&key));
+                                    let marker_width = if has_password {
+                                        measure_text(ui, PASSWORD_SAVED_MARKER, font_id.clone())
+                                    } else {
+                                        0.0
+                                    };
+                                    let path_row_width = (row_width - marker_width).max(0.0);
                                     let text = elide_path_front(path, |candidate| {
-                                        measure_text(ui, candidate, font_id.clone()) <= row_width
+                                        measure_text(ui, candidate, font_id.clone())
+                                            <= path_row_width
                                     });
                                     let was_elided = text != *path;
-                                    let entry = ui.selectable_label(is_highlighted, text);
+                                    // `Color32::PLACEHOLDER` lets the row's
+                                    // own text take whatever colour the
+                                    // widget's current state (selected,
+                                    // hovered, plain) already paints a
+                                    // `selectable_label`'s text in - the
+                                    // same technique the drive combo's own
+                                    // icon-reserving label uses (see that
+                                    // `LayoutJob`'s own doc comment).
+                                    //
+                                    // ux-review round 2 (MAJOR): the marker
+                                    // itself cannot just stay `muted_text`
+                                    // unconditionally the way this comment
+                                    // used to justify (by analogy with the
+                                    // drive combo's PLACEHOLDER-only label) -
+                                    // unlike that combo, THIS row can be
+                                    // painted on `accent` (highlighted), and
+                                    // `muted_text` on `accent` measures as
+                                    // low as ~1.2:1 across the built-in
+                                    // themes, effectively invisible on
+                                    // exactly the row Ctrl+P just acted on
+                                    // (it always targets the highlighted
+                                    // row). `palette.on_accent` is the same
+                                    // colour `set_list_selection` already
+                                    // gives the row's own PLACEHOLDER text
+                                    // once highlighted (`selection.stroke.
+                                    // color`), so using it here keeps the
+                                    // marker exactly as readable as the
+                                    // path text next to it.
+                                    let marker_color = if is_highlighted {
+                                        palette.on_accent
+                                    } else {
+                                        palette.muted_text
+                                    };
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        &text,
+                                        0.0,
+                                        egui::TextFormat::simple(
+                                            font_id.clone(),
+                                            Color32::PLACEHOLDER,
+                                        ),
+                                    );
+                                    if has_password {
+                                        job.append(
+                                            PASSWORD_SAVED_MARKER,
+                                            0.0,
+                                            egui::TextFormat::simple(font_id.clone(), marker_color),
+                                        );
+                                    }
+                                    let entry = ui.selectable_label(is_highlighted, job);
                                     let entry = if was_elided {
                                         entry.on_hover_text(path)
                                     } else {
@@ -2932,6 +3037,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -4255,6 +4361,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -4328,6 +4435,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -4527,6 +4635,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -4608,6 +4717,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path,
                             path_edit: None,
@@ -4684,6 +4794,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: editing.then_some(PathEditChrome {
@@ -5209,6 +5320,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -5282,6 +5394,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -5367,6 +5480,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -5425,6 +5539,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -5493,6 +5608,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -6140,6 +6256,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -6472,6 +6589,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -6645,6 +6763,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -7255,6 +7374,7 @@ mod tests {
                                 drive_menu: None,
                                 bookmark_menu: None,
                                 bookmarks: &[],
+                                saved_password_keys: &HashSet::new(),
                                 pending: None,
                                 shown_path: &panel.path.display().to_string(),
                                 path_edit: None,
@@ -7365,6 +7485,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -7452,6 +7573,7 @@ mod tests {
             crate::ui::palette::apply_theme(&ctx, theme);
             let expected = crate::ui::palette::visuals_for(theme);
             let shown_path = panel.path.display().to_string();
+            let saved_password_keys = HashSet::new();
 
             let chrome = || PanelChrome {
                 search: None,
@@ -7461,6 +7583,7 @@ mod tests {
                 drive_menu: None,
                 bookmark_menu: None,
                 bookmarks: &[],
+                saved_password_keys: &saved_password_keys,
                 pending: None,
                 shown_path: &shown_path,
                 path_edit: None,
@@ -7559,6 +7682,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -7898,6 +8022,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -9393,6 +9518,7 @@ mod tests {
                             drive_menu: Some(&menu),
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &shown_path,
                             path_edit: None,
@@ -9519,6 +9645,7 @@ mod tests {
                             drive_menu: Some(&menu),
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &shown_path,
                             path_edit: None,
@@ -9593,6 +9720,7 @@ mod tests {
                             drive_menu: Some(menu),
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path,
                             path_edit: None,
@@ -10347,6 +10475,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -10629,6 +10758,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -10763,6 +10893,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -11154,6 +11285,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -11241,6 +11373,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -11577,6 +11710,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &shown_path,
                         path_edit: None,
@@ -11632,6 +11766,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: Some(PENDING_TEXT),
                         shown_path: &shown_path,
                         path_edit: None,
@@ -11699,6 +11834,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path,
                             path_edit: None,
@@ -11790,6 +11926,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path,
                             path_edit: None,
@@ -11920,6 +12057,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &shown_path,
                         path_edit: None,
@@ -12024,6 +12162,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path: &shown_path,
                             path_edit: None,
@@ -12144,6 +12283,7 @@ mod tests {
                         drive_menu: None,
                         bookmark_menu: None,
                         bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
                         pending: None,
                         shown_path: &shown_path,
                         path_edit: None,
@@ -12273,6 +12413,7 @@ mod tests {
                             drive_menu: None,
                             bookmark_menu: None,
                             bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
                             pending: None,
                             shown_path,
                             path_edit: None,

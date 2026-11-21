@@ -374,6 +374,18 @@ fn main() -> anyhow::Result<()> {
             // builds its own `tokio` runtime on first use and has no Win32
             // dependency of its own.
             state.remote_connector = Arc::new(commander::remote::ssh::SystemRemoteConnector::new());
+            // F41.17/F41.18 (Q229, task T208): the only place that installs
+            // the real saved-password store, Windows only (F41.22) - every
+            // test uses `MemorySecretStore` instead, and every other build
+            // keeps the refusing `NoSecretStore` default. The cache is
+            // seeded right away from whatever an earlier run already saved,
+            // the same "read once at startup" pattern `known_hosts` above
+            // already follows.
+            #[cfg(windows)]
+            {
+                state.secrets = Arc::new(commander::remote::secrets::WindowsCredentialStore::new());
+                state.refresh_saved_password_keys();
+            }
             // MINOR 3 (code reviewer): mutated only inside the
             // `#[cfg(windows)]` blocks below.
             #[cfg_attr(not(windows), allow(unused_mut))]

@@ -30,6 +30,7 @@ use commander::net::{timeout_message, Credentials};
 use commander::ops::OpKind;
 use commander::panel::PanelState;
 use commander::remote::localdir::{Call, FakeConnector, LocalDirFs};
+use commander::remote::secrets::{MemorySecretStore, SecretStore, UNSUPPORTED_MESSAGE};
 use commander::remote::{
     connect_error_message, not_open_message, parse_url, ConnectError, Endpoint, HostKeyInfo,
     KnownHosts, RemoteError, RemotePath, Scheme, ServerKey, Trust, COMPARE_REMOTE_ERROR,
@@ -4742,4 +4743,675 @@ fn new_with_repaint_defaults_to_no_remote_connector_whose_error_text_is_shown() 
         &server,
     );
     assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
+}
+
+// ---- F41.17/F41.18 (Q229/Q230, task T208): saved passwords in the bookmark
+// popup, with `MemorySecretStore` - never the real Windows Credential
+// Manager (that is T209's own, manual, explicit-permission-only scope). ----
+
+/// Connects `rig`'s left panel to `srv` and signs in as `bob`/`password`
+/// end to end - the new host key is trusted, then F41.5's credentials
+/// dialog is answered - leaving `remote_credentials` populated for `bob`
+/// exactly the way a real interactive sign-in would, which every F41.17
+/// Ctrl+P test below needs before it can save that session's own password.
+/// Three worker results land in total: the host-key check, then the
+/// credentials dialog's own successful retry.
+fn sign_in_as_bob(rig: &mut Rig, password: &str) {
+    rig.state
+        .open_typed_path(Side::Left, "sftp://srv")
+        .expect("a URL always succeeds synchronously");
+    await_result(rig, 1);
+    assert!(
+        matches!(
+            rig.state.dialog,
+            Some(Dialog::HostKey {
+                kind: HostKeyPrompt::New(_),
+                ..
+            })
+        ),
+        "expected the Unknown server dialog, got {:?}",
+        rig.state.dialog
+    );
+    rig.state.confirm_dialog();
+    await_result(rig, 2);
+    match &mut rig.state.dialog {
+        Some(Dialog::RemoteCredentials {
+            user, password: pw, ..
+        }) => {
+            *user = "bob".to_string();
+            *pw = password.to_string();
+        }
+        other => panic!("expected the credentials dialog, got {other:?}"),
+    }
+    rig.state.confirm_dialog();
+    await_result(rig, 3);
+    assert_eq!(
+        rig.state.dialog, None,
+        "signing in as bob/{password} should have succeeded"
+    );
+}
+
+/// Opens the bookmark popup on the left panel and presses Insert, bookmarking
+/// whatever folder the panel is currently showing (F24.5) - the common setup
+/// every F41.17 Ctrl+P test below needs before it has a highlighted
+/// bookmark to press Ctrl+P on.
+fn add_current_bookmark(rig: &mut Rig) {
+    rig.state.dispatch(Command::BookmarkMenu);
+    rig.state.dispatch(Command::BookmarkAdd);
+}
+
+/// The open bookmark popup's own error line, or `None` either when there is
+/// none or when no popup is open at all.
+fn bookmark_error(rig: &Rig) -> Option<String> {
+    rig.state
+        .bookmark_menu
+        .as_ref()
+        .and_then(|m| m.error.clone())
+}
+
+/// A `SecretStore` that reports `supported() == true` but fails every write
+/// with a fixed reason - never installed except by the one test below that
+/// needs F41.17's exact "store failure" wording.
+#[derive(Debug, Default)]
+struct FailingSecretStore;
+
+impl SecretStore for FailingSecretStore {
+    fn supported(&self) -> bool {
+        true
+    }
+    fn list(&self) -> Result<Vec<ServerKey>, String> {
+        Ok(Vec::new())
+    }
+    fn get(&self, _key: &ServerKey) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn put(&self, _key: &ServerKey, _password: &str) -> Result<(), String> {
+        Err("disk full".to_string())
+    }
+    fn remove(&self, _key: &ServerKey) -> Result<(), String> {
+        Err("disk full".to_string())
+    }
+}
+
+/// F41.17's first Ctrl+P case: no password saved yet, but session
+/// credentials exist for that server and user - the password is saved, the
+/// popup's error line stays `None`, and `saved_password_keys` (the
+/// " · password saved" marker's own cache) gains the key. Pressing Ctrl+P
+/// again (F41.17's second case) removes it.
+#[test]
+fn ctrl_p_saves_then_removes_the_password_for_an_authenticated_bookmark() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, "pw");
+    add_current_bookmark(&mut rig);
+    let key = server_key("bob");
+
+    assert!(!rig.state.saved_password_keys().contains(&key));
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert!(rig.state.saved_password_keys().contains(&key));
+    assert_eq!(rig.state.secrets.get(&key), Ok(Some("pw".to_string())));
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert!(!rig.state.saved_password_keys().contains(&key));
+    assert_eq!(rig.state.secrets.get(&key), Ok(None));
+}
+
+/// F41.17's third case: no session credentials for that bookmark's server
+/// and user - the exact "connect first" wording, and nothing saved.
+#[test]
+fn ctrl_p_with_no_session_credentials_shows_the_connect_first_message_and_saves_nothing() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://bob@srv/home/bob".to_string());
+    rig.state.dispatch(Command::BookmarkMenu);
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some(
+            "Connect to sftp://bob@srv once in this session first, then press Ctrl+P to save \
+             its password."
+                .to_string()
+        )
+    );
+    assert!(rig.state.saved_password_keys().is_empty());
+}
+
+/// Review round 3, MINOR 2: a bookmark with no user at all in its own text
+/// (never written by Insert itself - only reachable via a hand-edited
+/// bookmarks list) must behave consistently across all three places that
+/// care about its password: Ctrl+P never saves anything for it, even with
+/// an authenticated session already open to that same server under a
+/// different, real user - the round 2 fix that let Ctrl+P fall back to
+/// that remembered user broke exactly this consistency (the save would
+/// have succeeded under the resolved user, while the " · password saved"
+/// marker and Delete's own cleanup both still looked for the never-
+/// resolved, empty-user key), so round 3 removed that fallback again.
+/// Delete's own cleanup afterwards must still be a clean no-op.
+#[test]
+fn ctrl_p_on_a_userless_bookmark_never_saves_even_with_an_authenticated_session_to_that_server() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, "pw");
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://srv/home/bob".to_string());
+    rig.state.dispatch(Command::BookmarkMenu);
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some(
+            "Connect to sftp://srv once in this session first, then press Ctrl+P to save its \
+             password."
+                .to_string()
+        ),
+        "no user in the bookmark's own text must never match bob's own \
+         remembered session, even though it is open to the same server"
+    );
+    assert!(rig.state.saved_password_keys().is_empty());
+
+    rig.state.dispatch(Command::BookmarkRemove);
+    assert!(rig.state.settings.bookmarks.paths.is_empty());
+    assert!(rig.state.saved_password_keys().is_empty());
+}
+
+/// Independent acceptance test (task T208, reviewer item 2): a userless
+/// bookmark's Ctrl+P refusal must stay independent of a DIFFERENT bookmark
+/// to the exact same server that DOES have a user, and that bookmark's own
+/// saved password - `bookmark_password_key`'s identity (scheme, user, host,
+/// port) keeps the two entirely separate even though both name the same
+/// host and port, and even though they are two rows in the very same
+/// popup. Neither direction may leak into the other: saving bob's own
+/// password must not make the userless bookmark look saved, and the
+/// userless bookmark's repeated refusal must not disturb bob's own saved
+/// password.
+#[test]
+fn ctrl_p_on_a_userless_bookmark_does_not_interfere_with_a_different_bookmarks_own_saved_password()
+{
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, "pw");
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://srv/home/bob".to_string()); // index 0: no user
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://bob@srv/home/bob".to_string()); // index 1: bob
+    rig.state.dispatch(Command::BookmarkMenu);
+    // `toggle_bookmark_menu` highlights the active panel's own current
+    // path when it matches a bookmark - which it does here (bob's own
+    // sign-in left the panel at bookmark 1's exact path) - so force the
+    // start back to bookmark 0 explicitly rather than assume it.
+    rig.state.dispatch(Command::BookmarkHome);
+    assert_eq!(
+        highlighted(&rig),
+        0,
+        "sanity: the userless bookmark is highlighted"
+    );
+
+    let connect_first_for_userless = "Connect to sftp://srv once in this session first, then \
+                                       press Ctrl+P to save its password."
+        .to_string();
+
+    // Ctrl+P on the userless bookmark (index 0) refuses, even with bob's
+    // own session already authenticated to this exact server.
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some(connect_first_for_userless.clone())
+    );
+    assert!(rig.state.saved_password_keys().is_empty());
+
+    // Move to the bookmark that DOES have a user, and save its password.
+    rig.state.dispatch(Command::BookmarkDown);
+    assert_eq!(highlighted(&rig), 1);
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    let bob_key = server_key("bob");
+    assert!(rig.state.saved_password_keys().contains(&bob_key));
+
+    let userless_key = ServerKey {
+        scheme: Scheme::Sftp,
+        user: String::new(),
+        host: "srv".to_string(),
+        host_shown: "srv".to_string(),
+        port: 22,
+    };
+    assert!(
+        !rig.state.saved_password_keys().contains(&userless_key),
+        "saving bob's own password must never also mark the userless bookmark as saved"
+    );
+    assert_eq!(rig.state.secrets.get(&userless_key), Ok(None));
+
+    // Back to the userless bookmark: it must still refuse exactly as
+    // before, unaffected by bob's own password now being saved right next
+    // to it in the very same popup.
+    rig.state.dispatch(Command::BookmarkUp);
+    assert_eq!(highlighted(&rig), 0);
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some(connect_first_for_userless),
+        "the userless bookmark must keep refusing even once a different \
+         bookmark's password is saved"
+    );
+    assert!(
+        rig.state.saved_password_keys().contains(&bob_key),
+        "the repeated refusal on the userless bookmark must not have \
+         disturbed bob's own saved password"
+    );
+    assert_eq!(
+        rig.state.secrets.get(&bob_key),
+        Ok(Some("pw".to_string())),
+        "bob's own saved password must still be exactly what was saved"
+    );
+}
+
+/// The open bookmark popup's own highlighted index, or panics if no popup
+/// is open - a thin accessor `BookmarkDown`/`BookmarkUp` round trips below
+/// need, mirroring `bookmark_error`'s own shape.
+fn highlighted(rig: &Rig) -> usize {
+    rig.state
+        .bookmark_menu
+        .as_ref()
+        .expect("the bookmark popup should be open")
+        .highlighted
+}
+
+/// Independent acceptance test (task T208, reviewer item 3): Q230's "two
+/// bookmarks on the same server share it" cuts both ways - pressing Ctrl+P
+/// on EITHER of two bookmarks that share the same scheme/user/host/port
+/// toggles the one shared password, never a second, independent one. Here
+/// the save happens via bookmark 0, and the very next Ctrl+P - on bookmark
+/// 1, which was never itself used to save anything - immediately finds the
+/// password already saved (per [`bookmark_password_key`]'s shared identity)
+/// and removes it, exactly as pressing Ctrl+P twice on the SAME bookmark
+/// would (the first case in `ctrl_p_saves_then_removes_the_password_for_an_
+/// authenticated_bookmark` above) - proving the toggle state lives on the
+/// key, not on which row happened to be highlighted.
+#[test]
+fn ctrl_p_on_either_of_two_bookmarks_sharing_a_server_and_user_toggles_the_same_password() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, "pw");
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://bob@srv/home/bob".to_string()); // index 0
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://bob@srv/etc".to_string()); // index 1: same server/user
+    rig.state.dispatch(Command::BookmarkMenu);
+    assert_eq!(highlighted(&rig), 0);
+    let key = server_key("bob");
+
+    // Save via bookmark 0.
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert!(rig.state.saved_password_keys().contains(&key));
+
+    // Move to bookmark 1 - never itself pressed Ctrl+P before now - and
+    // press Ctrl+P there. Because the key is shared, this must REMOVE the
+    // password bookmark 0 just saved, not attempt a fresh, independent
+    // save (which would need session credentials it still has, so a save
+    // attempt would not error either - only the resulting state, "removed"
+    // rather than "saved twice", distinguishes the two).
+    rig.state.dispatch(Command::BookmarkDown);
+    assert_eq!(highlighted(&rig), 1);
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert!(
+        !rig.state.saved_password_keys().contains(&key),
+        "Ctrl+P on the second bookmark must have found the password \
+         already saved (sharing bookmark 0's own key) and removed it"
+    );
+    assert_eq!(rig.state.secrets.get(&key), Ok(None));
+}
+
+/// F41.17's fourth case: a local bookmark - the exact scheme-restriction
+/// wording, and nothing saved.
+#[test]
+fn ctrl_p_on_a_local_bookmark_shows_the_scheme_restriction_message() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push(r"D:\Projects".to_string());
+    rig.state.dispatch(Command::BookmarkMenu);
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some("Passwords can only be saved for sftp://, scp:// and ftps:// bookmarks.".to_string())
+    );
+    assert!(rig.state.saved_password_keys().is_empty());
+}
+
+/// F41.22: with no store installed at all (`AppState::new`'s default,
+/// `NoSecretStore`, left untouched here), F41.17's Ctrl+P shows the exact
+/// "not supported" wording, even for an otherwise-eligible, authenticated
+/// remote bookmark - checked before the store is ever actually reached.
+#[test]
+fn ctrl_p_with_no_secret_store_installed_shows_the_unsupported_message() {
+    let mut rig = rig();
+    sign_in_as_bob(&mut rig, "pw");
+    add_current_bookmark(&mut rig);
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), Some(UNSUPPORTED_MESSAGE.to_string()));
+    assert!(rig.state.saved_password_keys().is_empty());
+}
+
+/// F41.17's store-failure wording, exact for both a save and a remove.
+#[test]
+fn ctrl_p_store_failures_show_the_exact_save_and_remove_error_texts() {
+    let mut rig = rig();
+    sign_in_as_bob(&mut rig, "pw");
+    add_current_bookmark(&mut rig);
+    let key = server_key("bob");
+
+    rig.state.secrets = Arc::new(FailingSecretStore);
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some("The password could not be saved: disk full".to_string())
+    );
+    assert!(!rig.state.saved_password_keys().contains(&key));
+
+    // A real save with a working store, so the cache actually has the key -
+    // then swap in the failing store again to exercise the "removed"
+    // wording. A failed removal must leave the cache untouched.
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert!(rig.state.saved_password_keys().contains(&key));
+
+    rig.state.secrets = Arc::new(FailingSecretStore);
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(
+        bookmark_error(&rig),
+        Some("The password could not be removed: disk full".to_string())
+    );
+    assert!(rig.state.saved_password_keys().contains(&key));
+}
+
+/// F41.17: Insert (F24.5) never saves a password, even for an authenticated
+/// remote bookmark.
+#[test]
+fn insert_never_saves_a_password() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, "pw");
+    add_current_bookmark(&mut rig);
+
+    assert!(rig.state.saved_password_keys().is_empty());
+    assert_eq!(rig.state.secrets.list(), Ok(Vec::new()));
+}
+
+/// F24.6/F41.17: Delete removes a bookmark's saved password too, but only
+/// once no other bookmark still names the same scheme/user/host/port.
+#[test]
+fn delete_removes_the_saved_password_only_when_no_other_bookmark_shares_it() {
+    let mut rig = rig();
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, "pw");
+    add_current_bookmark(&mut rig); // bookmark 0: sftp://bob@srv/home/bob
+                                    // A second bookmark for the exact same server/user/port, only the path
+                                    // differs - `bookmark_password_key` ignores the path entirely.
+    rig.state
+        .settings
+        .bookmarks
+        .paths
+        .push("sftp://bob@srv/etc".to_string());
+    let key = server_key("bob");
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert!(rig.state.saved_password_keys().contains(&key));
+
+    // Delete bookmark 0 - bookmark 1 still names the same server, so the
+    // password must survive.
+    rig.state.dispatch(Command::BookmarkRemove);
+    assert_eq!(
+        rig.state.settings.bookmarks.paths,
+        vec!["sftp://bob@srv/etc".to_string()]
+    );
+    assert!(
+        rig.state.saved_password_keys().contains(&key),
+        "the password must survive while another bookmark still names the same server"
+    );
+    assert_eq!(rig.state.secrets.get(&key), Ok(Some("pw".to_string())));
+
+    // Delete the last bookmark naming that server - now the password goes
+    // too.
+    rig.state.dispatch(Command::BookmarkRemove);
+    assert!(rig.state.settings.bookmarks.paths.is_empty());
+    assert!(!rig.state.saved_password_keys().contains(&key));
+    assert_eq!(rig.state.secrets.get(&key), Ok(None));
+}
+
+/// F41.5 step 3/F41.17: a saved password is used for a fresh connection to
+/// that scheme/user/host/port, with no credentials dialog at all - only the
+/// F41.4 host-key dialog, exactly as a brand-new server's first connection
+/// always has one, regardless of any saved password.
+#[test]
+fn a_saved_password_signs_in_without_ever_opening_the_credentials_dialog() {
+    let mut rig = rig();
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets
+        .put(&server_key("bob"), "pw")
+        .expect("pre-seed the saved password");
+    rig.state.secrets = secrets;
+
+    rig.state
+        .open_typed_path(Side::Left, "sftp://bob@srv")
+        .expect("ok");
+    await_result(&mut rig, 1);
+    assert!(matches!(
+        rig.state.dialog,
+        Some(Dialog::HostKey {
+            kind: HostKeyPrompt::New(_),
+            ..
+        })
+    ));
+    rig.state.confirm_dialog();
+    await_result(&mut rig, 2);
+    assert_eq!(
+        rig.state.dialog, None,
+        "a saved password must sign in without ever opening the credentials dialog, got {:?}",
+        rig.state.dialog
+    );
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob")
+    );
+}
+
+/// Independent acceptance test (task T208, reviewer item 5): the test above
+/// proves a saved password signs in with no dialog, but the rig's own
+/// fixed `bob_pw()` ("pw") is also the server's hard-coded default, so a
+/// bug that quietly used some other hard-coded value instead of the real
+/// saved one could still pass it by coincidence. Here the server is
+/// reconfigured to require a long, distinctive password (never a value any
+/// default or fallback in this codebase would guess), that exact value is
+/// the ONLY thing pre-seeded into the store, and - with no credentials
+/// typed in the URL and no session credentials either - the connection
+/// succeeds with no dialog beyond F41.4's host-key one, and goes on to
+/// list the real remote home folder, proving a genuine, working session
+/// rather than merely "no dialog happened to appear".
+#[test]
+fn a_saved_password_is_used_exactly_as_saved_for_a_fresh_connection() {
+    let mut rig = rig();
+    let distinctive_password = "Zx9!-distinctive-not-the-rigs-default-pw";
+    rig.connector.require_credentials(
+        &srv(),
+        Credentials {
+            user: "bob".to_string(),
+            password: distinctive_password.to_string(),
+        },
+    );
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets
+        .put(&server_key("bob"), distinctive_password)
+        .expect("pre-seed the exact saved password");
+    rig.state.secrets = secrets;
+
+    rig.state
+        .open_typed_path(Side::Left, "sftp://bob@srv")
+        .expect("ok");
+    await_result(&mut rig, 1);
+    assert!(
+        matches!(
+            rig.state.dialog,
+            Some(Dialog::HostKey {
+                kind: HostKeyPrompt::New(_),
+                ..
+            })
+        ),
+        "expected only the host-key dialog, got {:?}",
+        rig.state.dialog
+    );
+    rig.state.confirm_dialog();
+    await_result(&mut rig, 2);
+    assert_eq!(
+        rig.state.dialog, None,
+        "the exact saved password must sign in with no credentials dialog, got {:?}",
+        rig.state.dialog
+    );
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the connection must have actually landed in the real remote home folder"
+    );
+    assert_eq!(
+        names_of(&rig.state, Side::Left),
+        vec!["..", "docs", "notes.txt", "photo.jpg"],
+        "the session must be a genuine, working connection that can list \
+         the real remote folder, not merely one where no dialog happened \
+         to appear"
+    );
+}
+
+/// F41.17's last rule: if the server refuses a saved password, the
+/// credentials dialog opens exactly as it would for any other
+/// `AuthFailed` (F41.5), and the refused password is not auto-saved again -
+/// nothing in this flow ever presses Ctrl+P.
+#[test]
+fn a_refused_saved_password_opens_the_credentials_dialog() {
+    let mut rig = rig();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let key = server_key("bob");
+    secrets
+        .put(&key, "wrong-password")
+        .expect("pre-seed a saved password the server will refuse");
+    rig.state.secrets = secrets;
+
+    rig.state
+        .open_typed_path(Side::Left, "sftp://bob@srv")
+        .expect("ok");
+    await_result(&mut rig, 1);
+    rig.state.confirm_dialog();
+    await_result(&mut rig, 2);
+    match &rig.state.dialog {
+        Some(Dialog::RemoteCredentials {
+            user,
+            password,
+            error,
+            ..
+        }) => {
+            assert_eq!(user, "bob");
+            assert_eq!(password, "");
+            assert_eq!(
+                error.as_deref(),
+                Some(connect_error_message(&ConnectError::AuthFailed, &key).as_str())
+            );
+        }
+        other => panic!("expected Dialog::RemoteCredentials with an error, got {other:?}"),
+    }
+    assert!(
+        rig.state.saved_password_keys().is_empty(),
+        "a refused saved password must not be auto-saved"
+    );
+
+    // Review round 2, MINOR 4: the earlier assertion above proves nothing
+    // by itself - `saved_password_keys()` was never seeded from the store
+    // in the first place (`rig()` never calls `refresh_saved_password_keys`),
+    // so it would read empty regardless of what the code does. Actually
+    // typing the correct password and succeeding, then checking the STORE
+    // itself (not the cache) still holds the ORIGINAL refused password,
+    // is what actually proves "not auto-saved again": the only
+    // `secrets.put` call site is `toggle_saved_password` (Ctrl+P), which
+    // this flow never reaches.
+    if let Some(Dialog::RemoteCredentials { password, .. }) = &mut rig.state.dialog {
+        *password = "pw".to_string();
+    }
+    rig.state.confirm_dialog();
+    await_result(&mut rig, 3);
+    assert_eq!(
+        rig.state.dialog, None,
+        "the correct password, typed into the dialog, should have signed in"
+    );
+    assert_eq!(
+        rig.state.secrets.get(&key),
+        Ok(Some("wrong-password".to_string())),
+        "the store's own saved password must stay exactly what was pre-seeded - \
+         accepting a typed password in the dialog must never auto-save over it"
+    );
+}
+
+/// F41.18: a saved password never reaches `settings.toml` - it goes through
+/// `SecretStore` alone, never `Settings`/`BookmarkSettings`. A structural
+/// check on the serialized TOML text itself, with a password distinct
+/// enough (`sign_in_as_bob`'s usual fixed `"pw"` is too short to rule out a
+/// coincidental match) that finding it anywhere in the text would be
+/// unambiguous.
+#[test]
+fn settings_toml_never_contains_a_saved_password() {
+    let mut rig = rig();
+    let secret_password = "S3cr3t-Unique-Token-9f8e";
+    rig.connector.require_credentials(
+        &srv(),
+        Credentials {
+            user: "bob".to_string(),
+            password: secret_password.to_string(),
+        },
+    );
+    rig.state.secrets = Arc::new(MemorySecretStore::new());
+    sign_in_as_bob(&mut rig, secret_password);
+    add_current_bookmark(&mut rig);
+
+    rig.state.dispatch(Command::BookmarkTogglePassword);
+    assert_eq!(bookmark_error(&rig), None);
+    assert_eq!(
+        rig.state.secrets.get(&server_key("bob")),
+        Ok(Some(secret_password.to_string()))
+    );
+
+    let toml = commander::settings::to_toml_string(&rig.state.settings);
+    assert!(
+        !toml.contains(secret_password),
+        "settings.toml text must never contain a saved password, got:\n{toml}"
+    );
+    assert!(
+        toml.contains("sftp://bob@srv/home/bob"),
+        "the bookmark's own URL text (without a password) must still be saved, got:\n{toml}"
+    );
 }

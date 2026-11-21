@@ -247,6 +247,19 @@ fn url_server_and_path(text: &str) -> Option<(ServerKey, RemotePath)> {
     Some((server, path))
 }
 
+/// F41.17's Ctrl+P key (Q230, task T208): `text`'s own `ServerKey` - scheme,
+/// user, host and port, "not the bookmark text" - if it is a remote
+/// (`sftp://`/`scp://`/`ftps://`) bookmark with an absolute path, reusing
+/// [`url_server_and_path`]'s own parse step so this can never disagree with
+/// [`same_url_folder`] about which bookmarks are remote ones. `None` for a
+/// local, UNC or archive bookmark (or any text that fails to parse as a
+/// URL) - `AppState::toggle_bookmark_password`'s and `ui/panel_view.rs`'s own
+/// " · password saved" marker both call this instead of parsing the text a
+/// second way.
+pub(crate) fn bookmark_password_key(text: &str) -> Option<ServerKey> {
+    url_server_and_path(text).map(|(server, _)| server)
+}
+
 /// F30.1's cap on the number of history entries (Q150): "At most 200
 /// entries. When an addition makes it 201, the oldest entry is dropped."
 pub const COMMAND_HISTORY_CAP: usize = 200;

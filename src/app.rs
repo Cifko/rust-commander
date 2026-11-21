@@ -9,7 +9,7 @@
 //! both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2), and
 //! `Command::Delete` is wired to `Dialog::ConfirmDelete` (T20, F5.1-F5.5).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -47,6 +47,7 @@ use crate::ops::{
 };
 use crate::panel::{Landing, PanelState};
 use crate::remote::edit::{self as remote_edit, EditEvent, EditWatch};
+use crate::remote::secrets::{NoSecretStore, SecretStore, UNSUPPORTED_MESSAGE};
 use crate::remote::transfer::{
     copy_job as remote_copy_job, delete_job as remote_delete_job, move_job as remote_move_job,
     upload_job as remote_upload_job, EndpointRef, TransferDest,
@@ -63,7 +64,8 @@ use crate::remote::{
 };
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
-    self, same_folder, Settings, SettingsError, SettingsLocation, WindowSettings,
+    self, bookmark_password_key, same_folder, Settings, SettingsError, SettingsLocation,
+    WindowSettings,
 };
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
 use crate::viewer::Viewer;
@@ -1449,6 +1451,17 @@ pub struct AppState {
     /// folder, F41.18); only `main.rs` points it at `known_hosts` in the
     /// app folder (a later task).
     pub known_hosts: KnownHosts,
+    /// F41.17/F41.18 (Q229, task T208): the saved-password store. `new`/
+    /// `new_with_repaint` install the refusing [`NoSecretStore`], so no test
+    /// can ever touch a real password; a test installs
+    /// [`crate::remote::secrets::MemorySecretStore`] instead, and only
+    /// `main.rs` installs the real Windows Credential Manager backend
+    /// (`crate::remote::secrets::WindowsCredentialStore`). Read through
+    /// [`AppState::toggle_bookmark_password`] (F41.17's Ctrl+P) and
+    /// [`AppState::saved_password_for`] (F41.5 step 3); written only by the
+    /// first of those two and by [`AppState::forget_orphaned_password`]
+    /// (F24.6's "Delete also removes its saved password" rule).
+    pub secrets: Arc<dyn SecretStore>,
     /// F41.16: the remote sessions open this run, shared by both panels and
     /// every job that uses that server.
     sessions: Arc<Sessions>,
@@ -1461,6 +1474,18 @@ pub struct AppState {
     /// landed actually used credentials (`PendingNav::creds`, reused here
     /// exactly as `session_credentials` above reuses it for shares).
     remote_credentials: HashMap<Endpoint, Credentials>,
+    /// F41.17's cache (Q230, task T208): every key `self.secrets.list()`
+    /// last reported having a saved password, so `ui/panel_view.rs`'s own
+    /// " · password saved" marker (and `toggle_bookmark_password`'s own
+    /// save/remove decision) never need a store round-trip on every frame.
+    /// Kept in sync by `toggle_bookmark_password` and
+    /// `forget_orphaned_password` themselves (the only two places that ever
+    /// call `secrets.put`/`secrets.remove`); `main.rs` also calls
+    /// [`AppState::refresh_saved_password_keys`] once, right after
+    /// installing the real backend, to seed it from whatever is already
+    /// saved from an earlier run. Exposed read-only via
+    /// [`AppState::saved_password_keys`].
+    saved_password_keys: HashSet<ServerKey>,
     /// F23.5/F23.10: the credentials accepted for a server this session,
     /// keyed by the server name lowercased (`ShareName`'s own case-
     /// insensitive comparison, done explicitly here since a `HashMap` key
@@ -2240,8 +2265,10 @@ impl AppState {
             transfer_check: None,
             remote_connector: Arc::new(NoRemoteConnector),
             known_hosts: KnownHosts::default(),
+            secrets: Arc::new(NoSecretStore),
             sessions: Arc::new(Sessions::new()),
             remote_credentials: HashMap::new(),
+            saved_password_keys: HashSet::new(),
             session_credentials: HashMap::new(),
             edit_watches: Vec::new(),
             next_edit_watch_id: 1,
@@ -2799,15 +2826,21 @@ impl AppState {
             // F24.6: removes the highlighted bookmark at once (no
             // confirmation, Q107). The highlight moves to the bookmark that
             // took its place, or to the new last one (0 for an empty list).
+            // F24.6/F41.17 (task T208): its saved password, if any, goes too
+            // - but only once no other bookmark still names the same
+            // scheme/user/host/port (`forget_orphaned_password`).
             Command::BookmarkRemove => {
                 if let Some(highlighted) = self.bookmark_menu.as_ref().map(|menu| menu.highlighted)
                 {
-                    if self.settings.bookmarks.remove(highlighted) {
-                        let last = self.settings.bookmarks.paths.len().saturating_sub(1);
-                        if let Some(menu) = &mut self.bookmark_menu {
-                            menu.highlighted = highlighted.min(last);
+                    if let Some(removed) = self.settings.bookmarks.paths.get(highlighted).cloned() {
+                        if self.settings.bookmarks.remove(highlighted) {
+                            let last = self.settings.bookmarks.paths.len().saturating_sub(1);
+                            if let Some(menu) = &mut self.bookmark_menu {
+                                menu.highlighted = highlighted.min(last);
+                            }
+                            self.save_bookmarks();
+                            self.forget_orphaned_password(&removed);
                         }
-                        self.save_bookmarks();
                     }
                 }
             }
@@ -2835,6 +2868,9 @@ impl AppState {
                     }
                 }
             }
+            // F41.17 (Q230, task T208): Ctrl+P toggles a saved password for
+            // the highlighted bookmark.
+            Command::BookmarkTogglePassword => self.toggle_bookmark_password(),
             // F28.2 (5.16 "Dispatch"): the active panel's own column key
             // toggles its direction, another column's key switches to that
             // column, ascending. A pure, instant, in-memory reorder of
@@ -3307,6 +3343,144 @@ impl AppState {
                 Ok(()) => None,
                 Err(e) => Some(format!("Bookmarks could not be saved: {e}")),
             };
+        }
+    }
+
+    /// F41.17's Ctrl+P (Q230, task T208): toggles a saved password for the
+    /// bookmark highlighted in the open popup - keyed by its scheme, user,
+    /// host and port ([`bookmark_password_key`]), never the bookmark text.
+    /// Shares the popup's own `error` line with F24.7's save-error
+    /// ([`BookmarkMenu::error`]), set to one of F41.17/F41.22's exact texts
+    /// on anything but a plain success (which clears it, the same way a
+    /// successful `save_bookmarks` does). Ignored while no popup is open, or
+    /// with an empty bookmark list.
+    fn toggle_bookmark_password(&mut self) {
+        let Some(highlighted) = self.bookmark_menu.as_ref().map(|menu| menu.highlighted) else {
+            return;
+        };
+        let Some(text) = self.settings.bookmarks.paths.get(highlighted).cloned() else {
+            return;
+        };
+        let error = match bookmark_password_key(&text) {
+            None => Some(
+                "Passwords can only be saved for sftp://, scp:// and ftps:// bookmarks."
+                    .to_string(),
+            ),
+            Some(server) => self.toggle_saved_password(server),
+        };
+        if let Some(menu) = &mut self.bookmark_menu {
+            menu.error = error;
+        }
+    }
+
+    /// `toggle_bookmark_password`'s own save/remove step, once the
+    /// highlighted bookmark is known to name `server` (F41.17, Q230):
+    /// `None` on a plain success, `Some` of the exact message otherwise -
+    /// F41.22's "not supported" text when the store cannot be used at all
+    /// (checked first, so neither the save nor the remove branch below ever
+    /// reaches the store itself in that case), removal when `server` is
+    /// already in `saved_password_keys` (never needs session credentials -
+    /// "with a password already saved: it is removed", unconditionally),
+    /// otherwise F41.17's own "connect first" text with no session
+    /// credentials for `server`, or a plain save when there are.
+    ///
+    /// Review round 3, MINOR 2 (reverting round 2's MINOR 6 fallback):
+    /// `server.user` is taken exactly as `bookmark_password_key` parsed it
+    /// from the bookmark's own text, with no "fall back to this session's
+    /// remembered user for that `Endpoint`" step - round 2's fix added
+    /// exactly that fallback here, but nowhere else: the " · password
+    /// saved" marker (`ui/panel_view.rs`) and `forget_orphaned_password`'s
+    /// own Delete cleanup both still key off the *unresolved*,
+    /// empty-user `bookmark_password_key`, so a save that this fallback let
+    /// through would succeed silently - the marker would never show, and
+    /// Delete would never find the password to clean up. Keeping `server`
+    /// unresolved here instead keeps all three call sites in agreement:
+    /// Ctrl+P on a bookmark with no user in its own text (never written by
+    /// Insert itself, F41.9's `shown()` always includes one - only
+    /// reachable through a hand-edited bookmarks list) always reports "no
+    /// session credentials" below, and never saves anything under that key
+    /// at all, consistent with the marker and Delete's own view of it. The
+    /// "connect first" message still prefers [`ServerKey::address`] (no
+    /// `@user`) over the unreadable `sftp://@srv`
+    /// [`ServerKey::address_with_user`] would give for an empty user -
+    /// that part of round 2's MINOR 6 fix stands.
+    fn toggle_saved_password(&mut self, server: ServerKey) -> Option<String> {
+        if !self.secrets.supported() {
+            return Some(UNSUPPORTED_MESSAGE.to_string());
+        }
+        let endpoint = Endpoint {
+            scheme: server.scheme,
+            host: server.host.clone(),
+            port: server.port,
+        };
+        if self.saved_password_keys.contains(&server) {
+            return match self.secrets.remove(&server) {
+                Ok(()) => {
+                    self.saved_password_keys.remove(&server);
+                    None
+                }
+                Err(reason) => Some(format!("The password could not be removed: {reason}")),
+            };
+        }
+        let Some(creds) = self
+            .remote_credentials
+            .get(&endpoint)
+            .filter(|creds| creds.user == server.user)
+        else {
+            let address = if server.user.is_empty() {
+                server.address()
+            } else {
+                server.address_with_user()
+            };
+            return Some(format!(
+                "Connect to {address} once in this session first, then press Ctrl+P to save \
+                 its password."
+            ));
+        };
+        let password = creds.password.clone();
+        match self.secrets.put(&server, &password) {
+            Ok(()) => {
+                self.saved_password_keys.insert(server);
+                None
+            }
+            Err(reason) => Some(format!("The password could not be saved: {reason}")),
+        }
+    }
+
+    /// F24.6/F41.17 (task T208): removes `removed_text`'s own saved
+    /// password - if it names a remote bookmark at all - unless some other
+    /// entry still left in `self.settings.bookmarks.paths` names the same
+    /// scheme/user/host/port. Best effort (mirroring `Sessions::close_all`'s
+    /// own "best effort" exit cleanup): a store failure here is never shown
+    /// to the user (F24.6 itself has no error line of its own to show it
+    /// on), and the cache is only updated once the removal actually
+    /// succeeds.
+    ///
+    /// Review round 2, MINOR 3: this always calls `secrets.remove` (when
+    /// the store is usable at all), never gated on `saved_password_keys`
+    /// already having the key - `remove` is documented idempotent
+    /// (`Ok(())` even with nothing saved), so the gate bought nothing on
+    /// the common path, but actively broke the rare one where the cache has
+    /// drifted from the real store (e.g. `secrets.list()` failed at
+    /// startup and `refresh_saved_password_keys` left it empty, or a
+    /// password was saved in an earlier run of a build with a different
+    /// cache state) - Delete's own cleanup must not silently do nothing
+    /// just because the cache does not (yet) agree a password exists.
+    fn forget_orphaned_password(&mut self, removed_text: &str) {
+        let Some(key) = bookmark_password_key(removed_text) else {
+            return;
+        };
+        let still_used = self
+            .settings
+            .bookmarks
+            .paths
+            .iter()
+            .any(|path| bookmark_password_key(path).as_ref() == Some(&key));
+        if still_used {
+            return;
+        }
+        if self.secrets.supported() && self.secrets.remove(&key).is_ok() {
+            self.saved_password_keys.remove(&key);
         }
     }
 
@@ -4209,6 +4383,31 @@ impl AppState {
         );
     }
 
+    /// F41.17's cache, read-only from outside `AppState` (`ui/panel_view.rs`'s
+    /// own " · password saved" marker) - every write goes through
+    /// `toggle_bookmark_password`/`forget_orphaned_password`/
+    /// `refresh_saved_password_keys` instead.
+    pub fn saved_password_keys(&self) -> &HashSet<ServerKey> {
+        &self.saved_password_keys
+    }
+
+    /// Re-reads every key `self.secrets.list()` reports into
+    /// `saved_password_keys` (5.21 "Key interfaces", task T208). `main.rs`
+    /// calls this once, right after installing the real backend, so this
+    /// run's cache starts seeded with whatever an earlier run already saved.
+    /// Every other `AppState` (including every test's) keeps its own
+    /// `saved_password_keys` in sync purely by calling `secrets.put`/
+    /// `secrets.remove` itself, with no need to ever re-list. A read failure
+    /// (or an unsupported store) leaves the cache empty, not stale.
+    pub fn refresh_saved_password_keys(&mut self) {
+        self.saved_password_keys = self
+            .secrets
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    }
+
     /// F41.5's step 2 ("the session credentials for that scheme, host and
     /// port, if the user name matches or the URL has no user"), for a
     /// panel navigation that needs to reconnect without asking (F41.16):
@@ -4482,6 +4681,27 @@ impl AppState {
         }
     }
 
+    /// F41.5 step 3 (F41.17/F41.18, Q230, task T208): a saved password for
+    /// `server`'s own scheme, user, host and port, if any. `None` - never
+    /// shown to the user - for an empty user (nothing could have been saved
+    /// under it, Q230's key always has a real user) and for any store
+    /// failure too: a store that cannot be read right now is, for this
+    /// read-only, best-effort purpose, no different from one with nothing
+    /// saved - `open_url`'s caller falls through to F41.5 step 4's
+    /// credentials dialog exactly as it would for "no saved password".
+    /// `BookmarkTogglePassword`'s own `toggle_saved_password` is the only
+    /// place a store failure here is ever shown to the user.
+    fn saved_password_for(&self, server: &ServerKey) -> Option<AuthInput> {
+        if server.user.is_empty() {
+            return None;
+        }
+        let password = self.secrets.get(server).ok().flatten()?;
+        Some(AuthInput::Password(Credentials {
+            user: server.user.clone(),
+            password,
+        }))
+    }
+
     /// Review MINOR 2: the message for a missing session (`Sessions::get`
     /// returned `None`) at a point that would otherwise just show
     /// [`not_open_message`] - that text's "open it in a panel first" is
@@ -4571,9 +4791,7 @@ impl AppState {
                     .filter(|creds| creds.user == server.user)
                     .map(|creds| AuthInput::Password(creds.clone()))
             })
-            // F41.17's saved-password store (F41.5 step 3) is T208's own
-            // task; there is nothing to add here until `remote/secrets.rs`
-            // exists.
+            .or_else(|| self.saved_password_for(&server))
             .unwrap_or(AuthInput::None);
 
         if matches!(auth, AuthInput::None) && !server.user.is_empty() {
@@ -8149,6 +8367,7 @@ fn is_bookmark_command(cmd: &Command) -> bool {
             | Command::BookmarkRemove
             | Command::BookmarkMoveUp
             | Command::BookmarkMoveDown
+            | Command::BookmarkTogglePassword
     )
 }
 

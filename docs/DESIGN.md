@@ -13267,6 +13267,7 @@ Rules:
   | `Insert` | Bookmark the panel's folder | `(Insert, None)` |
   | `Delete` | Remove the highlighted bookmark | `(Delete, None)` |
   | `Ctrl+Up` / `Ctrl+Down` | Move the highlighted bookmark up / down | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
+  | `Ctrl+P` | Save/forget the highlighted bookmark's password | `(P, Ctrl)` |
   | `Esc`, `Ctrl+D` | Close | `(Escape, None)`, `(D, Ctrl)` |
 
   **8. `Path field (click a panel's path)`** (no mapper):
@@ -18686,7 +18687,7 @@ verifier). Each one must be noted and justified in that task's report.
     edit-watch reconnect test, `tests/remote.rs`) - not caused by this diff, spun off as its own
     investigation task. `cargo build`/`cargo test` (2218+ lib tests plus every integration
     test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` all clean.
-- [ ] T208 (F41): Saved passwords in the bookmark popup (F41.17).
+- [x] T208 (F41): Saved passwords in the bookmark popup (F41.17).
   - The `SecretStore` trait with `NoSecretStore` and `MemorySecretStore`, plus the backend Q229
     decided (Windows Credential Manager: a module-private `extern "system"` Credential Manager
     block, no crate).
@@ -18705,6 +18706,53 @@ verifier). Each one must be noted and justified in that task's report.
     `cargo test`. It is a manual check with the user's permission.
   - Needs ux-reviewer APPROVE.
   Deps: T202, T206.
+  - Done: the most iteration-heavy review of the F41 tasks so far - 3 fix rounds, both because
+    of real credential-identity bugs and because fixing one sometimes narrowly missed another.
+    Round 1 found 2 BLOCKERs: `parse_target_name` split the Credential Manager target string on
+    the FIRST `@`, but a `ServerKey`'s own user can itself contain `@` (e.g. an email-style FTP
+    login), so a user like `me@example.com` round-tripped back as the wrong user/host split
+    entirely - silently breaking the "password saved" marker, Ctrl+P's toggle direction, and
+    Delete's cleanup, though F41.5 step 3 itself kept working since it never round-trips; and
+    Windows Credential Manager matches target names CASE-INSENSITIVELY while `ServerKey` compares
+    the user case-sensitively, so two real accounts differing only by case (`Bob`/`bob`) would
+    silently share one stored password - one account's Ctrl+P save/forget/Delete could overwrite
+    or remove the other's. Fixed together via a deliberate Q229 amendment (orchestrator-approved,
+    not an oversight): the user is now percent-encoded into the target name, and `list`/`get` read
+    the real user back from `CREDENTIALW::UserName` rather than ever re-parsing it out of the
+    target string (with a defense-in-depth check that a mismatch returns `Ok(None)`). Round 1 also
+    found a UI MAJOR (independently, from the ux-reviewer): the new "· password saved" marker used
+    a fixed `muted_text` regardless of row state, measuring as low as ~1.2:1 contrast on a
+    highlighted (accent-filled) row - exactly the row Ctrl+P acts on, so the one confirmation the
+    user most needs to read was nearly invisible in all 3 built-in themes; fixed to use
+    `on_accent` when highlighted, matching the row's own path text. Round 2 found the first
+    BLOCKER's fix was incomplete: the percent-encoding scheme escaped a character only when its
+    LOWERCASE form differed from itself, but Windows folds case by converting to UPPERCASE, so
+    several Unicode pairs that fold to the same uppercase character (final/regular sigma, long-s/
+    regular s, micro-sign/Greek mu) still collided - re-fixed with a pure ASCII allowlist (only
+    a-z/0-9/./_/- pass through unescaped, everything else becomes uppercase-hex `%XX`), proven
+    injective under either case-folding direction by construction rather than by enumerating pairs.
+    Also fixed in rounds 1-2: Delete's orphan cleanup silently no-opping whenever the in-memory
+    cache had drifted from the real store; a vacuous "not auto-saved again" test; a non-Windows
+    dead-code clippy failure; a hint line that wrapped mid-phrase between a Ctrl+key and its action
+    (fixed with non-breaking spaces within each clause); and a userless bookmark getting an
+    impossible "connect to sftp://@srv" message, ultimately resolved by having every path (Ctrl+P,
+    the marker, Delete's cleanup) consistently refuse a userless bookmark rather than risk any of
+    them disagreeing about whether it has a saved password. Round 3 (final) confirmed everything
+    held and found only 2 MINORs: `list()` not verifying a Credential Manager entry's `UserName`
+    actually reproduces its own target string before trusting it (a foreign/hand-edited entry
+    could otherwise show a false "password saved"), and the same userless-bookmark inconsistency
+    recurring in one more place. Independent tester pass added coverage for a userless bookmark
+    never interfering with a different, user-having bookmark on the same server; two bookmarks
+    sharing one server+user correctly sharing one toggle (pressing Ctrl+P on either one flips the
+    SAME stored password, not an independent one); a saved password used end-to-end with no dialog
+    at all, confirmed via a real subsequent listing (not just "no dialog appeared"); the marker
+    matching each bookmark's own server rather than the active panel's; and one more independently-
+    found Unicode case-folding collision pair (micro sign vs. Greek small mu) added as
+    belt-and-suspenders against the allowlist's own proof-by-construction. `cargo build`/
+    `cargo test` (2245+ lib tests plus every integration test)/`cargo clippy --all-targets -- -D
+    warnings`/`cargo fmt --check` all clean throughout. T209's entry now includes the one thing
+    that genuinely needs the real store: confirming two users differing only by case are actually
+    stored as separate Credential Manager entries.
 - [ ] T209 (F41): **Manual check against real servers - requires the user's own explicit,
   up-front permission for this session before it may be dispatched** (CLAUDE.md's narrow
   exception: nothing here can be observed any other way). Run by the user or with that
@@ -18727,7 +18775,14 @@ verifier). Each one must be noted and justified in that task's report.
       link itself is removed, never the target's contents;
     - delete a folder that contains such a symlink as a child and confirm the link is removed but
       its target is untouched.
-  Deps: T201, T204, T205, T206.
+  - T208's review found that Windows Credential Manager matches target names case-insensitively,
+    which `percent_encode_user` now defeats with a pure ASCII allowlist - proven correct by
+    argument against any case-insensitive comparison, but never checked against a live store.
+    Check specifically: save a password for `sftp://Bob@srv`, then for `sftp://bob@srv` (same
+    host, user differing only by case), and confirm both are stored as two separate Credential
+    Manager entries (visible in Control Panel's Credential Manager applet), not one overwriting
+    the other.
+  Deps: T201, T204, T205, T206, T208.
 
 ### Tasks for F42 (embedded external viewers) (T210-T215)
 

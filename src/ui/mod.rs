@@ -2342,6 +2342,7 @@ impl CommanderApp {
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Left),
                             bookmarks: &self.state.settings.bookmarks.paths,
+                            saved_password_keys: self.state.saved_password_keys(),
                             pending: self.state.pending_status(Side::Left),
                             shown_path: &left_shown,
                             path_edit: left_edit_text.map(|text| panel_view::PathEditChrome {
@@ -2382,6 +2383,7 @@ impl CommanderApp {
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Right),
                             bookmarks: &self.state.settings.bookmarks.paths,
+                            saved_password_keys: self.state.saved_password_keys(),
                             pending: self.state.pending_status(Side::Right),
                             shown_path: &right_shown,
                             path_edit: right_edit_text.map(|text| panel_view::PathEditChrome {
@@ -25006,9 +25008,13 @@ mod bookmark_menu_tests {
 
     /// [`BOOKMARK_HINT`](panel_view)/[`NO_BOOKMARKS_TEXT`](panel_view)'s own
     /// literals (`ui/panel_view.rs`'s private constants), duplicated here the
-    /// same way other test modules duplicate exact expected strings.
-    const HINT: &str =
-        "Enter: go to folder · Insert: add current folder · Delete: remove · Ctrl+Up/Down: move · Esc: close";
+    /// same way other test modules duplicate exact expected strings. F41.17
+    /// (Q230, task T208) added the `Ctrl+P` clause; ux-review round 2
+    /// (MINOR) changed every space *within* a clause to `\u{00A0}`
+    /// (non-breaking) - see `BOOKMARK_HINT`'s own doc comment - so this
+    /// copy must use the exact same characters, or `popup_texts_named`'s
+    /// exact-text match below would never find it.
+    const HINT: &str = "Enter:\u{a0}go\u{a0}to\u{a0}folder · Insert:\u{a0}add\u{a0}current\u{a0}folder · Delete:\u{a0}remove · Ctrl+Up/Down:\u{a0}move · Ctrl+P:\u{a0}save/forget\u{a0}password · Esc:\u{a0}close";
     const NO_BOOKMARKS: &str = "No bookmarks yet.";
 
     /// A `CommanderApp` with the left panel in `l_dir`, the right panel in
@@ -25832,6 +25838,248 @@ mod bookmark_menu_tests {
     #[test]
     fn buttons_mode_right_the_highlighted_entry_is_on_accent_over_accent() {
         the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Buttons, Side::Right);
+    }
+
+    /// ux-review round 2 (MAJOR): F41.17's " · password saved" marker must
+    /// stay readable on the highlighted row too - the exact row Ctrl+P
+    /// always acts on, so exactly where a user looks to confirm a save/
+    /// forget worked. The fix uses `palette.on_accent`, the same colour the
+    /// row's own path text (via `Color32::PLACEHOLDER`) already resolves to
+    /// once highlighted (`set_list_selection`'s `selection.stroke.color`,
+    /// the same pairing `the_highlighted_entry_is_on_accent_over_accent`
+    /// above already checks for the plain path text) - never the fixed
+    /// `muted_text` an earlier round used unconditionally, which measured as
+    /// low as ~1.2:1 against `accent` in some built-in themes. Rendered
+    /// through the real frame, for every built-in theme (F19), since a
+    /// fixed colour pairing like this can silently fail for just one
+    /// theme's own accent/on_accent values.
+    #[test]
+    fn the_highlighted_entrys_password_marker_reads_clearly_over_accent_in_every_built_in_theme() {
+        use crate::remote::secrets::MemorySecretStore;
+        use crate::remote::{Scheme, ServerKey};
+        use crate::theme::{contrast_ratio, Rgb, DARK, LIGHT, WARM_PAPER};
+        use std::sync::Arc;
+
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let bookmark = "sftp://bob@srv/home/bob".to_string();
+        app.state.settings.bookmarks.paths.push(bookmark.clone());
+        let key = ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "srv".to_string(),
+            host_shown: "srv".to_string(),
+            port: 22,
+        };
+        app.state.secrets = Arc::new(MemorySecretStore::new());
+        app.state
+            .secrets
+            .put(&key, "pw")
+            .expect("pre-seed a saved password");
+        app.state.refresh_saved_password_keys();
+
+        let expected_text = format!("{bookmark} · password saved");
+        let as_rgb = |c: egui::Color32| Rgb::new(c.r(), c.g(), c.b());
+
+        // One `ctx`/one popup open for the whole test: Ctrl+D (`open_popup`)
+        // is a *toggle* (F24.1), so calling it again per theme - rather than
+        // just re-settling the same, already-open popup under each theme in
+        // turn - would close it on the second iteration and reopen it on
+        // the third, leaving the Dark case silently unchecked.
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        assert!(popup_open(&app), "sanity: the popup should be open");
+
+        for (name, theme) in [
+            ("Light", &LIGHT),
+            ("Dark", &DARK),
+            ("Warm Paper", &WARM_PAPER),
+        ] {
+            app.state.settings.theme.active = name.to_string();
+            let out = settle(&ctx, &mut app, SIZE, 3);
+
+            let palette = palette::Palette::from(theme);
+            let text = popup_texts_named(&ctx, &out.shapes, Side::Left, &expected_text)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: the highlighted bookmark row with its \
+                         password marker should be painted"
+                    )
+                });
+            let sections = &text.galley.job.sections;
+            assert_eq!(
+                sections.len(),
+                2,
+                "{name}: expected the path section plus the marker section"
+            );
+            let marker_color = sections[1].format.color;
+            assert_eq!(
+                marker_color, palette.on_accent,
+                "{name}: the highlighted row's marker must be on_accent"
+            );
+
+            let ratio = contrast_ratio(as_rgb(marker_color), theme.accent);
+            assert!(
+                ratio >= 3.0,
+                "{name}: expected the marker to clear at least 3:1 against \
+                 accent while highlighted, got {ratio:.2}:1"
+            );
+        }
+    }
+
+    /// Independent acceptance test (task T208, reviewer item 6): the
+    /// marker is keyed purely per bookmark row (`bookmark_password_key`
+    /// against `AppState::saved_password_keys`), never by which server the
+    /// ACTIVE panel happens to be connected to. Opened from a panel that is
+    /// itself a live remote session to server A, the popup must still show
+    /// the marker on a DIFFERENT bookmark for server C (also saved, a
+    /// totally different scheme/host/port) and must NOT show it on a
+    /// third, unsaved bookmark for server B - ruling out both a bug that
+    /// marks every remote bookmark unconditionally and one that only ever
+    /// marks bookmarks matching the active panel's own server.
+    #[test]
+    fn the_marker_matches_each_bookmarks_own_server_not_the_active_remote_panels() {
+        use crate::remote::secrets::MemorySecretStore;
+        use crate::remote::{RemoteLoc, RemotePath, Scheme, ServerKey};
+        use std::sync::Arc;
+
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+
+        let key_a = ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "a-srv".to_string(),
+            host_shown: "a-srv".to_string(),
+            port: 22,
+        };
+        let key_c = ServerKey {
+            scheme: Scheme::Ftps,
+            user: "carol".to_string(),
+            host: "c-srv".to_string(),
+            host_shown: "c-srv".to_string(),
+            port: 21,
+        };
+        // The left panel is itself an active remote session to server A -
+        // the popup is opened "from a remote panel" exactly as the task
+        // describes, not from a plain local one.
+        app.state.left.remote = Some(RemoteLoc {
+            server: key_a.clone(),
+            path: RemotePath::root(),
+        });
+
+        let bookmark_a = "sftp://bob@a-srv/home/bob".to_string(); // saved
+        let bookmark_b = "sftp://dave@b-srv/home/dave".to_string(); // NOT saved
+        let bookmark_c = "ftps://carol@c-srv/home/carol".to_string(); // saved, unrelated server
+        app.state.settings.bookmarks.paths =
+            vec![bookmark_a.clone(), bookmark_b.clone(), bookmark_c.clone()];
+
+        app.state.secrets = Arc::new(MemorySecretStore::new());
+        app.state.secrets.put(&key_a, "pw-a").expect("pre-seed A");
+        app.state.secrets.put(&key_c, "pw-c").expect("pre-seed C");
+        app.state.refresh_saved_password_keys();
+
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        assert!(popup_open(&app), "sanity: the popup should be open");
+        let out = settle(&ctx, &mut app, SIZE, 3);
+
+        let marked_a = format!("{bookmark_a} · password saved");
+        let marked_c = format!("{bookmark_c} · password saved");
+        let marked_b = format!("{bookmark_b} · password saved");
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, Side::Left, &marked_a).is_empty(),
+            "server A's own bookmark (the active panel's own server) \
+             should show the marker"
+        );
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, Side::Left, &marked_c).is_empty(),
+            "server C's bookmark must ALSO show the marker, even though \
+             the active panel is connected to server A, not C - the \
+             marker is keyed per bookmark, not per active panel"
+        );
+        assert!(
+            popup_texts_named(&ctx, &out.shapes, Side::Left, &marked_b).is_empty(),
+            "server B's bookmark has no saved password and must show no \
+             marker, even though the popup was opened from an active \
+             remote panel"
+        );
+        // The plain, unmarked text for B must still be painted (proving
+        // the row itself rendered, just without a marker - not merely
+        // missing from the popup altogether).
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, Side::Left, &bookmark_b).is_empty(),
+            "server B's bookmark row should still be painted, just \
+             without the marker"
+        );
+    }
+
+    /// Independent acceptance test (task T208, reviewer item 3): Q230's
+    /// "two bookmarks on the same server share it" at the rendering layer -
+    /// one saved password, under one shared `ServerKey`, must show
+    /// [`PASSWORD_SAVED_MARKER`](panel_view)-equivalent text on BOTH of two
+    /// different bookmarks (different paths) that name that same
+    /// scheme/user/host/port, in the very same frame - never requiring a
+    /// save of its own for the second bookmark. (The real Ctrl+P save/
+    /// remove *mechanics* behind this - `AppState::toggle_bookmark_
+    /// password`/`remote_credentials`, both private to `app.rs` and so not
+    /// reachable from this module - are exercised end to end, dispatch and
+    /// all, by `tests/remote.rs`'s own `ctrl_p_on_either_of_two_bookmarks_
+    /// sharing_a_server_and_user_toggles_the_same_password`; this test's
+    /// own job is only to confirm the rendering side reads that one shared
+    /// cache entry for every matching row, not just the row last acted on.)
+    #[test]
+    fn two_bookmarks_sharing_a_server_and_user_both_show_the_marker_from_one_saved_password() {
+        use crate::remote::secrets::MemorySecretStore;
+        use crate::remote::{Scheme, ServerKey};
+        use std::sync::Arc;
+
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+
+        let bookmark_0 = "sftp://bob@srv/home/bob".to_string();
+        let bookmark_1 = "sftp://bob@srv/etc".to_string();
+        app.state.settings.bookmarks.paths = vec![bookmark_0.clone(), bookmark_1.clone()];
+
+        let key = ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "srv".to_string(),
+            host_shown: "srv".to_string(),
+            port: 22,
+        };
+        app.state.secrets = Arc::new(MemorySecretStore::new());
+        app.state
+            .secrets
+            .put(&key, "pw")
+            .expect("pre-seed the one shared saved password");
+        app.state.refresh_saved_password_keys();
+
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        assert!(popup_open(&app), "sanity: the popup should be open");
+        let out = settle(&ctx, &mut app, SIZE, 3);
+
+        let marked_0 = format!("{bookmark_0} · password saved");
+        let marked_1 = format!("{bookmark_1} · password saved");
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, Side::Left, &marked_0).is_empty(),
+            "bookmark 0 should show the marker"
+        );
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, Side::Left, &marked_1).is_empty(),
+            "bookmark 1 - a different bookmark sharing the same \
+             scheme/user/host/port - must show the marker too, from the \
+             very same one saved password, in this same frame"
+        );
     }
 
     fn the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text(

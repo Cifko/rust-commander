@@ -548,6 +548,11 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::ArrowUp, Ctrl), (Key::ArrowDown, Ctrl)]),
             },
             HelpRow {
+                keys: "Ctrl+P",
+                action: "Save/forget the highlighted bookmark's password",
+                chords: Keys(&[(Key::P, Ctrl)]),
+            },
+            HelpRow {
                 keys: "Esc, Ctrl+D",
                 action: "Close",
                 chords: Keys(&[(Key::Escape, NoMods), (Key::D, Ctrl)]),

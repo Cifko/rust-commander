@@ -28,12 +28,20 @@
 //! caller already written against this path), with a real `check`/`trust`
 //! that `FakeConnector::connect` now calls too, instead of its own earlier
 //! scripted stand-in.
+//!
+//! Task T208 adds F41.17/F41.18's saved-password store in
+//! `remote/secrets.rs`: the `SecretStore` trait, `NoSecretStore`/
+//! `MemorySecretStore` (tests) and the Q229 backend (Windows Credential
+//! Manager), unlike `KnownHosts` reached as `remote::secrets::SecretStore`
+//! etc. rather than re-exported here, the same way `remote::transfer`'s and
+//! `remote::worker`'s own items already are.
 
 pub mod edit;
 pub mod ftps;
 pub mod known_hosts;
 pub mod localdir;
 pub mod scp;
+pub mod secrets;
 pub mod ssh;
 pub mod transfer;
 pub mod worker;

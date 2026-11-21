@@ -130,6 +130,15 @@ pub enum Command {
     /// Ignored while no popup is open.
     BookmarkMoveUp,
     BookmarkMoveDown,
+    /// F41.17 (Q230, task T208): Ctrl+P toggles a saved password for the
+    /// highlighted remote bookmark, keyed by its scheme, user, host and
+    /// port (never the bookmark text) and using the session credentials
+    /// already authenticated for that server - never a new prompt.
+    /// `AppState::toggle_bookmark_password` sets the popup's own error line
+    /// (shared with F24.7's save-error line) to one of F41.17/F41.22's exact
+    /// texts on anything but a plain success. Ignored while no popup is
+    /// open. `ui/keys.rs::map_bookmark_menu_key` maps Ctrl+P to this.
+    BookmarkTogglePassword,
     /// F28.2: Ctrl+F3/F4/F5/F6 sort the active panel by Name/Ext/Date/Size.
     /// The key of the column the panel is already sorted by reverses the
     /// direction; the key of another column switches to that column,

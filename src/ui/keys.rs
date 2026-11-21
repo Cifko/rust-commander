@@ -386,12 +386,13 @@ fn drive_menu_letter(key: Key) -> Option<char> {
 /// shape: the popup takes every key press and every typed character, so this
 /// maps only the keys it gives a meaning to - Up/Down/Home/End move the
 /// highlight, Enter goes to the highlighted bookmark, Esc closes the popup,
-/// Insert adds and Delete removes, and Ctrl+Up/Ctrl+Down (exact Ctrl, next to
+/// Insert adds and Delete removes, Ctrl+Up/Ctrl+Down (exact Ctrl, next to
 /// Ctrl+D itself, which closes the popup like Esc, F24.1) move the
-/// highlighted entry. Unlike the drive menu, there is no letter-to-choose
-/// key, no type-to-filter (Q98), and Alt+F1/Alt+F2 are deliberately *not*
-/// mapped here (F24.3: "no drive menu" while the popup is open) - every other
-/// key, including those two, gives `None`.
+/// highlighted entry, and Ctrl+P (F41.17, Q230, task T208) toggles its saved
+/// password. Unlike the drive menu, there is no letter-to-choose key, no
+/// type-to-filter (Q98), and Alt+F1/Alt+F2 are deliberately *not* mapped here
+/// (F24.3: "no drive menu" while the popup is open) - every other key,
+/// including those two, gives `None`.
 ///
 /// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
 /// coverage test fails otherwise.
@@ -401,6 +402,7 @@ pub fn map_bookmark_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
             Key::ArrowUp => Some(Command::BookmarkMoveUp),
             Key::ArrowDown => Some(Command::BookmarkMoveDown),
             Key::D => Some(Command::BookmarkMenu),
+            Key::P => Some(Command::BookmarkTogglePassword),
             _ => None,
         };
     }
