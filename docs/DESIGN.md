@@ -15564,7 +15564,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   relies on (both the `WaitingForResize` wait and the failed-uncloak retry) is now re-issued on
   every pass of a frame, not only pass 0 - see 5.18 "Repaint-scheduling must survive a discard
   pass" for why the pass-0-only version could silently fail to ever wake the app up again.)*
-- [ ] T119 (F25): Finding 28 (discovered during T88's ux-review). Make the Windows icon provider
+- [x] T119 (F25): Finding 28 (discovered during T88's ux-review). Make the Windows icon provider
   return an image of exactly the requested `px` size - fetch the smallest Windows icon size that
   is at least `px` (Windows' small or large icon, or `SHGetImageList`'s extra-large one through
   the documented `HIMAGELIST` cast plus `ImageList_GetIcon`, no COM vtable call needed), then
@@ -15573,6 +15573,12 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   two-bucket (small/large) choice only fixes 100%+200%-class pairings; the common 100%/125%/150%
   pairings are unchanged by T88 alone. Also correct Q121's "real, visible improvement" wording to
   say which scale pairings T88 alone does and does not change.
+  - Done: already implemented and committed (`7f24677`, 2026-11-04) via `choose_icon_bucket`/
+    `box_filter_resize` in `src/icons/windows.rs`, with Q121 already corrected - this checkbox
+    was simply never ticked. Confirmed by re-reading the current code against every item in this
+    task's own scope and re-running the full suite: `cargo build`/`cargo test` (2296 lib
+    tests)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` all clean, no changes
+    needed.
 
 ### New feature requests (F34, F35)
 
