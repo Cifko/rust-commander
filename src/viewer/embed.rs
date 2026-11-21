@@ -280,8 +280,8 @@ impl ExternalAppHost for NoAppHost {
     fn release(&self, _h: EmbedHandle) {}
 }
 
-/// [`EmbedSession`]'s state (5.22). `Fallback`, `Closed` and `Failed` are
-/// final - nothing moves out of them.
+/// [`EmbedSession`]'s state (5.22). `Fallback`, `Closed`, `Cancelled` and
+/// `Failed` are final - nothing moves out of them.
 #[derive(Debug)]
 pub enum EmbedState {
     /// Before the launch starts: waiting for the UI to report (or give up
@@ -314,8 +314,18 @@ pub enum EmbedState {
     /// F42.7: the embedded application's process exited, or its window was
     /// destroyed.
     Closed,
-    /// Q235: the launch itself failed. The full F42.4-style message
-    /// [`EmbedSession::message`] shows.
+    /// Q235 (`ERROR_CANCELLED`): the user closed the "How do you want to
+    /// open this file?" prompt themselves - their own choice, not a
+    /// failure. Kept distinct from [`EmbedState::Failed`] (ux review
+    /// follow-up to T213) purely so `ui/viewer_view.rs::show_embedded_body`
+    /// can tell the two apart without string-matching the message: this one
+    /// shows in `palette.muted_text`, like every other non-error
+    /// transitional state, while `Failed`'s genuine launch error alone
+    /// shows in `palette.error_text`.
+    Cancelled(String),
+    /// Q235: the launch itself failed for a real reason (not a user
+    /// cancellation, [`EmbedState::Cancelled`]). The full F42.4-style
+    /// message [`EmbedSession::message`] shows, in `palette.error_text`.
     Failed(String),
 }
 
@@ -403,7 +413,7 @@ impl EmbedSession {
             return;
         }
         self.state = match r {
-            Err(HostError::Cancelled) => EmbedState::Failed(cancelled_message(&self.name)),
+            Err(HostError::Cancelled) => EmbedState::Cancelled(cancelled_message(&self.name)),
             Err(HostError::Launch(reason)) => {
                 EmbedState::Failed(launch_error_message(&self.name, &reason))
             }
@@ -570,9 +580,13 @@ impl EmbedSession {
         }
     }
 
-    /// The text the content area shows centred, in `muted_text` (F42.4,
-    /// F42.5, F42.7, Q235) - or `None` while `Embedded`, when the content
-    /// area shows only the application and no message at all.
+    /// The text the content area shows centred (F42.4, F42.5, F42.7, Q235) -
+    /// or `None` while `Embedded`, when the content area shows only the
+    /// application and no message at all. The UI (`ui/viewer_view.rs::
+    /// show_embedded_body`) paints this in `palette.muted_text` for every
+    /// state but `Failed` (a genuine launch error, `palette.error_text`) -
+    /// `Cancelled`'s own text is the user's own choice, not a failure, so it
+    /// stays `muted_text` too.
     pub fn message(&self) -> Option<String> {
         match &self.state {
             EmbedState::WaitingForHost { .. }
@@ -589,7 +603,7 @@ impl EmbedSession {
             EmbedState::Closed => {
                 Some(format!("The application showing {} was closed.", self.name))
             }
-            EmbedState::Failed(message) => Some(message.clone()),
+            EmbedState::Cancelled(message) | EmbedState::Failed(message) => Some(message.clone()),
         }
     }
 
@@ -603,7 +617,10 @@ impl EmbedSession {
             | EmbedState::Launching
             | EmbedState::Searching { .. } => Some(Duration::from_millis(100)),
             EmbedState::Embedded { .. } => Some(Duration::from_millis(500)),
-            EmbedState::Fallback | EmbedState::Closed | EmbedState::Failed(_) => None,
+            EmbedState::Fallback
+            | EmbedState::Closed
+            | EmbedState::Cancelled(_)
+            | EmbedState::Failed(_) => None,
         }
     }
 }
@@ -858,14 +875,19 @@ mod tests {
 
     // ---- on_launched -----------------------------------------------------
 
+    /// *Changed (ux review follow-up to T213):* moves to the dedicated
+    /// [`EmbedState::Cancelled`], not [`EmbedState::Failed`] - the user
+    /// closing the "How do you want to open this file?" prompt is their own
+    /// choice, not a failure, so the UI must not paint this in
+    /// `palette.error_text` the way a genuine `Failed` launch error is.
     #[test]
-    fn on_launched_cancelled_moves_to_failed_with_the_cancelled_message() {
+    fn on_launched_cancelled_moves_to_cancelled_with_the_cancelled_message() {
         let base = Instant::now();
         let mut session = sample_session(base);
         session.set_host_window(Some(HostWindow(7)), base);
         let host = FakeAppHost::new();
         session.on_launched(Err(HostError::Cancelled), &host, base);
-        assert!(matches!(session.state, EmbedState::Failed(_)));
+        assert!(matches!(session.state, EmbedState::Cancelled(_)));
         assert_eq!(
             session.message(),
             Some("No application was chosen to open photo.jpg.".to_string())
@@ -1352,9 +1374,31 @@ mod tests {
         assert_eq!(closed.needs_repaint_after(), None);
 
         let host5 = FakeAppHost::new();
+        let mut cancelled = sample_session(base);
+        cancelled.set_host_window(Some(HostWindow(7)), base);
+        cancelled.on_launched(Err(HostError::Cancelled), &host5, base);
+        assert!(matches!(cancelled.state, EmbedState::Cancelled(_)));
+        assert_eq!(
+            cancelled.message(),
+            Some("No application was chosen to open photo.jpg.".to_string())
+        );
+        assert_eq!(cancelled.needs_repaint_after(), None);
+
+        let host6 = FakeAppHost::new();
         let mut failed = sample_session(base);
         failed.set_host_window(Some(HostWindow(7)), base);
-        failed.on_launched(Err(HostError::Cancelled), &host5, base);
+        failed.on_launched(
+            Err(HostError::Launch("Access is denied.".to_string())),
+            &host6,
+            base,
+        );
+        assert!(matches!(failed.state, EmbedState::Failed(_)));
+        assert_eq!(
+            failed.message(),
+            Some(
+                "Cannot open photo.jpg with its default application: Access is denied.".to_string()
+            )
+        );
         assert_eq!(failed.needs_repaint_after(), None);
     }
 

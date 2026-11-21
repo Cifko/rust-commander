@@ -82,6 +82,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -90,6 +91,7 @@ use crate::format::format_size;
 use crate::ui::keys::{consume_key_help_key, map_viewer_key};
 use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
+use crate::viewer::embed::{EmbedSession, EmbedState, ExternalAppHost, HostWindow, PhysRect};
 use crate::viewer::{
     hex, text, ViewMode, Viewer, ViewerAction, LAST_CHUNK_SENTINEL, LAST_ROW_SENTINEL,
 };
@@ -388,6 +390,12 @@ pub(crate) fn install_viewer_fonts(
 /// Called unconditionally, every frame, from `ui/mod.rs::CommanderApp::frame`,
 /// right after `queue_view::show_window`.
 pub fn show_windows(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut ThemeSync) {
+    // F42 (T213, 5.22 "poll_embeds"): drains the background launch-thread
+    // channel and runs one non-blocking `EmbedSession::poll` pass for every
+    // embedded viewer, once per frame - independently of any open dialog or
+    // `poll_net` (that doc comment's own reasoning): an embedded viewer's own
+    // progress has nothing to do with panel navigation.
+    state.poll_embeds(Instant::now());
     // Snapshotted up front: `show_one` below may remove the very `Viewer`
     // this loop is iterating over (closing one viewer this frame must never
     // skip or misindex another still-open one that comes after it).
@@ -556,7 +564,7 @@ fn show_one(
     let title = viewer_title(&viewer.shown_path);
     let viewport_id = egui::ViewportId::from_hash_of(("viewer_window", id));
     let builder = egui::ViewportBuilder::default()
-        .with_title(title)
+        .with_title(title.clone())
         .with_inner_size([900.0, 640.0])
         .with_min_inner_size(VIEWER_MIN_INNER_SIZE);
 
@@ -565,6 +573,35 @@ fn show_one(
 
         let built_with = theme_sync.begin_pass(&child_ctx, &state.current_theme());
         let palette = Palette::from(&built_with);
+        let pixels_per_point = child_ctx.pixels_per_point();
+
+        // F42 (T213, Q236 "The UI"): host-window discovery, run before
+        // anything else this pass touches - in particular, strictly before
+        // `embed_host_window` could ever spawn the background launch
+        // thread, so the external application can never take the
+        // foreground first (Q236's own closing rule). A no-op (`None`) once
+        // the session has left `EmbedState::WaitingForHost`, so this costs
+        // nothing on every later frame. See `discover_embed_host_window`'s
+        // own doc comment for the exact three-way rule.
+        let now = Instant::now();
+        let host_report: Option<Option<HostWindow>> = state
+            .viewers
+            .iter()
+            .find(|viewer| viewer.id == id)
+            .and_then(|viewer| viewer.embed.as_ref())
+            .and_then(|embed| {
+                discover_embed_host_window(
+                    class,
+                    &child_ctx,
+                    &title,
+                    state.app_host.as_ref(),
+                    embed,
+                    now,
+                )
+            });
+        if let Some(w) = host_report {
+            state.embed_host_window(id, w, now);
+        }
 
         // F44.2 (T220): plain F1 opens (or focuses) the Keyboard shortcuts
         // window, checked and consumed before `viewer_key_actions`/
@@ -573,9 +610,8 @@ fn show_one(
         // through `Command::ShowKeyHelp`'s normal dispatch, so a modal
         // dialog open in the main window does not block it; nothing about
         // this viewer (its mode, its position) is read or changed either
-        // way. Would equally cover an embedded viewer that has given the
-        // keyboard back (F42.6), but that mode does not exist yet (F42,
-        // T212/T213 are not implemented).
+        // way. Equally covers an embedded viewer that has given the
+        // keyboard back (F42.6), since this runs regardless of `embed`.
         if consume_key_help_key(&child_ctx) {
             state.open_key_help();
         }
@@ -598,18 +634,44 @@ fn show_one(
             viewer.focus_pending = false;
         }
 
+        // F42.6 (T213): with an embedded viewer (`embed` is `Some`,
+        // regardless of its own state), only `Close` is applied - F2 (no
+        // Text/Hex here, Q241) and the movement keys (F36.5) do nothing,
+        // though the key event itself is still consumed by `viewer_key_
+        // actions` exactly as in F36 mode (so nothing else reacts to it
+        // either). The mouse wheel is skipped entirely: once actually
+        // `Embedded` it is a real window there and the wheel must reach the
+        // application, not the viewer; before that there is nothing of
+        // `Viewer`'s own (Text/Hex) to scroll anyway.
+        let embedded = viewer.embed.is_some();
         let mut key_requests_close = false;
         for action in viewer_key_actions(&child_ctx) {
             if action == ViewerAction::Close {
                 key_requests_close = true;
                 break;
             }
-            viewer.apply(action);
+            if !embedded {
+                viewer.apply(action);
+            }
         }
 
         // F36.5's mouse wheel (T132) - see `apply_viewer_wheel`'s own doc
         // comment for the per-unit rule and the pass-0 guard.
-        apply_viewer_wheel(&child_ctx, ui, viewer);
+        if !embedded {
+            apply_viewer_wheel(&child_ctx, ui, viewer);
+        }
+
+        // F42 (T213, 5.22 "Repaint"): keeps searching/aliveness running on
+        // their own, with no input - `None` once the session has reached a
+        // final state (`Fallback`/`Closed`/`Failed`), so this costs nothing
+        // then.
+        if let Some(delay) = viewer
+            .embed
+            .as_ref()
+            .and_then(EmbedSession::needs_repaint_after)
+        {
+            child_ctx.request_repaint_after(delay);
+        }
 
         // See `settings_view::show_window`'s doc comment for exactly why
         // this is only read on `Immediate`/`Deferred`, never on the
@@ -624,10 +686,28 @@ fn show_one(
 
         if class == egui::ViewportClass::EmbeddedWindow {
             show_status_bar(ui, id, viewer, &palette);
-            show_body(ui, viewer, &palette);
+            match viewer.embed.as_mut() {
+                Some(embed) => show_embedded_body(
+                    ui,
+                    embed,
+                    state.app_host.as_ref(),
+                    &palette,
+                    pixels_per_point,
+                ),
+                None => show_body(ui, viewer, &palette),
+            }
         } else {
             show_status_bar(ui, id, viewer, &palette);
-            egui::CentralPanel::default().show(ui, |ui| show_body(ui, viewer, &palette));
+            egui::CentralPanel::default().show(ui, |ui| match viewer.embed.as_mut() {
+                Some(embed) => show_embedded_body(
+                    ui,
+                    embed,
+                    state.app_host.as_ref(),
+                    &palette,
+                    pixels_per_point,
+                ),
+                None => show_body(ui, viewer, &palette),
+            });
         }
 
         // Only while the window is still open - see `settings_view::
@@ -640,6 +720,143 @@ fn show_one(
 
         should_close
     })
+}
+
+/// Q236 ("Finding the viewer's own native window"), run every frame while
+/// [`EmbedState::WaitingForHost`] (a no-op, `None`, in every later state -
+/// the session has already left `WaitingForHost` by then, so there is
+/// nothing left to discover): the three-way rule -
+/// 1. `class == EmbeddedWindow` (F36's own fallback, no real OS window at
+///    all) reports `None` at once - there is no host window to find;
+/// 2. otherwise, on every frame this viewport's own input reports `focused
+///    == Some(true)` (it asks for focus when it opens, F36.4, and keeps
+///    being asked on every later focused frame too, not just the first -
+///    `own_foreground_window` is cheap, and the 100 ms repaint while
+///    `WaitingForHost` keeps [`crate::viewer::embed::HOST_WINDOW_TIMEOUT`]
+///    on schedule), asks `host.own_foreground_window(title)`. Accepted and
+///    returned only when the host itself confirms it is this process's own
+///    window titled `title` (that filtering is the host's own job, not this
+///    function's) - a rejection (`None`, a real case: focus moved again
+///    before this frame, or a title mismatch) is *not* forwarded as a final
+///    answer; it just means try again next frame, exactly as "not decided
+///    yet" below;
+/// 3. once [`EmbedSession::host_window_wait_expired`] is `true` (`now` is
+///    [`crate::viewer::embed::HOST_WINDOW_TIMEOUT`] or more past the
+///    session's own `since`), falls back to `host.own_windows_titled(title)`,
+///    accepted only when there is exactly one - reached both when the
+///    viewport was simply never focused in time, and when it was focused
+///    but `own_foreground_window` kept rejecting every report.
+///
+/// Returns `None` ("not decided yet, ask again next frame") until one of
+/// these three actually fires, at which point it returns `Some(report)` -
+/// `report` itself may be `None` (no window), which the caller still must
+/// forward to [`crate::app::AppState::embed_host_window`] exactly like a
+/// `Some`, since that is 5.22's own "no window at all" signal that starts
+/// the launch anyway, bound straight for [`EmbedState::Fallback`].
+fn discover_embed_host_window(
+    class: egui::ViewportClass,
+    child_ctx: &egui::Context,
+    title: &str,
+    host: &dyn ExternalAppHost,
+    embed: &EmbedSession,
+    now: Instant,
+) -> Option<Option<HostWindow>> {
+    if !matches!(embed.state, EmbedState::WaitingForHost { .. }) {
+        return None;
+    }
+    if class == egui::ViewportClass::EmbeddedWindow {
+        return Some(None);
+    }
+    if child_ctx.input(|i| i.viewport().focused) == Some(true) {
+        if let Some(w) = host.own_foreground_window(title) {
+            return Some(Some(w));
+        }
+    }
+    if embed.host_window_wait_expired(now) {
+        let windows = host.own_windows_titled(title);
+        return Some(if windows.len() == 1 {
+            Some(windows[0])
+        } else {
+            None
+        });
+    }
+    None
+}
+
+/// F42.4 (T213): converts `content_rect` - this viewport's own client
+/// coordinates, in points, exactly the rect [`split_content_and_scrollbar`]
+/// would call `full_rect` - into the physical-pixel [`PhysRect`]
+/// [`EmbedSession::track`] expects: each of origin and size multiplied by
+/// `pixels_per_point` and rounded independently to the nearest physical
+/// pixel (F42.4: "in physical pixels for the window's own scale").
+fn embedded_phys_rect(content_rect: egui::Rect, pixels_per_point: f32) -> PhysRect {
+    PhysRect {
+        x: (content_rect.min.x * pixels_per_point).round() as i32,
+        y: (content_rect.min.y * pixels_per_point).round() as i32,
+        w: (content_rect.width() * pixels_per_point).round() as i32,
+        h: (content_rect.height() * pixels_per_point).round() as i32,
+    }
+}
+
+/// F42 (T213): [`show_body`]'s embedded-mode replacement, used instead of
+/// it whenever `viewer.embed` is `Some` (either nesting - `EmbeddedWindow`'s
+/// raw `Ui`, or `Immediate`/`Deferred`'s own `CentralPanel` child - gives
+/// this the full content area, exactly as `show_body` already gets it, per
+/// 5.22: "The `CentralPanel`'s content rect is computed exactly as
+/// `split_content_and_scrollbar` would compute the content area, but
+/// without the scroll bar").
+///
+/// - While [`EmbedState::Embedded`], paints nothing at all here (the real
+///   child window, moved into place by [`EmbedSession::track`] below,
+///   covers it) and calls `track` with this frame's own content rect
+///   ([`embedded_phys_rect`]) - a no-op call outside an actual size change
+///   (`EmbedSession::track`'s own rule), so this never calls `host.place`
+///   more than once per *actual* resize no matter how many frames repaint
+///   with the same size.
+/// - Otherwise shows [`EmbedSession::message`] centred: `palette.
+///   error_text` for [`EmbedState::Failed`] (a genuine launch error),
+///   `palette.muted_text` for every other state (F42.4/F42.5/F42.7's own
+///   starting/fallback/closed texts, and [`EmbedState::Cancelled`] - the
+///   user's own choice, not a failure).
+///
+/// *Changed (ux review follow-up to T213):* this used to be a plain
+/// `ui.centered_and_justified`, mirroring [`show_hex_content`]'s own "not
+/// built yet" message - but that layout's `cross_justify: true` makes
+/// `egui::Label` stretch word/letter spacing across every line but the
+/// last whenever the message wraps (visible, and ugly, for real messages:
+/// `Fallback`'s own text already wraps below about 485pt of width, just
+/// above this viewer's own 480pt minimum). Centring alone needs only
+/// `cross_align: Center`, so this builds the same layout with `with_cross_
+/// justify(false)` instead, keeping every line's own left/right gap equal
+/// without stretching its glyphs.
+fn show_embedded_body(
+    ui: &mut egui::Ui,
+    embed: &mut EmbedSession,
+    host: &dyn ExternalAppHost,
+    palette: &Palette,
+    pixels_per_point: f32,
+) {
+    let content_rect = ui.available_rect_before_wrap();
+    if matches!(embed.state, EmbedState::Embedded { .. }) {
+        embed.track(host, embedded_phys_rect(content_rect, pixels_per_point));
+        return;
+    }
+    let Some(message) = embed.message() else {
+        // Unreachable today - `message()` only returns `None` while
+        // `Embedded`, already handled above - but a safe no-op if that ever
+        // changes.
+        return;
+    };
+    let color = if matches!(embed.state, EmbedState::Failed(_)) {
+        palette.error_text
+    } else {
+        palette.muted_text
+    };
+    let layout =
+        egui::Layout::centered_and_justified(egui::Direction::TopDown).with_cross_justify(false);
+    ui.scope_builder(egui::UiBuilder::new().layout(layout), |ui| {
+        ui.colored_label(color, message);
+    });
 }
 
 /// Reads this viewport's own input for every [`ViewerAction`] that
@@ -775,11 +992,26 @@ fn apply_wheel_steps(viewer: &mut Viewer, steps: i64, up: ViewerAction, down: Vi
 /// hints - so it no longer depends on the `%` label's width at all. The
 /// `%` label itself no longer needs the padding, since nothing downstream
 /// reads its width anymore; it's now plain `{}%`.
+///
+/// *Changed by F42 (T213):* while `viewer.embed` is `Some`, this shows
+/// `Embedded`, then `<size> bytes`, then the right-aligned hint `Esc: close`,
+/// 5.22's own layout, "without `%`", for every embedded sub-state alike
+/// (starting, embedded, fallback, closed or failed): the label names the
+/// viewer's *mode*, not `EmbedSession::state`, exactly as "Text"/"Hex" below
+/// already do not change across every ordinary F36 state either.
 // `egui::Panel::bottom` is this egui version's bottom-docked panel (the
 // renamed `TopBottomPanel::bottom` of earlier egui versions).
 fn show_status_bar(ui: &mut egui::Ui, id: u64, viewer: &Viewer, palette: &Palette) {
     egui::Panel::bottom(egui::Id::new(("viewer_status_bar", id))).show(ui, |ui| {
         ui.horizontal(|ui| {
+            if viewer.embed.is_some() {
+                ui.label("Embedded");
+                ui.label(format!("{} bytes", format_size(viewer.source.len())));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(palette.muted_text, "Esc: close");
+                });
+                return;
+            }
             ui.label(match viewer.mode {
                 ViewMode::Text => "Text",
                 ViewMode::Hex => "Hex",
@@ -2566,10 +2798,16 @@ fn show_text_scrollbar(
 mod tests {
     use super::*;
     use crate::panel::PanelState;
+    use crate::viewer::embed::{
+        EmbedHandle, ForeignWindow, HostError, LaunchedApp, EMBED_ALIVE_POLL_INTERVAL,
+        HOST_WINDOW_TIMEOUT,
+    };
     use std::cell::RefCell;
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     fn state_with_no_viewers() -> AppState {
         let dir = std::env::temp_dir();
@@ -11544,5 +11782,932 @@ mod tests {
              back by exactly 3 display lines, not lose any of them"
         );
         assert_eq!(state.viewers[0].text_row_offset, 0);
+    }
+
+    // ---- F42 (T213): embedded-mode viewer UI ---------------------------
+
+    /// F42 (T213): a minimal `ExternalAppHost` fake (5.22 "Test seam") for
+    /// this module's own UI-level tests - distinct from `viewer::embed`'s
+    /// own `#[cfg(test)]` fake and `app.rs`'s T212 one (each test module
+    /// keeps its own, per that section's own convention). Tailored to what
+    /// *this* module's tests actually need: host-window discovery
+    /// (`own_foreground_window`/`own_windows_titled`), a fast,
+    /// always-succeeding `launch`, and a typed log of every `place`/
+    /// `release` call (not just a formatted string, unlike the other two
+    /// fakes) so the pixel-rect tests below can compare `PhysRect`s
+    /// directly.
+    struct FakeAppHost {
+        own_foreground: Mutex<Option<HostWindow>>,
+        own_titled: Mutex<Vec<HostWindow>>,
+        launch_pid: Mutex<Option<u32>>,
+        find_window: Mutex<Option<ForeignWindow>>,
+        exited: Mutex<bool>,
+        alive: Mutex<bool>,
+        place_calls: Mutex<Vec<PhysRect>>,
+        release_calls: Mutex<Vec<ForeignWindow>>,
+    }
+
+    impl FakeAppHost {
+        fn new() -> Self {
+            Self {
+                own_foreground: Mutex::new(None),
+                own_titled: Mutex::new(Vec::new()),
+                launch_pid: Mutex::new(Some(1)),
+                find_window: Mutex::new(None),
+                exited: Mutex::new(false),
+                alive: Mutex::new(true),
+                place_calls: Mutex::new(Vec::new()),
+                release_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_own_foreground(&self, w: Option<HostWindow>) {
+            *self.own_foreground.lock().unwrap() = w;
+        }
+
+        fn set_own_titled(&self, ws: Vec<HostWindow>) {
+            *self.own_titled.lock().unwrap() = ws;
+        }
+
+        fn set_find_window(&self, w: Option<ForeignWindow>) {
+            *self.find_window.lock().unwrap() = w;
+        }
+
+        fn set_alive(&self, v: bool) {
+            *self.alive.lock().unwrap() = v;
+        }
+
+        fn place_calls(&self) -> Vec<PhysRect> {
+            self.place_calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ExternalAppHost for FakeAppHost {
+        fn supported(&self) -> bool {
+            true
+        }
+
+        fn launch(&self, _file: &Path, _cwd: &Path) -> Result<LaunchedApp, HostError> {
+            Ok(LaunchedApp::new(*self.launch_pid.lock().unwrap()))
+        }
+
+        fn handler_is_packaged(&self, _file: &Path) -> bool {
+            false
+        }
+
+        fn own_foreground_window(&self, _title: &str) -> Option<HostWindow> {
+            *self.own_foreground.lock().unwrap()
+        }
+
+        fn own_windows_titled(&self, _title: &str) -> Vec<HostWindow> {
+            self.own_titled.lock().unwrap().clone()
+        }
+
+        fn find_window(&self, _app: &LaunchedApp) -> Option<ForeignWindow> {
+            *self.find_window.lock().unwrap()
+        }
+
+        fn has_exited(&self, _app: &LaunchedApp) -> bool {
+            *self.exited.lock().unwrap()
+        }
+
+        fn embed(
+            &self,
+            child: ForeignWindow,
+            _parent: HostWindow,
+        ) -> Result<EmbedHandle, HostError> {
+            Ok(EmbedHandle::new(child))
+        }
+
+        fn place(&self, _h: &EmbedHandle, rect: PhysRect) {
+            self.place_calls.lock().unwrap().push(rect);
+        }
+
+        fn is_alive(&self, _h: &EmbedHandle, _app: &LaunchedApp) -> bool {
+            *self.alive.lock().unwrap()
+        }
+
+        fn release(&self, h: EmbedHandle) {
+            self.release_calls.lock().unwrap().push(h.window);
+        }
+    }
+
+    /// A fresh session, already past `WaitingForHost` (`Launching`) - every
+    /// test below that wants a "starting" session builds it this way,
+    /// never a bare `EmbedSession::new(..)`, so that rendering it through
+    /// the default `EmbeddedWindow` fallback does not also trip `show_one`'s
+    /// own host-window discovery (which only acts while `WaitingForHost`)
+    /// and silently advance the very state the test means to hold still.
+    fn launching_session(now: Instant) -> EmbedSession {
+        let mut session = EmbedSession::new(
+            PathBuf::from(r"D:\x\photo.jpg"),
+            "photo.jpg".to_string(),
+            now,
+        );
+        session.set_host_window(Some(HostWindow(1)), now);
+        session
+    }
+
+    /// A session already `Embedded`, driven through `EmbedSession`'s own
+    /// public API (never a literal `EmbedState` construction - this
+    /// project's convention, `tests/app.rs`'s own T212 tests).
+    fn embedded_session(host: &FakeAppHost, now: Instant) -> EmbedSession {
+        let mut session = launching_session(now);
+        session.on_launched(Ok(LaunchedApp::new(Some(123))), host, now);
+        host.set_find_window(Some(ForeignWindow(1)));
+        session.poll(host, now);
+        assert!(
+            matches!(session.state, EmbedState::Embedded { .. }),
+            "sanity: this fixture must actually reach Embedded"
+        );
+        session
+    }
+
+    /// A session already `Fallback` (F42.5): `on_launched` with `pid:
+    /// None`, short-circuited straight to `Fallback` regardless of the
+    /// host.
+    fn fallback_session(now: Instant) -> EmbedSession {
+        let host = FakeAppHost::new();
+        let mut session = launching_session(now);
+        session.on_launched(Ok(LaunchedApp::new(None)), &host, now);
+        assert!(matches!(session.state, EmbedState::Fallback));
+        session
+    }
+
+    /// A session already `Closed` (F42.7): `Embedded`, then `!is_alive`.
+    fn closed_session(now: Instant) -> EmbedSession {
+        let host = FakeAppHost::new();
+        let mut session = embedded_session(&host, now);
+        host.set_alive(false);
+        session.poll(&host, now + EMBED_ALIVE_POLL_INTERVAL);
+        assert!(matches!(session.state, EmbedState::Closed));
+        session
+    }
+
+    /// A session already `Failed` (Q235's launch-error text).
+    fn failed_session(now: Instant) -> EmbedSession {
+        let host = FakeAppHost::new();
+        let mut session = launching_session(now);
+        session.on_launched(Err(HostError::Launch("boom".to_string())), &host, now);
+        assert!(matches!(session.state, EmbedState::Failed(_)));
+        session
+    }
+
+    /// A session already `Cancelled` (Q235's `ERROR_CANCELLED` text) - the
+    /// user's own choice, not a failure, so the UI must not paint this in
+    /// `palette.error_text` the way [`failed_session`]'s genuine launch
+    /// error is (ux review follow-up to T213).
+    fn cancelled_session(now: Instant) -> EmbedSession {
+        let host = FakeAppHost::new();
+        let mut session = launching_session(now);
+        session.on_launched(Err(HostError::Cancelled), &host, now);
+        assert!(matches!(session.state, EmbedState::Cancelled(_)));
+        session
+    }
+
+    /// Spins `state.poll_embeds` (real wall-clock `Instant`s, since a real
+    /// background thread is what `AppState::embed_host_window` actually
+    /// spawns, mirroring `tests/app.rs`'s own `wait_until_embed_left_
+    /// launching`) until viewer `id`'s own `embed` session is no longer
+    /// `Launching`.
+    fn wait_until_embed_left_launching(state: &mut AppState, id: u64, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            state.poll_embeds(Instant::now());
+            let launching = matches!(
+                state
+                    .viewers
+                    .iter()
+                    .find(|v| v.id == id)
+                    .and_then(|v| v.embed.as_ref())
+                    .map(|e| &e.state),
+                Some(EmbedState::Launching)
+            );
+            if !launching {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for viewer {id}'s embed session to leave Launching"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Calls [`discover_embed_host_window`] directly against a fresh
+    /// `egui::Context`, whose own input drives `child_ctx.input(|i|
+    /// i.viewport().focused)` - independent of the full host-window-
+    /// discovery-through-`show_one` pipeline the `place_example_...`/
+    /// `embedded_window_class_...` tests already exercise end to end. The
+    /// title does not matter to any of these tests (the host, not this
+    /// function, is what would filter on it), so it is fixed.
+    fn discover(
+        class: egui::ViewportClass,
+        focused: Option<bool>,
+        host: &dyn ExternalAppHost,
+        embed: &EmbedSession,
+        now: Instant,
+    ) -> Option<Option<HostWindow>> {
+        let ctx = egui::Context::default();
+        let mut input = windowed_input();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                focused,
+                ..Default::default()
+            },
+        );
+        let mut result = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            result = discover_embed_host_window(class, ui.ctx(), "a.txt", host, embed, now);
+        });
+        out.textures_delta.clear();
+        result
+    }
+
+    /// Q236 (T213): once a session has left `WaitingForHost`, there is
+    /// nothing left to discover - always `None`, regardless of focus,
+    /// class or the host's own answers.
+    #[test]
+    fn discover_embed_host_window_outside_waiting_for_host_is_always_none() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        host.set_own_foreground(Some(HostWindow(1)));
+        host.set_own_titled(vec![HostWindow(1)]);
+        let session = launching_session(now); // already past WaitingForHost
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(true),
+                &host,
+                &session,
+                now + Duration::from_secs(10),
+            ),
+            None
+        );
+    }
+
+    /// Q236 rule 1: `class == EmbeddedWindow` reports "no host window" at
+    /// once, before ever consulting the host.
+    #[test]
+    fn discover_embed_host_window_embedded_window_class_reports_none_at_once() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::EmbeddedWindow,
+                Some(true),
+                &host,
+                &session,
+                now
+            ),
+            Some(None)
+        );
+    }
+
+    /// Q236 rule 2: focused and accepted reports it at once, before the
+    /// 2-second wait would otherwise expire.
+    #[test]
+    fn discover_embed_host_window_focused_and_accepted_reports_it_at_once() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        host.set_own_foreground(Some(HostWindow(7)));
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(true),
+                &host,
+                &session,
+                now
+            ),
+            Some(Some(HostWindow(7)))
+        );
+    }
+
+    /// Before the 2-second wait expires, with no focus event yet, keeps
+    /// waiting - even though the host would happily answer if asked.
+    #[test]
+    fn discover_embed_host_window_not_focused_before_expiry_keeps_waiting() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        host.set_own_foreground(Some(HostWindow(7)));
+        host.set_own_titled(vec![HostWindow(7)]);
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        let still_early = now + Duration::from_millis(500);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                None,
+                &host,
+                &session,
+                still_early
+            ),
+            None
+        );
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(false),
+                &host,
+                &session,
+                still_early
+            ),
+            None
+        );
+    }
+
+    /// Code review MAJOR fix: a *rejected* foreground-window report
+    /// (focus moved again before this frame, or a title mismatch - the
+    /// host's own filtering, this function never second-guesses it)
+    /// before the 2-second wait expires must not be forwarded as a final
+    /// answer - it must keep waiting for either a later, accepted report
+    /// or the timeout, not fall straight to `Fallback` the way reporting
+    /// it as `Some(None)` would.
+    #[test]
+    fn discover_embed_host_window_focused_but_rejected_before_expiry_keeps_waiting() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        host.set_own_foreground(None); // rejected: wrong title, or focus already moved on
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(true),
+                &host,
+                &session,
+                now + Duration::from_millis(500),
+            ),
+            None,
+            "a rejected foreground-window report must not end discovery early"
+        );
+    }
+
+    /// Q236 rule 3: once the wait has expired, exactly one titled window is
+    /// accepted.
+    #[test]
+    fn discover_embed_host_window_after_expiry_with_exactly_one_titled_window() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        host.set_own_titled(vec![HostWindow(9)]);
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(false),
+                &host,
+                &session,
+                now + HOST_WINDOW_TIMEOUT,
+            ),
+            Some(Some(HostWindow(9)))
+        );
+    }
+
+    /// Q236 rule 3's own "none or several" complement: zero or two titled
+    /// windows after the wait expires both give up (`Some(None)`).
+    #[test]
+    fn discover_embed_host_window_after_expiry_with_zero_or_two_titled_windows_gives_up() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(false),
+                &host,
+                &session,
+                now + HOST_WINDOW_TIMEOUT,
+            ),
+            Some(None),
+            "zero titled windows must give up, not wait forever"
+        );
+
+        host.set_own_titled(vec![HostWindow(1), HostWindow(2)]);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(false),
+                &host,
+                &session,
+                now + HOST_WINDOW_TIMEOUT,
+            ),
+            Some(None),
+            "two titled windows (two viewers on the same file, F42.5) must \
+             give up too, not guess which one"
+        );
+    }
+
+    /// The MAJOR fix's other half: once the wait has *already* expired, a
+    /// frame that still reports `focused == Some(true)` but whose
+    /// foreground report keeps being rejected must still fall through to
+    /// the exactly-one `own_windows_titled` rule, not get stuck forever on
+    /// the focused branch.
+    #[test]
+    fn discover_embed_host_window_focused_but_rejected_after_expiry_falls_back_to_titled() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        host.set_own_foreground(None);
+        host.set_own_titled(vec![HostWindow(9)]);
+        let session = EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+        assert_eq!(
+            discover(
+                egui::ViewportClass::Immediate,
+                Some(true),
+                &host,
+                &session,
+                now + HOST_WINDOW_TIMEOUT,
+            ),
+            Some(Some(HostWindow(9)))
+        );
+    }
+
+    /// F42.4/F42.5/F42.7/Q235 (T213; `Cancelled` added by the ux review
+    /// follow-up): the starting, fallback, closed, cancelled and failed
+    /// messages each render centred, in the right colour - `palette.
+    /// error_text` for `Failed` (a genuine launch error) only, `palette.
+    /// muted_text` for every other one, `Cancelled` (the user's own choice)
+    /// included. Rendered past the `EmbeddedWindow` fallback's own fade-in
+    /// ([`render_past_fade_in`]'s own doc comment - a painted colour,
+    /// unlike plain text, is only exact once the fade completes).
+    #[test]
+    fn embedded_messages_render_in_the_right_colours() {
+        let now = Instant::now();
+        // `is_error` selects `palette.error_text` (only `Failed`) vs
+        // `palette.muted_text` (every other case) - the actual `Palette` is
+        // built below from each case's own fresh `state.current_theme()`,
+        // not hard-coded, since `AppState::new`'s own default theme is not
+        // this test's concern.
+        let cases: Vec<(EmbedSession, bool)> = vec![
+            (launching_session(now), false),
+            (fallback_session(now), false),
+            (closed_session(now), false),
+            (cancelled_session(now), false),
+            (failed_session(now), true),
+        ];
+
+        for (session, is_error) in cases {
+            let mut state = state_with_no_viewers();
+            let mut viewer = viewer_over(1, b"hello");
+            let expected_text = session.message().expect("every case here has a message");
+            viewer.embed = Some(session);
+            state.viewers.push(viewer);
+            let ctx = egui::Context::default();
+            let mut theme_sync = ThemeSync::new();
+            let palette = Palette::from(&state.current_theme());
+            let expected_color = if is_error {
+                palette.error_text
+            } else {
+                palette.muted_text
+            };
+
+            let out = render_past_fade_in(&ctx, &mut state, &mut theme_sync);
+            let painted = collect_colored_texts(&out.shapes);
+            let (_, color) = painted
+                .iter()
+                .find(|(text, _)| *text == expected_text)
+                .unwrap_or_else(|| {
+                    panic!("expected message {expected_text:?} not painted, got {painted:?}")
+                });
+            assert_eq!(
+                *color, expected_color,
+                "message {expected_text:?} painted in the wrong colour"
+            );
+        }
+    }
+
+    /// Q236/F42.5 (T213): `class == EmbeddedWindow` (F36's own fallback, no
+    /// real OS window to find at all) reports "no host window" at once,
+    /// which starts the launch anyway and - since there is nothing to
+    /// embed into - resolves straight to `Fallback` once the background
+    /// launch thread's result arrives.
+    #[test]
+    fn embedded_window_class_falls_back_with_no_host_window() {
+        let mut state = state_with_no_viewers();
+        let mut viewer = viewer_over(1, b"hello");
+        let now = Instant::now();
+        viewer.embed = Some(EmbedSession::new(
+            PathBuf::from(r"D:\x\photo.jpg"),
+            "photo.jpg".to_string(),
+            now,
+        ));
+        state.viewers.push(viewer);
+        let host = Arc::new(FakeAppHost::new());
+        state.app_host = host.clone();
+        // Default `egui::Context`: every immediate viewport renders through
+        // the `EmbeddedWindow` fallback (no custom renderer/`set_embed_
+        // viewports` installed).
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        wait_until_embed_left_launching(&mut state, 1, Duration::from_secs(5));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            state.poll_embeds(Instant::now());
+            if matches!(
+                state.viewers[0].embed.as_ref().unwrap().state,
+                EmbedState::Fallback
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for Fallback");
+            std::thread::yield_now();
+        }
+
+        let expected = state.viewers[0].embed.as_ref().unwrap().message().unwrap();
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(
+            texts.contains(&expected),
+            "expected the fallback message {expected:?}, got {texts:?}"
+        );
+    }
+
+    /// F42.6 (T213): with an embedded viewer, F2 and PageDown are consumed
+    /// but do nothing (no Text/Hex, no movement), while Esc still closes
+    /// the viewer exactly as in F36 mode.
+    #[test]
+    fn embedded_viewer_filters_f2_and_pagedown_but_esc_still_closes() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        let mut state = state_with_no_viewers();
+        let mut viewer = viewer_over(1, b"line one\nline two\nline three\n");
+        viewer.embed = Some(embedded_session(&host, now));
+        let original_mode = viewer.mode;
+        let original_top = viewer.top;
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers.len(),
+            1,
+            "F2/PageDown must not close an embedded viewer"
+        );
+        assert_eq!(
+            state.viewers[0].mode, original_mode,
+            "F42.6: F2 must do nothing in embedded mode"
+        );
+        assert_eq!(
+            state.viewers[0].top, original_top,
+            "F42.6: the movement keys must do nothing in embedded mode"
+        );
+
+        let mut esc_input = windowed_input();
+        esc_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, esc_input);
+        assert!(
+            state.viewers.is_empty(),
+            "F42.6/F42.8: Esc must still close an embedded viewer"
+        );
+    }
+
+    /// F42.4 (T213): the embedded status bar shows `Embedded`, then
+    /// `<size> bytes`, then the `Esc: close` hint - never a `%`.
+    #[test]
+    fn embedded_status_bar_shows_embedded_and_esc_close_with_no_percent() {
+        let now = Instant::now();
+        let host = FakeAppHost::new();
+        let mut state = state_with_no_viewers();
+        let mut viewer = viewer_over(1, b"hello");
+        viewer.embed = Some(embedded_session(&host, now));
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(
+            texts.iter().any(|t| t == "Embedded"),
+            "status bar must show Embedded, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Esc: close"),
+            "status bar must show the Esc: close hint with no F2 mention, \
+             got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains('%')),
+            "no % must be shown while embedded, got {texts:?}"
+        );
+        let expected_bytes = format!("{} bytes", format_size(5));
+        assert!(
+            texts.contains(&expected_bytes),
+            "status bar must still show the byte count, got {texts:?}"
+        );
+    }
+
+    /// Shared mutable config the real immediate-viewport renderer below
+    /// reads every time egui calls it - so a test can change the child
+    /// viewport's screen size/focus/`pixels_per_point` between renders
+    /// without reinstalling the (thread-local, `'static`) renderer.
+    #[derive(Clone, Copy)]
+    struct ChildViewportConfig {
+        screen: egui::Vec2,
+        focused: bool,
+        pixels_per_point: f32,
+    }
+
+    /// F42.12/Q236 (T213): installs the real immediate-viewport renderer
+    /// (this module's own `show_one_wires_viewer_title_into_the_real_
+    /// viewport_builder` established the pattern), reporting `focused` and
+    /// `pixels_per_point` from `config` on every render - the shape 5.22's
+    /// own "Test seam" note calls for: "They set the viewport's `pixels_
+    /// per_point` and `focused: true`, and have the fake's `own_foreground_
+    /// window` return `HostWindow(7)`."
+    fn install_real_child_viewport_renderer(config: Rc<RefCell<ChildViewportConfig>>) {
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let cfg = *config.borrow();
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, cfg.screen)),
+                focused: cfg.focused,
+                ..Default::default()
+            };
+            // `pixels_per_point` is `zoom_factor * native_pixels_per_point`
+            // (`Context::pixels_per_point`'s own doc comment); reporting it
+            // through this viewport's own `ViewportInfo` (rather than
+            // `Context::set_pixels_per_point`, which targets whichever
+            // viewport is "current" when called - still the *parent*
+            // viewport here, since this closure runs nested inside its own
+            // still-active pass) is what actually changes *this* child's
+            // scale, with `zoom_factor` left at its default 1.0.
+            input.viewports.insert(
+                ids.this,
+                egui::ViewportInfo {
+                    focused: Some(cfg.focused),
+                    native_pixels_per_point: Some(cfg.pixels_per_point),
+                    ..Default::default()
+                },
+            );
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+    }
+
+    /// F42.12's own worked example (corrected by code review, following
+    /// this task's own found design inconsistency - DESIGN.md now reads):
+    /// "F3 on `photo.jpg`... a frame whose content area (the same
+    /// `CentralPanel`/`split_content_and_scrollbar` shape Text/Hex mode's
+    /// own content already sits in, margin included - not a zero-margin
+    /// special case for embedded mode) is 900x600 points at `pixels_per_
+    /// point` 1.5 records `place(W1, <left>, <top>, 1350, 900)`, where
+    /// `<left>`/`<top>` are that content area's own top-left corner in
+    /// physical pixels, not necessarily `0`." Driven through the real
+    /// immediate-viewport renderer and `AppState::embed_host_window`/`poll_
+    /// embeds` exactly as production code runs it - not a direct
+    /// `EmbedSession` fixture - since host-window discovery (Q236) and the
+    /// `pixels_per_point`-driven `place` scaling are precisely what this
+    /// test is for.
+    ///
+    /// The window is resized (still at `pixels_per_point` 1.0, where
+    /// physical pixels equal points exactly) until its content area is
+    /// exactly 900x600 points - the chrome above/below it (the status bar
+    /// plus `CentralPanel`'s own top/bottom margin) and to the sides (that
+    /// same margin) is measured from a first, arbitrarily-sized render
+    /// rather than hard-coded, so this never silently drifts from whatever
+    /// this build's own fonts/spacing actually produce. `w`/`h` are then
+    /// asserted to the example's own exact `1350`/`900`, and `x`/`y` to
+    /// that same content area's own top-left, in points, times 1.5,
+    /// rounded - not a literal `0`.
+    #[test]
+    fn place_example_scales_by_pixels_per_point_one_point_five() {
+        let config = Rc::new(RefCell::new(ChildViewportConfig {
+            screen: egui::vec2(900.0, 640.0),
+            focused: true,
+            pixels_per_point: 1.0,
+        }));
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        install_real_child_viewport_renderer(Rc::clone(&config));
+
+        let mut state = state_with_no_viewers();
+        let mut viewer = viewer_over(1, b"hello");
+        let now = Instant::now();
+        viewer.embed = Some(EmbedSession::new(
+            PathBuf::from(r"D:\x\photo.jpg"),
+            "photo.jpg".to_string(),
+            now,
+        ));
+        state.viewers.push(viewer);
+        let host = Arc::new(FakeAppHost::new());
+        host.set_own_foreground(Some(HostWindow(7)));
+        state.app_host = host.clone();
+        let mut theme_sync = ThemeSync::new();
+
+        // Frame 1: `focused == Some(true)` drives host-window discovery
+        // (Q236), which reports `HostWindow(7)` and starts the launch.
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        wait_until_embed_left_launching(&mut state, 1, Duration::from_secs(5));
+        assert!(
+            matches!(
+                state.viewers[0].embed.as_ref().unwrap().state,
+                EmbedState::Searching { .. }
+            ),
+            "sanity: the host window was reported, so this must be \
+             Searching, not Fallback"
+        );
+
+        host.set_find_window(Some(ForeignWindow(1)));
+        state.poll_embeds(Instant::now());
+        assert!(
+            matches!(
+                state.viewers[0].embed.as_ref().unwrap().state,
+                EmbedState::Embedded { .. }
+            ),
+            "sanity: find_window succeeded, so this must be Embedded"
+        );
+
+        // Frame 2: the first Embedded render, at the arbitrary 900x640
+        // size above - `last_rect` is `None`, so this always calls `place`
+        // once, at `pixels_per_point` 1.0 (where physical pixels equal
+        // points exactly). Only used to measure this build's own chrome
+        // (the status bar's height and `CentralPanel`'s own margin) below,
+        // not asserted against directly.
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let measured = *host
+            .place_calls()
+            .last()
+            .expect("the first Embedded render must place the window");
+        let horizontal_chrome = 900.0 - measured.w as f32;
+        let vertical_chrome = 640.0 - measured.h as f32;
+
+        // Frame 3: resize so the content area is exactly 900x600 points
+        // (F42.12's own worked example), still at `pixels_per_point` 1.0 -
+        // an actual resize, so this must place the window exactly once
+        // more.
+        let before_resize = host.place_calls().len();
+        config.borrow_mut().screen = egui::vec2(900.0 + horizontal_chrome, 600.0 + vertical_chrome);
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let calls = host.place_calls();
+        assert_eq!(
+            calls.len(),
+            before_resize + 1,
+            "the resize to exactly 900x600 points must call place exactly once more"
+        );
+        let at_one = *calls.last().unwrap();
+        assert_eq!(
+            at_one.w, 900,
+            "sanity: the content area must now be exactly 900 points wide"
+        );
+        assert_eq!(
+            at_one.h, 600,
+            "sanity: the content area must now be exactly 600 points tall"
+        );
+
+        // Frame 4: pixels_per_point changes to 1.5 with the window's own
+        // logical size unchanged - the content rect in *points* is still
+        // 900x600, but the physical `PhysRect` `track` computes from it is
+        // not, so this must place the window again exactly once more.
+        let before_ppp_change = host.place_calls().len();
+        config.borrow_mut().pixels_per_point = 1.5;
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let calls = host.place_calls();
+        assert_eq!(
+            calls.len(),
+            before_ppp_change + 1,
+            "a pixels_per_point change alone must still place the window \
+             again, since the physical rect it computes changed"
+        );
+        let at_one_point_five = *calls.last().unwrap();
+
+        assert_eq!(
+            at_one_point_five.w, 1350,
+            "F42.12: 900pt wide * 1.5 must be exactly 1350 physical pixels"
+        );
+        assert_eq!(
+            at_one_point_five.h, 900,
+            "F42.12: 600pt tall * 1.5 must be exactly 900 physical pixels"
+        );
+        assert_eq!(
+            at_one_point_five.x,
+            (at_one.x as f32 * 1.5).round() as i32,
+            "x must be the content area's own top-left x, in points \
+             (measured at pixels_per_point 1.0, where that equals physical \
+             pixels exactly), times 1.5, rounded - not a literal 0"
+        );
+        assert_eq!(
+            at_one_point_five.y,
+            (at_one.y as f32 * 1.5).round() as i32,
+            "y must be the content area's own top-left y, in points, \
+             times 1.5, rounded"
+        );
+    }
+
+    /// F42.12 (T213): re-rendering the very same size makes no new `place`
+    /// call at all - only an *actual* resize does, mirroring `viewer/
+    /// embed.rs`'s own `track_calls_place_only_when_the_rect_changes` but
+    /// exercised through the real UI/renderer this time, continuing on from
+    /// [`place_example_scales_by_pixels_per_point_one_point_five`]'s own
+    /// setup shape.
+    #[test]
+    fn place_is_called_once_per_actual_resize_not_per_frame() {
+        let config = Rc::new(RefCell::new(ChildViewportConfig {
+            screen: egui::vec2(900.0, 640.0),
+            focused: true,
+            pixels_per_point: 1.0,
+        }));
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        install_real_child_viewport_renderer(Rc::clone(&config));
+
+        let mut state = state_with_no_viewers();
+        let mut viewer = viewer_over(1, b"hello");
+        let now = Instant::now();
+        viewer.embed = Some(EmbedSession::new(
+            PathBuf::from(r"D:\x\photo.jpg"),
+            "photo.jpg".to_string(),
+            now,
+        ));
+        state.viewers.push(viewer);
+        let host = Arc::new(FakeAppHost::new());
+        host.set_own_foreground(Some(HostWindow(7)));
+        state.app_host = host.clone();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        wait_until_embed_left_launching(&mut state, 1, Duration::from_secs(5));
+        host.set_find_window(Some(ForeignWindow(1)));
+        state.poll_embeds(Instant::now());
+        assert!(matches!(
+            state.viewers[0].embed.as_ref().unwrap().state,
+            EmbedState::Embedded { .. }
+        ));
+
+        // First Embedded render: always places once (`last_rect` was
+        // `None`).
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        assert_eq!(host.place_calls().len(), 1);
+
+        // Three more renders at the exact same size: no new call at all.
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(windowed_input(), |_ui| {
+                show_windows(&ctx, &mut state, &mut theme_sync);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            host.place_calls().len(),
+            1,
+            "re-rendering the same size must not call place again"
+        );
+
+        // An actual resize: exactly one new call.
+        config.borrow_mut().screen = egui::vec2(950.0, 700.0);
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            host.place_calls().len(),
+            2,
+            "an actual resize must call place exactly once more"
+        );
+
+        // Rendering again at that same new size: still no further call.
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            host.place_calls().len(),
+            2,
+            "re-rendering the resized size again must not call place a third time"
+        );
     }
 }

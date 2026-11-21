@@ -12558,8 +12558,19 @@ replaced by its administrator."
     /// The background launch thread's `Err` result (Q235) is forwarded into
     /// `on_launched` exactly like `Ok` - the app wiring must not only know
     /// how to handle a successful launch.
+    ///
+    /// *Changed (ux review follow-up to T213):* `HostError::Cancelled` now
+    /// moves to the dedicated `EmbedState::Cancelled`, not `Failed` - the
+    /// user closing the "How do you want to open this file?" prompt is
+    /// their own choice, not a failure, so the viewer UI must not paint it
+    /// in the error colour the way a genuine `Failed` launch error is. This
+    /// test's own name and assertion follow that split; `embed.rs`'s and
+    /// `viewer_view.rs`'s own tests cover a genuine `Failed` launch error
+    /// through the background thread (`f42_a_panic_inside_launch_itself_
+    /// still_reaches_failed_not_stuck_forever`, right below, already does
+    /// so for this module).
     #[test]
-    fn f42_launch_error_from_the_background_thread_moves_to_failed() {
+    fn f42_launch_cancelled_from_the_background_thread_moves_to_cancelled() {
         let (_left_dir, _right_dir, mut state) = two_panel_state();
         state.settings.programs.embed_external_viewers = true;
         let host = Arc::new(FakeAppHost::new());
@@ -12573,7 +12584,10 @@ replaced by its administrator."
         state.embed_host_window(id, Some(HostWindow(1)), Instant::now());
         wait_until_embed_left_launching(&mut state, id, Duration::from_secs(5));
 
-        assert!(matches!(embed_state_of(&state, id), EmbedState::Failed(_)));
+        assert!(matches!(
+            embed_state_of(&state, id),
+            EmbedState::Cancelled(_)
+        ));
         let viewer = state.viewers.iter().find(|v| v.id == id).unwrap();
         assert_eq!(
             viewer.embed.as_ref().unwrap().message(),

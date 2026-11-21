@@ -7159,8 +7159,11 @@ Acceptance criteria:
   - F3 on `photo.jpg`: a viewer opens in embedded mode, showing `Opening photo.jpg with its
     default application...`. The fake records `launch(D:\x\photo.jpg)` once.
     - The fake reports the window `W1` after 3 polls: `embed(W1, host)` is recorded. Then a frame
-      with a content rect of 900x600 points at `pixels_per_point` 1.5 records
-      `place(W1, 0, <top>, 1350, 900)` (physical pixels, F42.4).
+      whose content area (the same `CentralPanel`/`split_content_and_scrollbar` shape Text/Hex
+      mode's own content already sits in, margin included - not a zero-margin special case for
+      embedded mode) is 900x600 points at `pixels_per_point` 1.5 records `place(W1, <left>, <top>,
+      1350, 900)` (physical pixels, F42.4), where `<left>`/`<top>` are that content area's own
+      top-left corner in physical pixels, not necessarily `0`.
     - The window is resized: one new `place` call with the new size. A frame with no size change
       makes no `place` call.
     - The fake reports the process exited: `The application showing photo.jpg was closed.`
@@ -12883,7 +12886,8 @@ pub enum EmbedState {
                last_alive_check: Instant }, // T211 addition: gates is_alive to EMBED_ALIVE_POLL_INTERVAL (500ms)
     Fallback,                                   // F42.5 message
     Closed,                                     // F42.7 message
-    Failed(String),                             // Q235 launch failure / cancelled message (full text)
+    Cancelled(String),                          // Q235 cancelled message (full text) - muted_text, not an error
+    Failed(String),                             // Q235 launch failure (full text) - error_text
 }
 pub struct EmbedSession { pub file: PathBuf, pub name: String, pub state: EmbedState, pub host_window: Option<HostWindow> }
 impl EmbedSession {
@@ -12944,7 +12948,11 @@ Rules:
       app is launched anyway and the state becomes `Fallback` once `Launched` arrives. It is
       still opened, as F22.2 would, and the message is F42.5's.
   - `on_launched`:
-    - `Err(Cancelled)` and `Err(Launch(m))` move to `Failed` (Q235 texts);
+    - `Err(Cancelled)` moves to `Cancelled` (Q235's cancelled text, `muted_text` - the user's own
+      choice, not a failure) and `Err(Launch(m))` moves to `Failed` (Q235's launch-failure text,
+      `error_text`) - these were originally sketched as a single `Failed` state covering both
+      texts, split apart during T213's review once the UI needed to tell them apart to color
+      each correctly;
     - `Err(Unsupported)` cannot happen, because `supported()` gated it;
     - `Ok(app)` with `pid == None`, or with `host.handler_is_packaged(file)` true, moves to
       `Fallback`;
@@ -18883,7 +18891,7 @@ added (Q240).
     the right state rather than guessing a poll count) - both test-only, not production bugs.
     `cargo build`/`cargo test` (2268+ lib tests plus every integration test)/`cargo clippy
     --all-targets -- -D warnings`/`cargo fmt --check` all clean.
-- [ ] T213 (F42): Viewer UI for embedded mode in `ui/viewer_view.rs`, plus the exit hook in
+- [x] T213 (F42): Viewer UI for embedded mode in `ui/viewer_view.rs`, plus the exit hook in
   `ui/mod.rs`.
   - Host-window discovery (Q236), the embedded body (message or tracked rect), the status bar,
     the filtered keys, the skipped wheel, and repaint scheduling.
@@ -18898,6 +18906,34 @@ added (Q240).
     - approving exit calls `release` for each embedded viewer.
   - Needs ux-reviewer APPROVE.
   Deps: T210, T212.
+  - Done: review found a real BLOCKER-class ordering bug (treated as MAJOR) on each side. Code
+    review: `discover_embed_host_window` forwarded a REJECTED foreground-window match as final
+    instead of falling through to Q236's 2-second-timeout `own_windows_titled` fallback, so a
+    focused frame whose foreground window simply wasn't the viewer yet (a real, reachable
+    scenario, not an edge case) could end discovery early and send the session straight to
+    `Fallback` - fixed so a rejection now falls through on the same call. UX review (independently
+    found the same class of issue): wrapped embedded-mode messages were full-justified via
+    `centered_and_justified`'s own `horizontal_justify`, visibly stretching word/letter spacing at
+    reachable widths including the app's own 480pt minimum (where it's the only thing on screen) -
+    fixed by disabling cross-justify while keeping centering. The UX review also found a real spec
+    mismatch: the "cancelled" message (closing the "how do you want to open this" prompt, the
+    user's own choice) was painted in `error_text`, contradicting 5.22/Q235's own text, which
+    reserves that color for a genuine launch failure. Fixed - with design sign-off recorded here -
+    by splitting `EmbedState::Failed(String)` into separate `Cancelled(String)` (`muted_text`) and
+    `Failed(String)` (`error_text`) variants; DESIGN.md's own `EmbedState` sketch and
+    `on_launched` rule (5.22, search "Cancelled") updated to match. Independent tester pass drove
+    every one of these fixes through the REAL app-level UI path (not just the isolated functions
+    the fix round itself tested): a focus-flicker sequence across 3 frames proving discovery
+    survives a rejected-then-later-accepted match; `Cancelled`/`Failed` reached through the real
+    background launch thread with their colors and non-release confirmed; the justification fix
+    geometrically verified (every wrapped row's own horizontal center aligned, short rows neither
+    flush-left nor stretched) at the 480pt minimum; one continuous walk from `Command::View`
+    through every state to `Embedded`, two real resizes, process-exit, and Esc, checking
+    status-bar text/color and `place()`'s exact call count at every step; `release_all_embeds`
+    among five viewers in five different states releasing only the genuinely-`Embedded` one; and
+    F2/movement-key inertness specifically in the new `Cancelled` state (not just `Embedded`).
+    `cargo build`/`cargo test` (2283+ lib tests plus every integration test)/`cargo clippy
+    --all-targets -- -D warnings`/`cargo fmt --check` all clean.
 - [ ] T214 (F42): The real `Win32AppHost` in `viewer/embed_windows.rs`.
   - Module-private `extern "system"` blocks, every method per 5.22, and the `WS_CLIPCHILDREN`
     run-time assertion.

@@ -1644,9 +1644,11 @@ impl CommanderApp {
                 CloseDecision::Close => {
                     // F17.4: `on_close_requested` just approved the exit
                     // itself, with no dialog and so no later Yes-button call
-                    // site to do this instead - this is disconnect_all's only
-                    // chance to run for this path (5.9 "Exit"/F23.10).
+                    // site to do this instead - this is disconnect_all's (and,
+                    // F42.8/T213, release_all_embeds's) only chance to run for
+                    // this path (5.9 "Exit"/F23.10).
                     if !approved_at_frame_start {
+                        self.state.release_all_embeds();
                         self.state.disconnect_all(std::time::Duration::from_secs(2));
                     }
                 }
@@ -2577,6 +2579,13 @@ impl CommanderApp {
         // request then reads `exit_approved` and returns `Close` at once
         // (`on_close_requested`'s first check).
         if self.state.exit_approved && !exit_approved_before {
+            // F42.8 (5.22 "Exit", T213): releases every currently embedded
+            // viewer's application back to its own window - before
+            // `disconnect_all` and `ViewportCommand::Close`, within the
+            // F23.10 exit budget (`release_all_embeds`'s own doc comment:
+            // it posts its restore/`WM_CLOSE` asynchronously and never
+            // blocks).
+            self.state.release_all_embeds();
             // F23.10 (5.9 "Exit"): closes every share the app itself opened,
             // best effort, before the window actually goes away.
             self.state.disconnect_all(std::time::Duration::from_secs(2));
@@ -2756,11 +2765,12 @@ impl CommanderApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             CloseDecision::Close => {
-                // F23.10 (5.9 "Exit"): mirrors `frame`'s own call site for
-                // this branch - nothing else runs this pass to do it
-                // instead, since `frame` itself does not run while
-                // minimized.
+                // F23.10/F42.8 (5.9 "Exit", 5.22 "Exit", T213): mirrors
+                // `frame`'s own call site for this branch - nothing else
+                // runs this pass to do it instead, since `frame` itself does
+                // not run while minimized.
                 if !approved_at_frame_start {
+                    self.state.release_all_embeds();
                     self.state.disconnect_all(std::time::Duration::from_secs(2));
                 }
             }
@@ -21359,6 +21369,149 @@ mod close_confirmation_tests {
         assert!(
             app.state.exit_approved,
             "a real Space on Yes should approve the exit"
+        );
+    }
+
+    /// F42.8 (5.22 "Exit", T213): the frame on which `exit_approved` becomes
+    /// `true` releases every currently embedded viewer's application back
+    /// to its own window, before `disconnect_all`/`ViewportCommand::Close`
+    /// (`AppState::release_all_embeds`'s own doc comment). Two viewers, each
+    /// already `Embedded` (driven through `EmbedSession`'s own public API -
+    /// `set_host_window`/`on_launched`/`poll` - never a literal `EmbedState`
+    /// construction, mirroring `tests/app.rs`'s own T212 tests), each get
+    /// `host.release` exactly once; a third, plain (non-embedded) viewer is
+    /// untouched.
+    #[test]
+    fn approving_exit_releases_every_embedded_viewer() {
+        use crate::viewer::embed::{
+            EmbedHandle, EmbedSession, EmbedState, ExternalAppHost, ForeignWindow, HostError,
+            HostWindow, LaunchedApp, PhysRect,
+        };
+        use crate::viewer::{FileSource, Viewer};
+        use std::io::Cursor;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+
+        /// A minimal fake (5.22 "Test seam"): just enough of
+        /// `ExternalAppHost` to drive an `EmbedSession` all the way to
+        /// `Embedded` through its own public API, plus a `release` call
+        /// log - this test's whole point.
+        struct ReleaseTrackingHost {
+            released: Mutex<Vec<ForeignWindow>>,
+        }
+        impl ReleaseTrackingHost {
+            fn new() -> Self {
+                Self {
+                    released: Mutex::new(Vec::new()),
+                }
+            }
+            fn released(&self) -> Vec<ForeignWindow> {
+                self.released.lock().unwrap().clone()
+            }
+        }
+        impl ExternalAppHost for ReleaseTrackingHost {
+            fn supported(&self) -> bool {
+                true
+            }
+            fn launch(&self, _file: &Path, _cwd: &Path) -> Result<LaunchedApp, HostError> {
+                Err(HostError::Other("not used by this test".to_string()))
+            }
+            fn handler_is_packaged(&self, _file: &Path) -> bool {
+                false
+            }
+            fn own_foreground_window(&self, _title: &str) -> Option<HostWindow> {
+                None
+            }
+            fn own_windows_titled(&self, _title: &str) -> Vec<HostWindow> {
+                Vec::new()
+            }
+            fn find_window(&self, _app: &LaunchedApp) -> Option<ForeignWindow> {
+                Some(ForeignWindow(1))
+            }
+            fn has_exited(&self, _app: &LaunchedApp) -> bool {
+                false
+            }
+            fn embed(
+                &self,
+                child: ForeignWindow,
+                _parent: HostWindow,
+            ) -> Result<EmbedHandle, HostError> {
+                Ok(EmbedHandle::new(child))
+            }
+            fn place(&self, _h: &EmbedHandle, _rect: PhysRect) {}
+            fn is_alive(&self, _h: &EmbedHandle, _app: &LaunchedApp) -> bool {
+                true
+            }
+            fn release(&self, h: EmbedHandle) {
+                self.released.lock().unwrap().push(h.window);
+            }
+        }
+
+        fn embedded_viewer(id: u64, host: &dyn ExternalAppHost, now: Instant) -> Viewer {
+            let source = FileSource::new(Box::new(Cursor::new(b"hi".to_vec())), 2);
+            let mut viewer = Viewer::from_source(id, PathBuf::from(r"D:\x\a.txt"), source);
+            let mut session =
+                EmbedSession::new(PathBuf::from(r"D:\x\a.txt"), "a.txt".to_string(), now);
+            session.set_host_window(Some(HostWindow(1)), now);
+            session.on_launched(Ok(LaunchedApp::new(Some(123))), host, now);
+            session.poll(host, now);
+            assert!(
+                matches!(session.state, EmbedState::Embedded { .. }),
+                "sanity: this fixture must actually reach Embedded"
+            );
+            viewer.embed = Some(session);
+            viewer
+        }
+
+        let (_dir, mut app) = app_over_one_dir();
+        let host = Arc::new(ReleaseTrackingHost::new());
+        app.state.app_host = host.clone();
+        let now = Instant::now();
+        app.state
+            .viewers
+            .push(embedded_viewer(100, host.as_ref(), now));
+        app.state
+            .viewers
+            .push(embedded_viewer(101, host.as_ref(), now));
+        // A third, ordinary (non-embedded) viewer must be untouched.
+        let plain_source = FileSource::new(Box::new(Cursor::new(b"x".to_vec())), 1);
+        app.state.viewers.push(Viewer::from_source(
+            102,
+            PathBuf::from(r"D:\x\b.txt"),
+            plain_source,
+        ));
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: false,
+                    ..
+                })
+            ),
+            "sanity: nothing in progress should still open F17.3's dialog \
+             exactly as the plain case above"
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::Enter));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(app.state.exit_approved, "Enter/Yes should approve the exit");
+        assert_eq!(
+            host.released(),
+            vec![ForeignWindow(1), ForeignWindow(1)],
+            "release must be called once for each of the two embedded \
+             viewers, and not for the third, plain one"
+        );
+        assert!(
+            app.state.viewers.iter().all(|v| v.embed.is_none()),
+            "release_all_embeds must take every embed session, leaving \
+             nothing left to release a second time"
         );
     }
 

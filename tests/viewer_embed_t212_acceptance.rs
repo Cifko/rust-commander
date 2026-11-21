@@ -288,8 +288,12 @@ fn three_viewers_in_different_embed_states_do_not_cross_contaminate() {
     let host = Arc::new(Fake::new());
     state.app_host = host.clone();
 
-    // Viewer C: the launch itself fails at once -> `Failed`.
-    host.set_result_for_file("fail.jpg", Err(HostError::Cancelled));
+    // Viewer C: the launch itself fails at once -> `Failed`. A genuine
+    // launch error (`HostError::Launch`), not `Cancelled` - since the
+    // ux-review follow-up to T213 (`src/viewer/embed.rs`), `Cancelled`
+    // moves to its own, distinct `EmbedState::Cancelled` (the user's own
+    // choice, not a failure), which this test is not about.
+    host.set_result_for_file("fail.jpg", Err(HostError::Launch("boom".to_string())));
     put_file_and_set_cursor(left_dir.path(), &mut state, "fail.jpg", b"c");
     state.dispatch(Command::View);
     let id_c = state.viewers.last().expect("viewer C opened").id;
