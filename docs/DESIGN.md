@@ -19249,7 +19249,7 @@ sections), T228 (scroll-to-section on F1 from another window).
   Behaviour must not change.
   - Needs ux-reviewer APPROVE.
   Deps: T218, T220.
-- [ ] T226 (F44): **Deferred follow-up - optional, low priority.** Add row-by-row spot-check
+- [x] T226 (F44): **Deferred follow-up - optional, low priority.** Add row-by-row spot-check
   tests (the `row_texts`-style exact text/chord comparison T218's tester already wrote for
   History popup, Bookmark popup and Viewer, and T224's fix round added for Panels and Command
   line) for the remaining no-mapper, all-`Unchecked` sections: Settings window, Dialogs, Path
@@ -19259,6 +19259,14 @@ sections), T228 (scroll-to-section on F1 from another window).
   confirmed by hand (Settings `Enter`/`Esc` swapped, full suite still green). Pre-existing gap
   from T218, not introduced by T224.
   Deps: T218.
+  - Done: added `tests/key_help_t226_acceptance.rs` with 4 `row_texts`-style tests (text only, no
+    chord comparison, since every row in these 4 sections is `Chords::Unchecked` by construction)
+    for Path field, Dialogs, Settings window and Queue window, cross-checked against DESIGN.md
+    5.23's own table. Verified the gap this closes by hand: temporarily swapped Settings'
+    Enter/Esc action text, confirmed the new test failed with a clear diff, then reverted
+    cleanly. Tests only, no production code changed. `cargo build`/`cargo test` (2301 lib tests
+    plus every integration test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check`
+    all clean.
 
 ## 7. Open questions (resolved)
 
