@@ -35,7 +35,15 @@
 //! files`) can be unit-tested with a plain temp directory - see that
 //! function's own doc comment for the exact file list and order.
 
+//! `embed.rs` (T211, F42) adds the egui-free embedded-external-viewer core:
+//! [`embed::EmbedSession`]/[`embed::ExternalAppHost`]. `embed_windows.rs`
+//! (T214) adds the real, Windows-only `ExternalAppHost` (`Win32AppHost`),
+//! plus [`embed_windows::strip_frame_styles`]/[`embed_windows::
+//! pick_candidate`] - the pure bit-math/selection helpers it is built on,
+//! compiled and unit-tested on every platform.
+
 pub mod embed;
+pub mod embed_windows;
 pub mod fonts;
 pub mod hex;
 pub mod source;

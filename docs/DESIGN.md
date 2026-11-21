@@ -18934,7 +18934,7 @@ added (Q240).
     F2/movement-key inertness specifically in the new `Cancelled` state (not just `Embedded`).
     `cargo build`/`cargo test` (2283+ lib tests plus every integration test)/`cargo clippy
     --all-targets -- -D warnings`/`cargo fmt --check` all clean.
-- [ ] T214 (F42): The real `Win32AppHost` in `viewer/embed_windows.rs`.
+- [x] T214 (F42): The real `Win32AppHost` in `viewer/embed_windows.rs`.
   - Module-private `extern "system"` blocks, every method per 5.22, and the `WS_CLIPCHILDREN`
     run-time assertion.
   - `main.rs` installs it on Windows.
@@ -18945,6 +18945,39 @@ added (Q240).
   - A doc comment on each `unsafe` block states its invariant. Reviewers check every
     `SetParent`, `SetWindowLongPtrW` and `SetWindowPos` call against 5.22's flag list.
   Deps: T211.
+  - Done: every call sequence and flag was matched exactly against 5.22's spec on the first pass
+    (code review found no BLOCKER or MAJOR); extended T211's `LaunchedApp`/`EmbedHandle` private
+    placeholder fields (left there by T211 specifically "for T214 to add") into a real
+    close-on-drop process handle and a real saved style/ex-style/parent/host/last-tracked-rect
+    state. One judgment call needed resolving: 5.22's `release` step 2 ("move it to the screen
+    rect the viewer's content area had") was ambiguous between the one-time pre-embed snapshot
+    T211's own older doc comment had guessed, and the LIVE last-tracked rect - resolved as the
+    live rect, cross-checked against F42.8's own text ("placed... over the viewer's content
+    area", which only makes sense as the current position) and the `MapWindowPoints(host, 0,
+    ..)` call itself (only meaningful against a host-relative, i.e. live-tracked, rect - a
+    pre-embed snapshot would already be in screen coordinates and need no such conversion).
+    Review found 7 MINORs, all fixed even though the verdict was already APPROVE, since this
+    code's OS-calling methods can never be exercised by `cargo test` and T215's manual check may
+    not happen for a while: a rollback-after-failed-embed move missing `SWP_FRAMECHANGED`/
+    `SWP_ASYNCWINDOWPOS`, so a restored window might not actually redraw its caption/frame; a
+    missing fallback for `release` running before `place` ever recorded a rect (re-added the
+    pre-embed snapshot, explicitly as a fallback-only, never-primary source); an unchecked
+    `GetWindowRect` that could have silently saved a 0x0 rect and shrunk a window to nothing on a
+    later rollback; a dead, vacuously-tested `Candidate` field (the real `ApplicationFrameWindow`
+    check lives only in `embed`'s own `GetClassNameW` call, confirmed correct); several `unsafe`
+    blocks sharing one comment instead of each stating its own invariant; and two safe functions
+    (`close_process_handle`, `LaunchedApp::with_handle`) that closed/took ownership of an
+    arbitrary handle value with no `unsafe` boundary actually enforcing the precondition their
+    own doc comments assumed - both now `unsafe fn` with a `# Safety` section. Independent tester
+    pass added 15 tests for the only testable surface (the three pure helpers `cargo test` is
+    allowed to touch): `strip_frame_styles`/`strip_frame_ex_styles` idempotence and
+    bits-preserved-exactly checks; `pick_candidate` on an empty list, a list where every
+    candidate is excluded for a different reason, a documented order-dependent tie-break between
+    two equal-area candidates, the exact 100x100 inclusion boundary (confirmed `>=`, not `>`, per
+    "at least 100x100"), and a combined 6-candidate scenario confirming an
+    `ApplicationFrameWindow`-shaped candidate is fully eligible (not silently excluded) and can
+    even win outright. `cargo build`/`cargo test` (2296 lib tests plus every integration
+    test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` all clean throughout.
 - [ ] T215 (F42): **Manual exploratory check - requires the user's own explicit, up-front
   permission for each session before it may be dispatched** (CLAUDE.md's narrow exception: real
   OS window behaviour cannot be observed any other way).

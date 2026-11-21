@@ -14,8 +14,11 @@
 //!   content rect each frame.
 //! - T214 (`viewer/embed_windows.rs`) is the real, Windows-only
 //!   [`ExternalAppHost`] (`Win32AppHost`), built from module-private
-//!   `extern "system"` blocks (Q240) - nothing here references Win32 at
-//!   all.
+//!   `extern "system"` blocks (Q240). This module still has no `extern
+//!   "system"` block of its own - the only Windows-specific thing here is
+//!   [`LaunchedApp`]'s own `Drop` closing its real process handle, via a
+//!   `#[cfg(windows)]` call into `embed_windows.rs`'s own safe wrapper
+//!   around its `CloseHandle` block.
 //!
 //! Sources: SPEC item 40, F42, 5.22.
 
@@ -86,17 +89,41 @@ pub struct PhysRect {
     pub h: i32,
 }
 
+/// T214: the real Win32 process handle a [`LaunchedApp`] owns (the
+/// `SHELLEXECUTEINFOW::hProcess` value `Win32AppHost::launch` gets back when
+/// there is one, Q235), closed exactly once when the owning `LaunchedApp` is
+/// dropped (5.22 `LaunchedApp`: "closed on drop"). `None` for every
+/// `LaunchedApp` built through the public [`LaunchedApp::new`] (every test,
+/// `NoAppHost`, and `Win32AppHost::launch`'s own DDE/Store/existing-instance
+/// case, where `hProcess` is null) - the actual `CloseHandle` call lives
+/// entirely in `embed_windows.rs`, the only module with Win32 API access
+/// (Q240); this type only ever carries the raw handle value across the
+/// module boundary as a plain `isize`, never calling into Win32 itself.
+#[derive(Debug, PartialEq, Eq)]
+struct OsHandle(Option<isize>);
+
+impl Drop for OsHandle {
+    fn drop(&mut self) {
+        if let Some(raw) = self.0.take() {
+            // SAFETY (Windows only): `raw` is this `OsHandle`'s own live
+            // `SHELLEXECUTEINFOW::hProcess` value from `Win32AppHost::launch`
+            // (T214), owned by this `OsHandle` and not yet closed - the
+            // `Option::take` above guarantees `Drop::drop` can only ever
+            // reach this call once per value (a second `drop` call sees
+            // `None` and skips it entirely), satisfying `close_process_
+            // handle`'s own `# Safety` contract (`embed_windows.rs`): a live,
+            // not-yet-closed handle owned by this call, closed exactly once.
+            #[cfg(windows)]
+            unsafe {
+                crate::viewer::embed_windows::close_process_handle(raw);
+            }
+            #[cfg(not(windows))]
+            let _ = raw;
+        }
+    }
+}
+
 /// What [`ExternalAppHost::launch`] produces on success (Q235).
-///
-/// 5.22's own sketch of this type also has a private field for the Win32
-/// process handle, closed on drop. Nothing in T211's scope ever creates one
-/// (no real process is ever launched by this module, and every test builds
-/// `LaunchedApp` through [`LaunchedApp::new`]), so the real field is left
-/// for T214 to add once `Win32AppHost::launch` exists to fill it in - the
-/// `os` placeholder field below exists only so that later addition is not a
-/// breaking API change (a struct with a private field can never be built
-/// via a public struct literal, so no caller can depend on that today). See
-/// this task's report for the full reasoning.
 ///
 /// Deliberately not `#[non_exhaustive]`: that attribute only blocks literal
 /// construction from *other crates* (e.g. `tests/*.rs`, each its own
@@ -104,68 +131,211 @@ pub struct PhysRect {
 /// would leave a later sibling module (T214's `embed_windows.rs`) free to
 /// build one by literal and silently skip whatever private field it adds.
 /// The private `os` field below blocks literal construction from every
-/// module but this one, sibling or not.
+/// module but this one, sibling or not - `Win32AppHost::launch` (T214) goes
+/// through [`LaunchedApp::with_handle`] instead.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(
-    clippy::manual_non_exhaustive,
-    reason = "the placeholder field is deliberately private rather than #[non_exhaustive], \
-              to also block literal construction from sibling modules in this crate - see \
-              the struct's own doc comment"
-)]
 pub struct LaunchedApp {
     /// `None` means "nothing to track" (Q235: a DDE hand-off, a Store app,
     /// or an existing instance taking the file over) - F42.5's fallback.
     pub pid: Option<u32>,
-    /// Placeholder for T214's real Win32 process handle. Private so this
-    /// struct cannot be built via a public literal (see the struct's own
-    /// doc comment) - use [`LaunchedApp::new`].
-    os: (),
+    /// The real Win32 process handle (T214), or `None` on every platform/test
+    /// path that never had one. Private so this struct cannot be built via a
+    /// public literal (see the struct's own doc comment) - use
+    /// [`LaunchedApp::new`] or [`LaunchedApp::with_handle`].
+    os: OsHandle,
 }
 
 impl LaunchedApp {
-    /// The only way to build one outside this module (and, after this
-    /// task, outside this module's own tests too).
+    /// The only way to build one outside this module from a platform/test
+    /// seam with no real process handle - every test, `NoAppHost`, and
+    /// `Win32AppHost::launch`'s own no-`hProcess` case (Q235).
     pub fn new(pid: Option<u32>) -> Self {
-        Self { pid, os: () }
+        Self {
+            pid,
+            os: OsHandle(None),
+        }
     }
+
+    /// T214: `Win32AppHost::launch`'s own counterpart to [`LaunchedApp::new`],
+    /// used whenever `SHELLEXECUTEINFOW::hProcess` comes back non-null
+    /// (Q235) - `handle` is that raw value, closed on drop (`OsHandle`'s own
+    /// doc comment). `pub(crate)`, not `pub`: nothing outside this crate's
+    /// own Windows backend ever needs to build one of these.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a still-open Win32 process handle that the caller
+    /// exclusively owns and is transferring to the returned `LaunchedApp` -
+    /// its `Drop` (via `OsHandle`) will close it exactly once. Review round 2
+    /// (MINOR 7): `unsafe fn`, not a safe wrapper, since nothing about this
+    /// function's own signature (a bare `isize`) can enforce that contract
+    /// itself - the one real call site (`Win32AppHost::launch`) is where it
+    /// is actually satisfied, by `SEE_MASK_NOCLOSEPROCESS` guaranteeing
+    /// `launch` itself owns `hProcess`.
+    #[cfg(windows)]
+    pub(crate) unsafe fn with_handle(pid: Option<u32>, handle: isize) -> Self {
+        Self {
+            pid,
+            os: OsHandle(Some(handle)),
+        }
+    }
+
+    /// T214: the raw handle, for `Win32AppHost::has_exited`'s own
+    /// `WaitForSingleObject` call. `None` for every `LaunchedApp` built via
+    /// [`LaunchedApp::new`] (every test, and Q235's own no-handle cases).
+    #[cfg(windows)]
+    pub(crate) fn raw_handle(&self) -> Option<isize> {
+        self.os.0
+    }
+}
+
+/// T214: the real Win32 state `Win32AppHost::embed` saves, so
+/// `Win32AppHost::release` can restore/reposition the child correctly - see
+/// that method's own doc comment for exactly which field it uses and why.
+/// `embed`'s *own* rollback (step 6, on a step-4/5 failure) needs none of
+/// this: it still has every value as its own local variables at that point
+/// (nothing here is built until reparenting has fully succeeded, via
+/// [`EmbedHandle::with_saved`]). `host` and `last_rect` are *not* part of
+/// 5.22's own original `EmbedHandle` sketch (which only names "saved styles,
+/// parent and rect"): `release`'s own detailed spec (5.22 "The real host",
+/// not T211's earlier forward-looking guess) moves the child to "the screen
+/// rect the viewer's content area had" via `MapWindowPoints(host, 0, ..)` -
+/// the *live* content-area rect, which only `place` ever learns (from
+/// `EmbedSession::track`). Since `place` takes `&EmbedHandle`, the only place
+/// that live rect can be remembered for `release` to read back later is
+/// here, in a `Cell` (`EmbedHandle::remember_rect`/`last_rect`).
+#[derive(Debug, PartialEq, Eq)]
+struct SavedWindowState {
+    /// The host window `embed` reparented into - needed again by `release`'s
+    /// own `MapWindowPoints(host, 0, ..)` call.
+    host: HostWindow,
+    /// `GetWindowLongPtrW(GWL_STYLE)`, before `strip_frame_styles`.
+    style: isize,
+    /// `GetWindowLongPtrW(GWL_EXSTYLE)`, before `strip_frame_ex_styles`.
+    ex_style: isize,
+    /// `GetParent`'s result - `0` means "none" (the window was already
+    /// top-level), which doubles as the correct `SetParent` argument to
+    /// restore that (Win32 treats a null new-parent as "reparent to the
+    /// desktop", i.e. top-level again).
+    parent: isize,
+    /// `GetWindowRect`, captured by `embed`'s own step 2 before anything else
+    /// changed - `(left, top, width, height)`, already in screen coordinates.
+    /// `release`'s own *fallback* position, used only when `last_rect` below
+    /// is still `None` (review round 2, MINOR 2: a `release` that runs before
+    /// `place`/`track` ever ran would otherwise leave the detached window at
+    /// its raw, now-misinterpreted host-client-relative coordinates instead
+    /// of a sane screen position) - never the primary source once a live
+    /// rect exists.
+    pre_embed_rect: (i32, i32, i32, i32),
+    /// The last content-area rect (host-client physical pixels)
+    /// [`EmbedHandle::remember_rect`] was given - `None` until `place` is
+    /// first called.
+    last_rect: std::cell::Cell<Option<PhysRect>>,
 }
 
 /// A window currently embedded in our content area (F42.4), returned by
 /// [`ExternalAppHost::embed`] and consumed by [`ExternalAppHost::release`].
 ///
-/// Like [`LaunchedApp`], 5.22's own sketch has private fields here too (the
-/// child's saved styles, parent and rect, so `release` can restore them
-/// exactly per F42.8). Those belong to `Win32AppHost`'s own implementation
-/// of `embed`/`release` (T214); nothing in this module's state machine ever
-/// reads or writes them, so they are left out here for the same reason as
-/// `LaunchedApp`'s handle field - see `os`'s own doc comment. Deliberately
-/// neither `Copy` nor `Clone`: `release(h: EmbedHandle)` consumes its handle
-/// exactly once, and a copyable/cloneable handle would let a caller call
-/// `release` twice on what is conceptually the same reparented window -
-/// once T214 fills in the real saved-styles/parent/rect fields, that would
-/// be a genuine double-restore/double-`WM_CLOSE` hazard, not just a logical
-/// one. See [`LaunchedApp`]'s own doc comment for why `os` is a private
-/// field rather than `#[non_exhaustive]`.
+/// Deliberately neither `Copy` nor `Clone`: `release(h: EmbedHandle)` consumes
+/// its handle exactly once, and a copyable/cloneable handle would let a
+/// caller call `release` twice on what is conceptually the same reparented
+/// window - a genuine double-restore/double-`WM_CLOSE` hazard now that
+/// [`SavedWindowState`] holds the real saved styles/parent/rect (T214). See
+/// [`LaunchedApp`]'s own doc comment for why `os` is a private field rather
+/// than `#[non_exhaustive]` - the same reasoning applies here.
 #[derive(Debug, PartialEq, Eq)]
 #[allow(
     clippy::manual_non_exhaustive,
-    reason = "the placeholder field is deliberately private rather than #[non_exhaustive], \
+    reason = "the private field is deliberately private rather than #[non_exhaustive], \
               to also block literal construction from sibling modules in this crate - see \
               LaunchedApp's own doc comment"
 )]
 pub struct EmbedHandle {
     pub window: ForeignWindow,
-    /// Placeholder for T214's real Win32 fields (saved styles, parent,
-    /// rect). Private so this struct cannot be built via a public literal -
-    /// use [`EmbedHandle::new`].
-    os: (),
+    /// `None` for every `EmbedHandle` built through the public
+    /// [`EmbedHandle::new`] (every test, and `NoAppHost`) - `Some` only for
+    /// one `Win32AppHost::embed` built via [`EmbedHandle::with_saved`].
+    os: Option<SavedWindowState>,
 }
 
 impl EmbedHandle {
-    /// The only way to build one outside this module (and, after this
-    /// task, outside this module's own tests too).
+    /// The only way to build one outside this module from a platform/test
+    /// seam with no real Win32 state to restore.
     pub fn new(window: ForeignWindow) -> Self {
-        Self { window, os: () }
+        Self { window, os: None }
+    }
+
+    /// T214: `Win32AppHost::embed`'s own counterpart to [`EmbedHandle::new`],
+    /// built once reparenting has fully succeeded, with everything
+    /// [`SavedWindowState`] needs. `pub(crate)`, not `pub`: nothing outside
+    /// this crate's own Windows backend ever needs to build one of these.
+    #[cfg(windows)]
+    pub(crate) fn with_saved(
+        window: ForeignWindow,
+        host: HostWindow,
+        style: isize,
+        ex_style: isize,
+        parent: isize,
+        pre_embed_rect: (i32, i32, i32, i32),
+    ) -> Self {
+        Self {
+            window,
+            os: Some(SavedWindowState {
+                host,
+                style,
+                ex_style,
+                parent,
+                pre_embed_rect,
+                last_rect: std::cell::Cell::new(None),
+            }),
+        }
+    }
+
+    /// T214: records the content-area rect `ExternalAppHost::place` was just
+    /// given, for `release`'s own later use (`last_rect`, above) - a no-op on
+    /// a handle built via [`EmbedHandle::new`] (nothing to restore to begin
+    /// with). Takes `&self`, not `&mut self`, matching `ExternalAppHost::
+    /// place`'s own `&EmbedHandle` signature - `last_rect`'s `Cell` is what
+    /// makes that possible.
+    #[cfg(windows)]
+    pub(crate) fn remember_rect(&self, rect: PhysRect) {
+        if let Some(saved) = &self.os {
+            saved.last_rect.set(Some(rect));
+        }
+    }
+
+    /// T214: the host window `embed` reparented into, for `release`'s own
+    /// `MapWindowPoints` call. `None` on a handle built via
+    /// [`EmbedHandle::new`].
+    #[cfg(windows)]
+    pub(crate) fn saved_host(&self) -> Option<HostWindow> {
+        self.os.as_ref().map(|s| s.host)
+    }
+
+    /// T214: the saved `GWL_STYLE`/`GWL_EXSTYLE`/parent values, for
+    /// `release`'s own restore step. `None` on a handle built via
+    /// [`EmbedHandle::new`].
+    #[cfg(windows)]
+    pub(crate) fn saved_state(&self) -> Option<(isize, isize, isize)> {
+        self.os.as_ref().map(|s| (s.style, s.ex_style, s.parent))
+    }
+
+    /// T214 (review round 2, MINOR 2): the pre-embed `GetWindowRect`,
+    /// already in screen coordinates - `release`'s own *fallback* position
+    /// when [`EmbedHandle::last_rect`] is still `None` (see
+    /// [`SavedWindowState::pre_embed_rect`]'s own doc comment for why).
+    /// `None` on a handle built via [`EmbedHandle::new`].
+    #[cfg(windows)]
+    pub(crate) fn pre_embed_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        self.os.as_ref().map(|s| s.pre_embed_rect)
+    }
+
+    /// T214: the last rect [`EmbedHandle::remember_rect`] recorded - `None`
+    /// either on a handle built via [`EmbedHandle::new`], or before `place`
+    /// has ever been called.
+    #[cfg(windows)]
+    pub(crate) fn last_rect(&self) -> Option<PhysRect> {
+        self.os.as_ref().and_then(|s| s.last_rect.get())
     }
 }
 

@@ -386,6 +386,15 @@ fn main() -> anyhow::Result<()> {
                 state.secrets = Arc::new(commander::remote::secrets::WindowsCredentialStore::new());
                 state.refresh_saved_password_keys();
             }
+            // F42 (5.22 "The real host", task T214): the only place that
+            // installs the real embedded-external-viewer host, Windows only
+            // (Q240) - `AppState`'s default is a refusing `NoAppHost`, so
+            // every test and every non-Windows build keeps embedding off
+            // (`supported()` stays `false`, F42.2 never starts a session).
+            #[cfg(windows)]
+            {
+                state.app_host = Arc::new(commander::viewer::embed_windows::Win32AppHost);
+            }
             // MINOR 3 (code reviewer): mutated only inside the
             // `#[cfg(windows)]` blocks below.
             #[cfg_attr(not(windows), allow(unused_mut))]
