@@ -7256,6 +7256,36 @@ Acceptance criteria:
   3. The DPI scale of a child from a per-monitor-DPI-unaware process.
   T215 checks these by hand with the user's explicit, up-front permission (CLAUDE.md), and
   records the results here.
+  - **2026-11-21 partial check, with the user's permission (debug build, setting turned on for
+    the session):**
+    - A `.jpg`/`.png` opened in a classic Win32 viewer embedded successfully and displayed the
+      image correctly.
+    - **Real bug found:** when the embedded application closes *itself* in response to the user's
+      own Esc keypress inside it (observed with a viewer whose own Esc shortcut closes it), the
+      session correctly moves to `Closed` and shows F42.7's message - but the *viewer window*
+      does not close in that same keypress, requiring the user to press Esc a second time. This
+      matches 5.22/F42.7's literal text ("the viewer window stays open until Esc or its close
+      button"), but reads as broken from the user's seat: one Esc press should feel like it closed
+      everything, not just the embedded app. Worth a design relook if this feature is revisited -
+      e.g. auto-closing the viewer once `Closed`/`Failed`/`Cancelled` is reached and the embedded
+      app's own close was itself user-initiated, rather than always waiting for a second explicit
+      close.
+    - **Real bug found:** a `.pdf`/`.ico` correctly triggered F42.5's fallback (opened in the
+      user's browser, not embedded) - but the embedded viewer's own content area then showed
+      **nothing** instead of `show_embedded_body`'s `Fallback` message ("... could not be shown
+      inside this window, so it opened in its own window."). This is a genuine rendering defect
+      in the already-shipped T213 code, not a design question - unresolved, not yet investigated
+      further.
+    - **Not checked:** item 1 (input-queue attachment hangs), item 2's own specific "does the
+      renderer paint over the child" question (no stale/torn pixels were reported during the brief
+      check, but resize/move behavior wasn't deliberately stressed), item 3 (DPI scale on a
+      per-monitor-DPI-unaware child), Photos' own fallback, a video player, and Office.
+    - **Decision:** given these two real bugs, `embed_external_viewers` stays at its existing
+      default (`false`, a Settings -> Programs checkbox) rather than being recommended or turned
+      on by default. Enter already opens a file with its registered external handler directly,
+      without going through any of F42's embed code at all, and remains the primary, unaffected
+      way to open a file externally. No code changes were made as a result of this check - this
+      task is being left here, partially checked, for whoever revisits F42 next.
 - **Q240 - Win32 bindings.** *Decision:* module-private `extern "system"` blocks in
   `src/viewer/embed_windows.rs` (the Q83/Q119 pattern), and **no** `windows` or `windows-sys`
   crate. The project has neither (2.35). F41's Q229 option 1 uses the same pattern.
@@ -18993,6 +19023,12 @@ added (Q240).
     and any hang.
   - Write the findings into Q239. If item 2 fails, stop and ask the user (Q239).
   Deps: T213, T214.
+  - Status: **partially checked 2026-11-21** - see Q239 for the two real bugs found (a stuck
+    double-Esc-to-close sequence; a blank window on `Fallback` instead of its message) and what
+    was not yet covered (Photos, video, Office, DPI, the input-queue-hang risk, and a deliberate
+    paint-over stress test). The user decided to stop there and keep `embed_external_viewers` at
+    its default-off setting rather than continue debugging immediately - left unchecked
+    (`[ ]`) since the full list isn't done, not marked done.
 
 ### Tasks for F43 (compare the marked files) and F44 (F1 keyboard shortcuts) (T216-T221)
 
