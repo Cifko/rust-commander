@@ -20120,7 +20120,7 @@ review (CLAUDE.md). T232 and T234 are egui-free.
   `crash_log_t231_e2e.rs` tests' "FAILED" substrings are expected output from their own
   deliberately-panicking nested child processes, not a real failure - reconfirmed independently a
   third time).)*
-- [ ] T234 (F45): `ops/pack.rs`, the egui-free core and the job (F45.5-F45.8, F45.10).
+- [x] T234 (F45): `ops/pack.rs`, the egui-free core and the job (F45.5-F45.8, F45.10).
   - Every 5.24 `ops/pack.rs` item: the constants and messages, `level_label`,
     `default_archive_name`, `pack_ok_enabled`, `archive_file_name`, `PackNameError`,
     `resolve_pack_target` and `pack_job`, with its private helpers and the `write_archive`
@@ -20155,6 +20155,27 @@ review (CLAUDE.md). T232 and T234 are egui-free.
     - a directory junction (`mklink /J`, as `scan.rs`'s tests do) is skipped with Q12's text.
   - No `src/ui/**` changes.
   Deps: T233 (`OpKind::Pack`).
+  *(Done - `src/ops/pack.rs` (new), `tests/pack.rs` (new), `src/ops/mod.rs`, `src/ops/copy.rs`
+  (`owning_source_index` widened to `pub(super)` for reuse, no behavior change). Review round 1:
+  APPROVE with 7 non-blocking MINORs, all fixed anyway given this task's data-safety stakes:
+  progress bytes not counted for failed items; an unbounded temp-file-naming loop with an
+  `unreachable!()` fallback (now bounded, returns a real `io::Error` past the bound); plan totals
+  not adjusted when the target is excluded from its own packed folder; a disk-full test that
+  actually failed at the zip header instead of mid-data; a mis-dated 1979 test; a per-file buffer
+  reallocation; two test gaps (added an F40 extraction+byte+mtime check and a focused
+  `create_temp` numbering test). Review round 2: APPROVE, one more trivial MINOR (the total
+  adjustments could underflow via a narrow TOCTOU window) - fixed with `saturating_sub`. Final
+  review: APPROVE, clean. Tester RESULT: PASS - independently verified every acceptance point and
+  added 6 further tests of its own (mixed readable/unreadable sources in one job; a real
+  byte-size proof that Stored is measurably larger than Deflated; an 8 MiB exact byte-for-byte
+  round trip; cancelling a 40 MiB pack leaves *no* `.part` file under any numbering, verified via
+  a full directory listing rather than guessing the name; a control-character rejection case not
+  already covered; a multi-dot default-name case). Confirmed the module's two documented
+  untestable-without-a-production-change gaps (a mid-stream source-read failure, and the final
+  `BufWriter::into_inner` flush failure) are genuine, not just assumed, after independently
+  trying to find a clean way to close them. `cargo build`/`cargo test`/`cargo clippy -D
+  warnings`/`cargo fmt --check` all clean throughout (T231's `crash_log_t231_e2e.rs` "FAILED"
+  substrings reconfirmed as expected/unrelated noise at every step, not a regression).)*
 - [ ] T235 (F45): `Command::Pack`, `Dialog::Pack`, the dispatch and the confirm (F45.1, F45.2,
   F45.5, F45.11, F45.12).
   - `command.rs`, plus the `app.rs` items of 5.24: the `Dialog::Pack` variant and its hand-written

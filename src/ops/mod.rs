@@ -10,6 +10,7 @@ pub mod copy;
 pub mod delete;
 pub mod mkdir;
 pub mod mv;
+pub mod pack;
 pub mod scan;
 
 /// Which kind of job a [`Destination`] is being resolved/validated for.

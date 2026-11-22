@@ -177,7 +177,11 @@ impl ConflictPolicy {
 /// between two different sources; that's what lets [`execute_plan`] track
 /// per-source completion with a single "current owner" instead of a full
 /// path-to-owner map.
-fn owning_source_index(sources: &[PathBuf], path: &Path) -> Option<usize> {
+///
+/// `pub(super)` (not just module-private) so `ops::pack` (T234, F45.10) can
+/// compute the same per-source ownership for its own `completed`/incomplete-
+/// source bookkeeping, instead of duplicating this exact rule.
+pub(super) fn owning_source_index(sources: &[PathBuf], path: &Path) -> Option<usize> {
     sources.iter().position(|s| path.starts_with(s))
 }
 
