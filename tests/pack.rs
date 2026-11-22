@@ -17,6 +17,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -473,6 +474,7 @@ fn cancel_mid_file_leaves_no_target_and_no_part_file() {
 // ---- F45.10: per-item vs fatal errors --------------------------------
 
 #[test]
+#[cfg(windows)]
 fn unreadable_source_is_a_per_item_error_and_the_rest_still_publishes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = dir.path();
@@ -545,6 +547,7 @@ fn target_folder_deleted_before_the_job_gives_one_fatal_error_and_no_file() {
 }
 
 #[test]
+#[cfg(windows)]
 fn locked_old_target_gives_could_not_be_replaced_and_old_bytes_intact() {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = dir.path();
@@ -738,6 +741,7 @@ fn directory_junction_is_skipped_with_q12_text() {
 /// with no error anywhere under them (F45.10's "the archive is still
 /// completed and published with everything else").
 #[test]
+#[cfg(windows)]
 fn mixed_files_and_folders_with_some_unreadable_and_some_fine() {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = dir.path();

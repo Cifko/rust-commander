@@ -20279,6 +20279,43 @@ active panel's targets into a new `.zip` file in the other panel's folder, throu
 (name + compression level 0-9) and the existing background-job/Queue machinery, exactly as
 designed in 2.38/5.24. No deferred follow-ups remain unassigned for this feature.
 
+- [x] T237 (prerequisite for T73, no F-number - a portability bug in existing test code, found
+  while setting up a real Linux VM to start T73). `cargo test` cannot even compile off Windows
+  today: several Windows-only locked-file test helpers added at various points across this whole
+  session (`std::os::windows::fs::OpenOptionsExt`, `.share_mode(..)`) are missing `#[cfg(windows)]`
+  guards. Known sites so far (there may be others `cargo test` on Linux hasn't reached yet, since
+  it stops at the first compile error per binary): the `#[cfg(test)]` modules in `src/archive/extract.rs`
+  and `src/archive/temp.rs` (the lib's own test build), and `tests/pack.rs` and `tests/move.rs`
+  (integration tests).
+  - Add `#[cfg(windows)]` to each Windows-only locked-file test/helper at these sites (and any
+    other site a Linux `cargo test` compile turns up once these are fixed - keep iterating until a
+    full `cargo test` compiles clean on Linux). Do not change what any test actually checks on
+    Windows - this is a compile-gating fix only, not a logic change.
+  - A test that is Windows-only becomes a no-op on Linux once gated, which is correct: these tests
+    exist to check Windows-specific sharing-violation behavior that doesn't apply elsewhere.
+  - Verify: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings` and
+    `cargo fmt --check` all pass on **both** Windows and the Linux VM after the fix (this is the
+    first task in the project where "all clean" has to be checked on two OSes, since it's purely
+    about cross-OS compilation, not behavior).
+  Deps: none.
+  *(Done - `src/archive/extract.rs`, `src/archive/temp.rs`, `tests/pack.rs`, `tests/move.rs`,
+  `tests/settings.rs`, and 2 further sites the real Linux compile turned up that weren't in the
+  original list: `tests/app.rs` had `use std::path::Path;` wrongly gated `#[cfg(windows)]` even
+  though many portable functions use it; `tests/panel.rs` had the opposite mistake, `Path` and
+  `Command` left unconditional despite only being used inside that file's own `#[cfg(windows)]`
+  `DenyReadGuard`. Review (2 rounds, one per batch of sites): APPROVE both times, no findings -
+  confirmed every gate is at the right granularity and that Windows's own test coverage is
+  unchanged bit-for-bit. Tester RESULT: PASS - independently re-audited every changed import/cfg
+  site for the two failure directions (unconditional code referencing a gated import; a gated
+  import whose only uses are not themselves gated) and confirmed neither occurs anywhere in the 7
+  files. `cargo build`/`cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean on
+  Windows throughout. On the Linux VM (verified directly by the orchestrator over SSH, not by a
+  subagent): the full workspace now genuinely **compiles** under `cargo test` - T237's actual,
+  narrow goal. Running the compiled tests surfaces real Linux *runtime* failures beyond this
+  (Windows drive-letter assumptions and similar) - those are correctly out of this task's scope
+  and are T73's own job, per its task entry's explicit anticipation of marking such tests
+  `#[cfg(windows)]` as part of building the real Unix platform layer.)*
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the

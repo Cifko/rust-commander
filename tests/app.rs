@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::fs::File;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
-#[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(windows)]

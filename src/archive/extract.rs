@@ -929,6 +929,7 @@ mod tests {
     /// `write_chunked`'s own `file` handle) and not yet removed at that
     /// point.
     #[test]
+    #[cfg(windows)]
     fn write_chunked_cancel_with_a_locked_partial_file_reports_the_cleanup_failure() {
         use std::os::windows::fs::OpenOptionsExt;
 

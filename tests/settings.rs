@@ -3,6 +3,7 @@
 //! "movable settings file" decision).
 
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -798,6 +799,7 @@ fn move_settings_succeeds_with_no_pre_existing_old_file() {
 /// the tests above exercise, since they either have no old file, a
 /// deletable one, or fail earlier.
 #[test]
+#[cfg(windows)]
 fn move_settings_succeeds_but_reports_when_the_old_file_cannot_be_deleted() {
     let a = tempfile::tempdir().expect("tempdir");
     let t = tempfile::tempdir().expect("tempdir");

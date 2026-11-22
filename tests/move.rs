@@ -5,6 +5,7 @@
 //! via the target).
 
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -937,6 +938,7 @@ fn f4_4_review_finding_2_new_file_written_into_source_mid_copy_is_not_deleted() 
 /// dropped, per `ops::copy::execute_plan`'s own handling of the same
 /// situation (T14 review finding 1).
 #[test]
+#[cfg(windows)]
 fn f4_5_review_finding_3_unremovable_partial_file_on_cancel_is_reported_as_an_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let base = dir.path();

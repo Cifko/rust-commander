@@ -227,6 +227,7 @@ mod tests {
     /// repeated runs, since nothing else ever removes a locked-and-abandoned
     /// one).
     #[test]
+    #[cfg(windows)]
     fn cleanup_session_tolerates_a_genuinely_locked_file() {
         use std::os::windows::fs::OpenOptionsExt;
 

@@ -2,7 +2,10 @@
 //! per docs/DESIGN.md T4 (F1.8, F1.10, F1.11, F1.16) and T5 (F1.12-F1.14).
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 
 use commander::format::{format_status, PanelSummary};
