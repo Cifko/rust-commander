@@ -257,29 +257,32 @@ pub fn show(
 /// "files" there).
 pub fn progress_unit_label(kind: OpKind) -> &'static str {
     match kind {
-        OpKind::Copy | OpKind::Move => "files",
+        OpKind::Copy | OpKind::Move | OpKind::Pack => "files",
         OpKind::Delete => "items",
     }
 }
 
 /// The strip's operation label for a running job (F3.6: "the operation
-/// (`Copying`)").
+/// (`Copying`)"; F45.9: "Packing" for a Pack job).
 pub fn operation_verb(kind: OpKind) -> &'static str {
     match kind {
         OpKind::Copy => "Copying",
         OpKind::Move => "Moving",
         OpKind::Delete => "Deleting",
+        OpKind::Pack => "Packing",
     }
 }
 
-/// The noun form used by the finished summary ("Copy finished ...", F3.10).
-/// `ui/queue_view.rs` (T40) has its own, differently-formatted `job_title`
-/// helper ("Copy 3 item(s)") rather than reusing this one.
+/// The noun form used by the finished summary ("Copy finished ...", F3.10;
+/// "Pack finished ...", F45.9). `ui/queue_view.rs` (T40) has its own,
+/// differently-formatted `job_title` helper ("Copy 3 item(s)") rather than
+/// reusing this one.
 pub fn operation_noun(kind: OpKind) -> &'static str {
     match kind {
         OpKind::Copy => "Copy",
         OpKind::Move => "Move",
         OpKind::Delete => "Delete",
+        OpKind::Pack => "Pack",
     }
 }
 
@@ -523,6 +526,7 @@ mod tests {
         assert_eq!(operation_verb(OpKind::Copy), "Copying");
         assert_eq!(operation_verb(OpKind::Move), "Moving");
         assert_eq!(operation_verb(OpKind::Delete), "Deleting");
+        assert_eq!(operation_verb(OpKind::Pack), "Packing");
     }
 
     #[test]
@@ -530,6 +534,7 @@ mod tests {
         assert_eq!(progress_unit_label(OpKind::Copy), "files");
         assert_eq!(progress_unit_label(OpKind::Move), "files");
         assert_eq!(progress_unit_label(OpKind::Delete), "items");
+        assert_eq!(progress_unit_label(OpKind::Pack), "files");
     }
 
     #[test]
@@ -537,6 +542,7 @@ mod tests {
         assert_eq!(operation_noun(OpKind::Copy), "Copy");
         assert_eq!(operation_noun(OpKind::Move), "Move");
         assert_eq!(operation_noun(OpKind::Delete), "Delete");
+        assert_eq!(operation_noun(OpKind::Pack), "Pack");
     }
 
     #[test]
@@ -590,8 +596,16 @@ mod tests {
             completed: Vec::new(),
         };
         assert_eq!(
-            finished_clean_text(&finished(OpKind::Delete, cancelled)),
+            finished_clean_text(&finished(OpKind::Delete, cancelled.clone())),
             "Delete cancelled"
+        );
+        assert_eq!(
+            finished_clean_text(&finished(OpKind::Pack, empty_outcome())),
+            "Pack finished"
+        );
+        assert_eq!(
+            finished_clean_text(&finished(OpKind::Pack, cancelled)),
+            "Pack cancelled"
         );
     }
 
@@ -606,8 +620,12 @@ mod tests {
             completed: Vec::new(),
         };
         assert_eq!(
-            finished_error_summary_text(&finished(OpKind::Copy, outcome)),
+            finished_error_summary_text(&finished(OpKind::Copy, outcome.clone())),
             "Copy finished with 2 error(s)"
+        );
+        assert_eq!(
+            finished_error_summary_text(&finished(OpKind::Pack, outcome)),
+            "Pack finished with 2 error(s)"
         );
     }
 
@@ -1365,6 +1383,44 @@ mod tests {
 
         let texts = collect_texts(&output.shapes);
         for expected in ["Moving", "file.txt", "3 / 10 files", "Cancel", "Queue: 0"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected {expected:?} among the painted texts, got {texts:?}"
+            );
+        }
+    }
+
+    /// T233 (F45.9): same check as `running_job_with_progress_shows_verb_name_counter_and_cancel`
+    /// above, for a running `Pack` job - `Packing`, the current file name,
+    /// the `<done> / <total> files` counter (Pack uses the "files" unit, not
+    /// Delete's "items") and `Cancel` are all painted together.
+    #[test]
+    fn running_pack_job_with_progress_shows_verb_name_counter_and_cancel() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let ops = OpsStripState {
+            running: Some(RunningJob {
+                id: fresh_job_id(),
+                meta: meta(OpKind::Pack, 1),
+                progress: Some(crate::jobs::Progress {
+                    current: PathBuf::from("file.txt"),
+                    files_done: 3,
+                    files_total: 10,
+                    bytes_done: 30,
+                    bytes_total: 100,
+                }),
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = show(ui, &ops, now, &palette);
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        for expected in ["Packing", "file.txt", "3 / 10 files", "Cancel", "Queue: 0"] {
             assert!(
                 texts.iter().any(|t| t == expected),
                 "expected {expected:?} among the painted texts, got {texts:?}"

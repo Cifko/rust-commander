@@ -20274,3 +20274,133 @@ fn drop_on_an_archive_panel_still_refuses_even_when_the_dropped_paths_parent_is_
     assert!(state.ops.queued.is_empty());
     assert_archive_unchanged(&zip_path, &before);
 }
+
+// ---- T233 (F45.9): OpKind::Pack through the real top-level render path --
+
+/// Walks a painted frame's shapes collecting every `Shape::Text` galley's
+/// text, the same way `ui/ops_strip.rs`'s own private `collect_texts` test
+/// helper does - duplicated here since that helper is private to its
+/// module and this is a separate integration-test crate.
+fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text_shape) => out.push(text_shape.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    shapes
+        .iter()
+        .flat_map(|clipped| {
+            let mut out = Vec::new();
+            walk(&clipped.shape, &mut out);
+            out
+        })
+        .collect()
+}
+
+/// Independent end-to-end-ish check (tester's own, beyond what T233's
+/// programmer/reviewer tests already cover at the module level): a real
+/// `OpKind::Pack` job, submitted directly through `AppState::submit_job`
+/// exactly as `jobs::JobQueue`/`ops.queued` expect it (bypassing
+/// `Dialog::Transfer`, which is never built with `OpKind::Pack`, F45.9's
+/// own design note), is picked up by the real job-polling loop and painted
+/// by the real top-level `CommanderApp::frame` -> `ui/mod.rs` ->
+/// `ui/ops_strip.rs::show` wiring, not by calling `operation_verb`/`show`
+/// directly. This is one level more "real" than `ops_strip.rs`'s and
+/// `queue_view.rs`'s own new T233 tests (which build an `OpsStripState`/
+/// `RunningJob` by hand and call `show`/the Queue window's render helper
+/// directly): here nothing about the strip's state is constructed by hand
+/// at all - `ops.running` only gets populated because `CommanderApp::frame`
+/// itself calls `self.state.jobs.poll()`/`on_job_events` every pass, the
+/// same as it would for a real Copy/Move/Delete job.
+#[test]
+fn pack_job_submitted_directly_is_painted_as_packing_through_the_real_app_frame() {
+    let (_left, _right, state) = two_panel_state();
+    let mut app = CommanderApp::new(state);
+
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let running_id = app.state.submit_job(
+        job_meta(OpKind::Pack, 3),
+        Box::new(move |_ctx| {
+            let _ = gate_rx.recv();
+            JobOutcome {
+                cancelled: false,
+                errors: Vec::new(),
+                completed: Vec::new(),
+            }
+        }),
+    );
+
+    // Wait until the real job-queue worker thread has actually started the
+    // job (polled the same way `ui/mod.rs`'s own equivalent tests do), so
+    // it's guaranteed to still be running - not queued, not finished - by
+    // the time the frame below is rendered.
+    let start = Instant::now();
+    while app.state.ops.running.is_none() {
+        let events = app.state.jobs.poll();
+        app.state.on_job_events(events);
+        if app.state.ops.running.is_some() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the Pack job to start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.state.ops.running.as_ref().map(|r| r.id),
+        Some(running_id),
+        "sanity: the running job must be the Pack job just submitted"
+    );
+    assert_eq!(
+        app.state.ops.running.as_ref().unwrap().meta.kind,
+        OpKind::Pack
+    );
+
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+    out.textures_delta.clear();
+
+    let texts = collect_painted_texts(&out.shapes);
+    // F45.9: "Packing starting..." (no progress report has arrived yet,
+    // since the job thread is blocked on the gate) and the unaffected
+    // `Queue: 0` button (no *other* job queued behind this one) must both
+    // come from the real strip render, through the real app frame, not
+    // from calling `operation_verb`/`show` in isolation.
+    for expected in ["Packing", "starting...", "Queue: 0"] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "expected {expected:?} among the real app frame's painted texts, got {texts:?}"
+        );
+    }
+    // F45.9's running verb is specifically "Packing", never Copy/Move/
+    // Delete's own verbs - pins that the real dispatch picked the right
+    // label function's Pack arm, not some other arm by coincidence.
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "Copying" || t == "Moving" || t == "Deleting"),
+        "must not show any other operation's verb for a Pack job, got {texts:?}"
+    );
+
+    // Let the blocking job finish so the worker thread isn't left hanging,
+    // mirroring every other gated-job test in this file.
+    let _ = gate_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.state.ops.running.is_some() && Instant::now() < deadline {
+        let events = app.state.jobs.poll();
+        app.state.on_job_events(events);
+        if app.state.ops.running.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

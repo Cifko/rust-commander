@@ -1257,9 +1257,10 @@ pub fn read_only_message(archive_shown: &str) -> String {
     )
 }
 
-/// F40.9: the fixed text shown when a Copy/Move target is inside an archive.
-/// `kind` picks "copy" or "move" (reusing [`OpKind::verb`], the same wording
-/// `ops::validate`'s own errors use).
+/// F40.9: the fixed text shown when a Copy/Move/Pack target is inside an
+/// archive. `kind` picks "copy", "move" or "pack" (reusing [`OpKind::verb`],
+/// the same wording `ops::validate`'s own errors use - except `pack`, which
+/// `validate` itself never sees, F45.2 step 6).
 pub fn copy_into_message(kind: OpKind, target_shown: &str) -> String {
     format!(
         "Cannot {} into \"{target_shown}\": the archive is read-only.",
@@ -2787,6 +2788,11 @@ mod tests {
         assert_eq!(
             copy_into_message(OpKind::Move, r"C:\dl\pack.zip\docs"),
             "Cannot move into \"C:\\dl\\pack.zip\\docs\": the archive is read-only."
+        );
+        // T233 (F45.2 step 6): the same wording, verb "pack".
+        assert_eq!(
+            copy_into_message(OpKind::Pack, r"C:\dl\pack.zip\docs"),
+            "Cannot pack into \"C:\\dl\\pack.zip\\docs\": the archive is read-only."
         );
     }
 

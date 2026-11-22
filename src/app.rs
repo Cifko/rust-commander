@@ -5403,6 +5403,7 @@ impl AppState {
             OpKind::Copy => remote_copy_job(endpoint_sources, transfer_dest),
             OpKind::Move => remote_move_job(endpoint_sources, transfer_dest),
             OpKind::Delete => unreachable!("Dialog::Transfer is never built with OpKind::Delete"),
+            OpKind::Pack => unreachable!("Dialog::Transfer is never built with OpKind::Pack"),
         };
         self.submit_job(job_meta, run);
     }
@@ -6961,6 +6962,7 @@ impl AppState {
             OpKind::Copy => remote_copy_job(endpoint_sources, transfer_dest),
             OpKind::Move => remote_move_job(endpoint_sources, transfer_dest),
             OpKind::Delete => unreachable!("Dialog::Transfer is never built with OpKind::Delete"),
+            OpKind::Pack => unreachable!("Dialog::Transfer is never built with OpKind::Pack"),
         };
         self.submit_job(job_meta, run);
     }
@@ -7346,6 +7348,9 @@ impl AppState {
                             OpKind::Move => move_job(sources, dest),
                             OpKind::Delete => {
                                 unreachable!("Dialog::Transfer is never built with OpKind::Delete")
+                            }
+                            OpKind::Pack => {
+                                unreachable!("Dialog::Transfer is never built with OpKind::Pack")
                             }
                         };
                         self.submit_job(meta, run);
@@ -9003,6 +9008,7 @@ pub fn transfer_title(kind: OpKind) -> &'static str {
         OpKind::Copy => "Copy",
         OpKind::Move => "Move",
         OpKind::Delete => unreachable!("Dialog::Transfer is never built with OpKind::Delete"),
+        OpKind::Pack => unreachable!("Dialog::Transfer is never built with OpKind::Pack"),
     }
 }
 
@@ -9021,6 +9027,9 @@ pub fn transfer_prompt(kind: OpKind, sources: &[PathBuf]) -> String {
                 OpKind::Delete => {
                     unreachable!("Dialog::Transfer is never built with OpKind::Delete")
                 }
+                OpKind::Pack => {
+                    unreachable!("Dialog::Transfer is never built with OpKind::Pack")
+                }
             }
         }
         many => {
@@ -9029,6 +9038,9 @@ pub fn transfer_prompt(kind: OpKind, sources: &[PathBuf]) -> String {
                 OpKind::Move => "Move",
                 OpKind::Delete => {
                     unreachable!("Dialog::Transfer is never built with OpKind::Delete")
+                }
+                OpKind::Pack => {
+                    unreachable!("Dialog::Transfer is never built with OpKind::Pack")
                 }
             };
             format!("{verb} {} item(s) to", many.len())

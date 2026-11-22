@@ -232,7 +232,10 @@ fn show_content(
                         progress.files_total,
                         progress_unit_label(running.meta.kind)
                     ));
-                    if matches!(running.meta.kind, OpKind::Copy | OpKind::Move) {
+                    if matches!(
+                        running.meta.kind,
+                        OpKind::Copy | OpKind::Move | OpKind::Pack
+                    ) {
                         ui.label(bytes_line(progress));
                     }
                     let frac = progress_fraction(progress.bytes_done, progress.bytes_total);
@@ -452,10 +455,33 @@ mod tests {
         }
     }
 
+    /// T233 (F45.9): a Pack job's `JobMeta` - three sources from the same
+    /// panel folder, packed into `C:\u\a.zip`.
+    fn pack_meta() -> JobMeta {
+        JobMeta {
+            kind: OpKind::Pack,
+            sources: vec![
+                PathBuf::from(r"C:\t\a.txt"),
+                PathBuf::from(r"C:\t\b.md"),
+                PathBuf::from(r"C:\t\docs"),
+            ],
+            destination: Some(PathBuf::from(r"C:\u\a.zip")),
+        }
+    }
+
     #[test]
     fn job_title_examples() {
         assert_eq!(job_title(&copy_meta_with_destination()), "Copy 2 item(s)");
         assert_eq!(job_title(&delete_meta()), "Delete 1 item(s)");
+        assert_eq!(job_title(&pack_meta()), "Pack 3 item(s)");
+    }
+
+    /// T233 (F45.9): a Pack job's `to_line` is the full path of the zip file
+    /// (`job_title`/`from_line` need no Pack-specific change, F45.9's
+    /// "Labels" - this pins `to_line` the same way).
+    #[test]
+    fn pack_job_to_line() {
+        assert_eq!(to_line(&pack_meta()), Some(r"To: C:\u\a.zip".to_string()));
     }
 
     #[test]
@@ -1150,6 +1176,48 @@ mod tests {
                 !texts.iter().any(|t| t == absent),
                 "conflict button {absent:?} must not show while no conflict is pending, \
                  got {texts:?}"
+            );
+        }
+    }
+
+    /// T233 (F45.9): the same per-field check as
+    /// `running_section_with_progress_shows_every_f16_2_field` above, for a
+    /// running `Pack` job - `Pack <N> item(s)`, `Packing`'s own unit
+    /// ("files", not Delete's "items") in the `<done> / <total> files`
+    /// counter, and the bytes line (shown for Pack same as Copy/Move,
+    /// unlike Delete) are all painted together.
+    #[test]
+    fn running_pack_job_with_progress_shows_every_f16_2_field() {
+        let id = fresh_job_id();
+        let progress = Progress {
+            current: PathBuf::from(r"C:\u\b.txt"),
+            files_done: 1,
+            files_total: 2,
+            bytes_done: 1_234,
+            bytes_total: 5_678_901,
+        };
+        let ops = OpsStripState {
+            running: Some(RunningJob {
+                id,
+                meta: pack_meta(),
+                progress: Some(progress),
+            }),
+            ..Default::default()
+        };
+        let texts = render(&ops);
+        for expected in [
+            "Running",
+            "Pack 3 item(s)",
+            r"From: C:\t",
+            r"To: C:\u\a.zip",
+            r"Current: C:\u\b.txt",
+            "1 / 2 files",
+            "1,234 / 5,678,901 bytes",
+            "Cancel",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected {expected:?} among the painted texts, got {texts:?}"
             );
         }
     }

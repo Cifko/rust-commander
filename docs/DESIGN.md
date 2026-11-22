@@ -20090,7 +20090,7 @@ review (CLAUDE.md). T232 and T234 are egui-free.
   `tests/crash_log_t231_e2e.rs` (its temp-dir-fallback e2e test touches real machine-wide
   `%TEMP%\crash.log` state) - not part of this task, flagged for awareness only. `cargo build`/
   `cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean throughout.)*
-- [ ] T233 (F45): `OpKind::Pack` and its texts (F45.9).
+- [x] T233 (F45): `OpKind::Pack` and its texts (F45.9).
   - `OpKind::Pack` with `verb() == "pack"`. The `unreachable!` arms next to every existing
     `OpKind::Delete` one in the Transfer code (5.24 "Labels"). `ops_strip.rs`'s three label
     functions, and `queue_view.rs`'s bytes-line condition.
@@ -20104,6 +20104,22 @@ review (CLAUDE.md). T232 and T234 are egui-free.
       window) of a running Pack job with progress, showing `Packing`, `files` and the bytes line.
   - Needs ux-reviewer APPROVE (touches `src/ui/ops_strip.rs`, `src/ui/queue_view.rs`).
   Deps: none.
+  *(Done - `src/ops/mod.rs`, `src/app.rs`, `src/ui/ops_strip.rs`, `src/ui/queue_view.rs`,
+  `src/archive/mod.rs`. Code review: APPROVE, no findings (confirmed every `OpKind::Delete`
+  unreachable-arm site got a matching Pack arm, and that no arm is reachable yet since nothing
+  constructs `OpKind::Pack` outside tests). UX review: APPROVE, no findings - wording ("Packing" /
+  "Pack" / "files") and the bytes-line decision both match the existing Copy/Move pattern; one
+  non-blocking forward note for T234/T235's job wiring (`Current:` should show the source file
+  being read, not the destination) - not applicable to this task's scope. Tester RESULT: PASS -
+  independently audited every exhaustive `OpKind` match project-wide for a missing Pack arm (none
+  found), confirmed the ux-reviewer's forward note needs no change here, and added one further
+  end-to-end test submitting a real `OpKind::Pack` job directly through `AppState::submit_job`
+  (bypassing `Dialog::Transfer`) and rendering a full real `CommanderApp::frame`, confirming
+  "Packing" is genuinely painted with no hand-built strip state. `cargo build`/`cargo test`/
+  `cargo clippy -D warnings`/`cargo fmt --check` all clean throughout (the T231
+  `crash_log_t231_e2e.rs` tests' "FAILED" substrings are expected output from their own
+  deliberately-panicking nested child processes, not a real failure - reconfirmed independently a
+  third time).)*
 - [ ] T234 (F45): `ops/pack.rs`, the egui-free core and the job (F45.5-F45.8, F45.10).
   - Every 5.24 `ops/pack.rs` item: the constants and messages, `level_label`,
     `default_archive_name`, `pack_ok_enabled`, `archive_file_name`, `PackNameError`,

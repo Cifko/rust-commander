@@ -18,24 +18,31 @@ pub mod scan;
 /// (F5 targets don't have a destination), but it's part of the same enum
 /// per DESIGN.md section 5's `ops/mod.rs` sketch, since `jobs::JobQueue`
 /// (T12) and the eventual `submit` entry point key everything off one
-/// `OpKind`.
+/// `OpKind`. `Pack` (F45, T233) likewise never goes through
+/// `resolve_destination`/`validate` - packing has its own target resolution
+/// (`ops::pack::resolve_pack_target`) - and is never used to build a
+/// `Dialog::Transfer` (F15/F16's strip/Queue only show `Copy`/`Move`/`Delete`
+/// that way); every exhaustive match over `OpKind` in that Transfer-only code
+/// has an `unreachable!` arm for it, same as it already does for `Delete`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpKind {
     Copy,
     Move,
     Delete,
+    Pack,
 }
 
 impl OpKind {
     /// The verb used in `validate`'s error messages ("Cannot {verb} a file
     /// onto itself", F3.4/F4.2). `pub(crate)` so `archive::copy_into_message`
-    /// (F40.9) can reuse the exact same "copy"/"move" wording instead of
-    /// duplicating it.
+    /// (F40.9) can reuse the exact same "copy"/"move"/"pack" wording instead
+    /// of duplicating it.
     pub(crate) fn verb(self) -> &'static str {
         match self {
             OpKind::Copy => "copy",
             OpKind::Move => "move",
             OpKind::Delete => "delete",
+            OpKind::Pack => "pack",
         }
     }
 }
