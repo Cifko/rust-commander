@@ -223,4 +223,15 @@ pub enum Command {
     /// `AppState::open_key_help` directly instead of going through a
     /// `Command` (5.23 "Dispatch (F44)").
     ShowKeyHelp,
+    /// F45.1: Alt+F5 packs the active panel's targets (F1.13) into a new
+    /// `.zip` file in the other panel's folder. `ui/keys.rs::map_key` maps
+    /// Alt+F5 to this from T236 onward - this task (T235) only adds the
+    /// variant and `AppState::dispatch`'s arm; nothing produces it yet, so
+    /// no user-reachable path opens `Dialog::Pack`'s still-unrendered
+    /// `ui/dialogs.rs::show` arm before then. `AppState::dispatch` opens the
+    /// (modal) Pack dialog (`Dialog::Pack`, F45.3) after F45.2's refusals,
+    /// or shows one of F45.2's Error messages, or does nothing at all for
+    /// an empty target set, exactly as F5/F6 do for `Command::Copy`/
+    /// `Command::Move`.
+    Pack,
 }

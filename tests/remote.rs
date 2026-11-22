@@ -22,11 +22,13 @@ use std::time::{Duration, Instant};
 
 use commander::app::{confirm_permanent_delete_message, AppState, Dialog, HostKeyPrompt, Side};
 use commander::archive::temp::TempFiles;
+use commander::archive::{ArchiveFormat, ArchiveIndex, RawMember};
 use commander::command::Command;
 use commander::fs::{Entry, EntryKind};
 use commander::jobs::ConflictChoice;
 use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::net::{timeout_message, Credentials};
+use commander::ops::pack::{pack_into_remote_message, PACK_REMOTE_SOURCE_ERROR};
 use commander::ops::OpKind;
 use commander::panel::PanelState;
 use commander::remote::localdir::{Call, FakeConnector, LocalDirFs};
@@ -4003,6 +4005,135 @@ fn f41_15_compare_marked_mode_refuses_a_remote_active_panel() {
         other => panic!("expected Dialog::Error, got {other:?}"),
     }
     assert!(rig.state.compares.is_empty());
+}
+
+// ---- F45.2: `Command::Pack`'s remote-panel refusals (task T235) -----------
+//
+// T235's own `tests/app.rs` fixture (`pack_remote_loc`) only tagged
+// `panel.remote = Some(..)` onto a panel whose `path`/`entries` stayed a
+// plain local tempdir - good enough to prove `AppState::dispatch` reads
+// `PanelState::remote`, but never actually exercising a real `sftp://`
+// shown path or real remote entries. These tests build the remote panel
+// for real, through `rig()`/`connected()` (`open_typed_path` -> the worker
+// thread -> `poll_net`, F41.1-F41.3), exactly like `f41_15_compare_refuses_
+// a_remote_cursor_file_on_the_left` above - so the exact spec-shaped text
+// (`sftp://bob@srv/home/bob`, not a local path) is what gets asserted.
+
+/// F45.2 step 4: the active panel being a real, connected remote panel is
+/// refused with `PACK_REMOTE_SOURCE_ERROR`'s exact text.
+#[test]
+fn f45_2_step4_active_panel_remote_shows_the_pack_remote_source_error() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::Pack);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, PACK_REMOTE_SOURCE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(rig.state.ops.queued.is_empty());
+}
+
+/// F45.2 step 7: the *inactive* panel being a real, connected remote panel
+/// is refused with `pack_into_remote_message`'s exact text, built from the
+/// real `sftp://bob@srv/home/bob` shown path `open_typed_path`/`poll_net`
+/// actually land the panel on - not a placeholder or a local path.
+#[test]
+fn f45_2_step7_inactive_panel_remote_shows_the_pack_into_remote_message() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Right);
+    rig.state.active = Side::Left;
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(left_dir.path().join("a.txt"), b"x").expect("write a.txt");
+    rig.state.left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    focus_row(&mut rig.state.left, "a.txt");
+
+    let expected_shown = rig.state.display_path(&rig.state.right.path);
+    assert!(
+        expected_shown.starts_with("sftp://bob@srv/"),
+        "sanity: a real remote shown path, not a local one - got {expected_shown:?}"
+    );
+
+    rig.state.dispatch(Command::Pack);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(message, &pack_into_remote_message(&expected_shown))
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(rig.state.ops.queued.is_empty());
+}
+
+/// F45.2's dispatch order, MINOR finding: step 3 (no target) must win over
+/// step 4 (active panel remote) - a remote active panel with the cursor on
+/// `[..]` and nothing marked still does nothing at all, not
+/// `PACK_REMOTE_SOURCE_ERROR`. Proves the empty-target check genuinely runs
+/// first, not just that it happens to agree with the remote check here.
+#[test]
+fn f45_2_step3_wins_over_step4_for_a_remote_panels_parent_row() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let parent_idx = rig
+        .state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.kind == EntryKind::Parent)
+        .expect("the connected home folder has a parent row");
+    rig.state.left.cursor = parent_idx;
+
+    rig.state.dispatch(Command::Pack);
+
+    assert_eq!(
+        rig.state.dialog, None,
+        "no target must win over the active-remote refusal"
+    );
+    assert!(rig.state.ops.queued.is_empty());
+}
+
+/// F45.2's dispatch order, MINOR finding: step 4 (active panel remote) must
+/// win over step 6 (inactive panel inside an archive) - with both states
+/// true at once, `PACK_REMOTE_SOURCE_ERROR` is shown, never the archive's
+/// `copy_into_message`. Proves the active-remote check genuinely runs
+/// before the inactive-panel checks, not just that it happens to be checked
+/// at all.
+#[test]
+fn f45_2_step4_wins_over_step6_when_both_apply_at_once() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    // A minimal, in-memory one-file archive index (never written to disk,
+    // never read by this test) on the *inactive* (right) panel - only
+    // `PanelState::archive.is_some()` is read by `Command::Pack`'s dispatch
+    // arm, so there is nothing else to build here.
+    let index = ArchiveIndex::from_members(
+        PathBuf::from("pack.zip"),
+        ArchiveFormat::Zip,
+        vec![RawMember {
+            index: 0,
+            name: "readme.txt".to_string(),
+            is_dir: false,
+            size: 4,
+            modified: None,
+            encrypted: false,
+            skip: false,
+        }],
+    );
+    rig.state.right.archive = Some(Arc::new(index));
+
+    rig.state.dispatch(Command::Pack);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, PACK_REMOTE_SOURCE_ERROR),
+        other => panic!(
+            "expected the active-remote refusal to win over the inactive archive one, got {other:?}"
+        ),
+    }
+    assert!(rig.state.ops.queued.is_empty());
 }
 
 /// F41.15 "F21 command line": a command typed while the active panel is

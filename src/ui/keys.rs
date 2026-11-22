@@ -1230,6 +1230,18 @@ mod tests {
         assert_eq!(map_key(Key::F4, Modifiers::ALT), None);
     }
 
+    /// T235 independent verification (F45.1): `Command::Pack` is not yet
+    /// reachable through the keyboard - `map_key`'s Alt branch still falls
+    /// through to `None` for F5, exactly like every other Alt+Fn key this
+    /// task doesn't map. T235 only adds `Command::Pack`/`Dialog::Pack`
+    /// themselves and wires them up for direct dispatch; T236 is the task
+    /// that adds the `Key::F5 => Some(Command::Pack)` arm here and updates
+    /// this test alongside it (the design's own task note for T236 says so).
+    #[test]
+    fn alt_f5_does_not_map_to_pack_yet() {
+        assert_eq!(map_key(Key::F5, Modifiers::ALT), None);
+    }
+
     /// F20.1: `map_command_line_key` maps the same two Alt keys, and nothing
     /// else new. Plain F1 now opens the Keyboard shortcuts window (F44.1,
     /// T217) - see `plain_f1_opens_key_help`.

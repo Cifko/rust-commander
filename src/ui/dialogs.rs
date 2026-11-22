@@ -467,6 +467,10 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
         }
         // `HostKey` (T198) has only buttons, no text field.
         Dialog::HostKey { .. } => false,
+        // F45.3/5.24: the field's id, named in the interfaces list -
+        // `show_pack` (T236) does not exist yet, but the id is already
+        // fixed here so the two can never drift apart once it does.
+        Dialog::Pack { .. } => id == egui::Id::new("pack_dialog").with("name_field"),
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
 }
@@ -492,7 +496,8 @@ pub(crate) fn has_live_text_field(dialog: &Dialog) -> bool {
         Dialog::MkDir { .. }
         | Dialog::Transfer { .. }
         | Dialog::Credentials { .. }
-        | Dialog::RemoteCredentials { .. } => true,
+        | Dialog::RemoteCredentials { .. }
+        | Dialog::Pack { .. } => true,
         // `HostKey` (T198) has only buttons, no text field - see
         // `is_live_text_field`'s matching arm above.
         Dialog::HostKey { .. } => false,
@@ -621,6 +626,11 @@ pub fn show(
         Dialog::HostKey { server, kind, .. } => {
             show_host_key(ctx, server, kind, just_opened, palette)
         }
+        // T235 interim arm: `Dialog::Pack` can be built by `Command::Pack`'s
+        // dispatch (`app.rs`, this task) but Alt+F5 is not mapped yet, so no
+        // user-reachable path can open it before T236 replaces this with
+        // the real `show_pack` (F45.3/F45.4).
+        Dialog::Pack { .. } => None,
     }
 }
 

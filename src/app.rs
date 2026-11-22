@@ -29,7 +29,7 @@ use crate::command::Command;
 use crate::compare::Compare;
 use crate::dnd::{drag_out_items, plan_drop, DragError, DragOut, DropPlan};
 use crate::fs::volume::{LabelLookup, VolumeLabels};
-use crate::fs::{is_root, list_drives, read_dir, EntryKind, ListError};
+use crate::fs::{is_root, list_drives, read_dir, Entry, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::launch::{self, LaunchRequest, Launcher};
 use crate::net::worker::{self, NetFailure, NetJob, NetResult};
@@ -42,6 +42,10 @@ use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, PermanentDelete, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
+use crate::ops::pack::{
+    default_archive_name, pack_into_remote_message, pack_job, pack_ok_enabled, resolve_pack_target,
+    PACK_REMOTE_SOURCE_ERROR,
+};
 use crate::ops::{
     is_same_or_within, normalize_lexically, resolve_destination, resolve_destination_with,
     validate, Destination, OpError, OpKind,
@@ -249,6 +253,29 @@ pub enum Dialog {
         server: ServerKey,
         kind: HostKeyPrompt,
     },
+    /// F45.3's Pack confirm dialog, opened by `Command::Pack`'s dispatch arm
+    /// (F45.2 step 6): `sources` are the operation's targets (F1.13), fixed
+    /// for the life of the dialog, as `Dialog::Transfer`'s own `sources`.
+    /// `folder` is the *inactive* panel's real `path`, captured once when
+    /// the dialog opened - `confirm_dialog`'s `Dialog::Pack` arm resolves
+    /// the final target against this, never against whatever the inactive
+    /// panel shows by the time OK is pressed (as `Dialog::Transfer` already
+    /// captures `source_remote` once, rather than re-reading a panel that
+    /// may have navigated elsewhere in the meantime). `folder_shown` is
+    /// `folder`'s `display_path` (F23.6), used in the prompt and in every
+    /// F45.5 error text. `name` is live-bound to the field, exactly as
+    /// `Dialog::MkDir`'s `text` is. `level` is live-bound to the compression
+    /// level combo (F45.3/F45.4), `0..=9`. `error` is F45.5's inline error
+    /// line, set by `confirm_dialog` when `resolve_pack_target` rejects the
+    /// current `name`, keeping the dialog open.
+    Pack {
+        sources: Vec<PathBuf>,
+        folder: PathBuf,
+        folder_shown: String,
+        name: String,
+        level: u8,
+        error: Option<String>,
+    },
 }
 
 /// [`Dialog::HostKey`]'s two cases (F41.4): a server never seen before, or
@@ -350,6 +377,26 @@ impl std::fmt::Debug for Dialog {
                 .field("url", url)
                 .field("server", server)
                 .field("kind", kind)
+                .finish(),
+            // F45: no secret fields, so this arm is a plain field-by-field
+            // print, same as `MkDir`/`ConfirmDelete` above - the hand-
+            // written `Debug` only ever needs to *redact* something, never
+            // to hide a whole variant.
+            Dialog::Pack {
+                sources,
+                folder,
+                folder_shown,
+                name,
+                level,
+                error,
+            } => f
+                .debug_struct("Pack")
+                .field("sources", sources)
+                .field("folder", folder)
+                .field("folder_shown", folder_shown)
+                .field("name", name)
+                .field("level", level)
+                .field("error", error)
                 .finish(),
         }
     }
@@ -2649,6 +2696,53 @@ impl AppState {
                     });
                 }
             }
+            // F45.1/F45.2: opens the Pack confirm dialog for the active
+            // panel's targets (F1.13 - "no target means nothing happens" is
+            // exactly `targets()` returning empty here, same shape as
+            // `Command::Copy`/`Command::Move`/`Command::Delete` above). The
+            // dispatch guards above already cover F45.2 steps 1-2 (the
+            // active panel's own share-list/archive refusals); this arm
+            // covers the rest, in F45.2's exact order: step 3 (no target),
+            // step 4 (the active panel is remote), step 5 (the inactive
+            // panel is a share list), step 6 (the inactive panel is inside
+            // an archive, `copy_into_message` with the `pack` verb) and
+            // step 7 (the inactive panel is remote). Shares (F23) are
+            // refused on neither side (Q258) - there is no guard for them
+            // here, on either panel.
+            Command::Pack => {
+                let sources = self.active_panel().targets();
+                if !sources.is_empty() {
+                    if self.active_panel().remote.is_some() {
+                        self.show_error(PACK_REMOTE_SOURCE_ERROR.to_string());
+                    } else if self.share_list_server(self.inactive_side()).is_some() {
+                        let message = not_a_folder_target_message(
+                            &self.display_path(&self.inactive_panel().path),
+                        );
+                        self.show_error(message);
+                    } else if self.inactive_panel().archive.is_some() {
+                        let shown = self.display_path(&self.inactive_panel().path);
+                        self.show_error(copy_into_message(OpKind::Pack, &shown));
+                    } else if self.inactive_panel().remote.is_some() {
+                        let shown = self.display_path(&self.inactive_panel().path);
+                        self.show_error(pack_into_remote_message(&shown));
+                    } else {
+                        let single = single_source_entry(self.active_panel(), &sources);
+                        let active_shown = self.display_path(&self.active_panel().path);
+                        let name = default_archive_name(single, &active_shown);
+                        let folder = self.inactive_panel().path.clone();
+                        let folder_shown = self.display_path(&folder);
+                        let level = self.settings.pack.effective_level();
+                        self.replace_dialog(Dialog::Pack {
+                            sources,
+                            folder,
+                            folder_shown,
+                            name,
+                            level,
+                            error: None,
+                        });
+                    }
+                }
+            }
             // F10.1/F10.3: opens the (non-modal) Settings window with a
             // draft copy of the current settings (F6.3 - the window edits a
             // draft, never `self.settings` directly), unless it is already
@@ -3515,6 +3609,24 @@ impl AppState {
     /// for this session, no Error dialog or message is shown, and the
     /// result is simply dropped.
     fn save_history(&mut self) {
+        if let Some(loc) = &self.settings_location {
+            let _ = settings::save_to(&loc.file(), &self.settings);
+        }
+    }
+
+    /// F45.12: called by `confirm_dialog`'s `Dialog::Pack` arm on OK. Sets
+    /// `settings.pack.level` when `level` differs from it, then saves the
+    /// whole file at once - the same "set if it differs, then save
+    /// silently" shape as `save_window_settings`, and the same silent
+    /// failure (including no settings location at all, F6.9) as
+    /// `save_history` above (Q151's precedent). Cancel never calls this, so
+    /// the remembered level never changes there.
+    fn save_pack_level(&mut self, level: u8) {
+        let level = i64::from(level);
+        if level == self.settings.pack.level {
+            return;
+        }
+        self.settings.pack.level = level;
         if let Some(loc) = &self.settings_location {
             let _ = settings::save_to(&loc.file(), &self.settings);
         }
@@ -7457,6 +7569,47 @@ impl AppState {
                     self.submit_job(meta, run);
                 }
             }
+            // F45.5: OK. Mirrors `Dialog::Transfer`'s own "resolve, then
+            // validate, then close+submit" shape above - `pack_ok_enabled`
+            // is the field-emptiness check (`transfer_ok_enabled`'s
+            // parallel), and `resolve_pack_target`'s four checks are the
+            // parallel of `resolve_destination`/`validate`. `name` is
+            // intentionally *not* re-read against the inactive panel's
+            // current path: `folder`/`folder_shown` were captured once when
+            // the dialog opened (this variant's own doc comment), exactly
+            // as `Dialog::Transfer`'s `source_remote` is.
+            Some(Dialog::Pack {
+                sources,
+                folder,
+                folder_shown,
+                name,
+                level,
+                ..
+            }) => {
+                if !pack_ok_enabled(name) {
+                    return;
+                }
+                match resolve_pack_target(folder, folder_shown, name) {
+                    Err(e) => {
+                        if let Some(Dialog::Pack { error, .. }) = &mut self.dialog {
+                            *error = Some(e.to_string());
+                        }
+                    }
+                    Ok(target) => {
+                        let sources = sources.clone();
+                        let level = *level;
+                        self.dialog = None;
+                        self.save_pack_level(level);
+                        let meta = JobMeta {
+                            kind: OpKind::Pack,
+                            sources: sources.clone(),
+                            destination: Some(target.clone()),
+                        };
+                        let run = pack_job(sources, target, level);
+                        self.submit_job(meta, run);
+                    }
+                }
+            }
             Some(Dialog::Error { .. }) => self.dialog = None,
             // F17.2/F17.3's Yes (5.4 "Close handling" step 3): with no
             // operation in progress and "Don't ask again" ticked, turns the
@@ -8607,10 +8760,10 @@ fn is_history_command(cmd: &Command) -> bool {
 
 /// Whether `cmd` is one of the commands F23.14 "Working in the share list"
 /// (T81) says do nothing at all while the active panel shows a share list:
-/// marking, `MkDir` (F7), `Copy`/`Move` (F5/F6), `Delete` (F8) and `View`/
-/// `Edit` (F3/F4). `GoUp`/`GoRoot` are not here - they already do nothing in
-/// a share list through `floor` (F23.4) - and neither is `Enter`, which
-/// `enter_row` handles itself.
+/// marking, `MkDir` (F7), `Copy`/`Move` (F5/F6), `Delete` (F8), `View`/
+/// `Edit` (F3/F4), and - F45.2 step 1 - `Pack` (Alt+F5). `GoUp`/`GoRoot` are
+/// not here - they already do nothing in a share list through `floor`
+/// (F23.4) - and neither is `Enter`, which `enter_row` handles itself.
 fn is_blocked_in_share_list(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -8626,19 +8779,21 @@ fn is_blocked_in_share_list(cmd: &Command) -> bool {
             | Command::Delete
             | Command::View
             | Command::Edit
+            | Command::Pack
     )
 }
 
 /// Whether `cmd` is one of the commands F40.9 "Read-only: what is refused"
 /// (T185) says show `read_only_message` and change nothing while the active
-/// panel is inside an archive: `MkDir` (F7), `Move` (F6), `Delete` (F8) and
-/// `Edit` (F4). `Copy` (F5) is not here - it is the one write-ish command
-/// F40.7 explicitly allows inside an archive - and neither is `View` (F3),
-/// which views a member's bytes rather than writing anything.
+/// panel is inside an archive: `MkDir` (F7), `Move` (F6), `Delete` (F8),
+/// `Edit` (F4), and - F45.2 step 2 - `Pack` (Alt+F5). `Copy` (F5) is not
+/// here - it is the one write-ish command F40.7 explicitly allows inside an
+/// archive - and neither is `View` (F3), which views a member's bytes
+/// rather than writing anything.
 fn is_blocked_in_archive(cmd: &Command) -> bool {
     matches!(
         cmd,
-        Command::MkDir | Command::Move | Command::Delete | Command::Edit
+        Command::MkDir | Command::Move | Command::Delete | Command::Edit | Command::Pack
     )
 }
 
@@ -8733,6 +8888,19 @@ fn single_source_kind(panel: &PanelState, sources: &[PathBuf]) -> Option<EntryKi
         .iter()
         .find(|entry| panel.child_path(&entry.name) == *only)
         .map(|entry| entry.kind)
+}
+
+/// `single_source_kind`'s own twin for F45/Q250's `default_archive_name`:
+/// the sources' one panel `Entry` (never just its `EntryKind`) when there is
+/// exactly one target, found the exact same way - `None` for more than one
+/// target, or a single one that can no longer be found in the listing (a
+/// stale cursor).
+fn single_source_entry<'a>(panel: &'a PanelState, sources: &[PathBuf]) -> Option<&'a Entry> {
+    let [only] = sources else { return None };
+    panel
+        .entries
+        .iter()
+        .find(|entry| panel.child_path(&entry.name) == *only)
 }
 
 /// `single_source_kind`'s remote parallel (review BLOCKER B4): `names`

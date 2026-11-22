@@ -20176,7 +20176,7 @@ review (CLAUDE.md). T232 and T234 are egui-free.
   trying to find a clean way to close them. `cargo build`/`cargo test`/`cargo clippy -D
   warnings`/`cargo fmt --check` all clean throughout (T231's `crash_log_t231_e2e.rs` "FAILED"
   substrings reconfirmed as expected/unrelated noise at every step, not a regression).)*
-- [ ] T235 (F45): `Command::Pack`, `Dialog::Pack`, the dispatch and the confirm (F45.1, F45.2,
+- [x] T235 (F45): `Command::Pack`, `Dialog::Pack`, the dispatch and the confirm (F45.1, F45.2,
   F45.5, F45.11, F45.12).
   - `command.rs`, plus the `app.rs` items of 5.24: the `Dialog::Pack` variant and its hand-written
     `Debug` arm, the dispatch arm, the two guard lists, `confirm_dialog`'s arm and
@@ -20199,6 +20199,26 @@ review (CLAUDE.md). T232 and T234 are egui-free.
       follow F45.11.
   - Needs ux-reviewer APPROVE (touches `src/ui/dialogs.rs`).
   Deps: T232, T233, T234.
+  *(Done - `src/command.rs`, `src/app.rs`, `src/ui/dialogs.rs` (interim arm only), `tests/app.rs`,
+  `tests/remote.rs`. Review round 1: CHANGES_REQUESTED (MAJOR - the remote-panel test fixtures
+  were a shortcut that tagged `remote` onto an otherwise-local panel, so no test actually proved
+  the spec's real remote-path error text; fixed by moving those tests to `tests/remote.rs` through
+  the real `rig()`/`connected()` seam. MINOR - no test proved refusal-ordering precedence when two
+  bad states applied at once; added). Review round 2: APPROVE, no further findings - production
+  code (`app.rs`/`command.rs`/`dialogs.rs`) was already correct both rounds, only test fidelity
+  needed fixing. UX review (on the original diff, unaffected by the test-only fix round): APPROVE,
+  one optional non-blocking wording note for the designer about the reused archive-refusal text's
+  "read-only" framing being a slightly odd fit for Pack - not a defect, left for later. Tester
+  RESULT: PASS - confirmed `Dialog::Pack` has no reachable path except through
+  `Command::Pack`'s own dispatch arm (nothing else constructs it, and Alt+F5 still doesn't map to
+  it); the exactly-two-targets boundary case; `save_pack_level`'s silent failure for an OS-level
+  save error, not just "no location"; that re-dispatching `Command::Pack` while `Dialog::Pack` is
+  already open is a complete no-op (blocked by `dispatch`'s own top-level open-dialog guard,
+  before `replace_dialog` is ever reached); and that a confirmed job's `JobMeta.sources` stays
+  fixed to what was captured when the dialog opened, even if marks are mutated directly mid-dialog
+  (bypassing the normal dispatch guard). `cargo build`/`cargo test`/`cargo clippy -D warnings`/
+  `cargo fmt --check` all clean throughout (T231's `crash_log_t231_e2e.rs` noise reconfirmed
+  expected for the 7th time running).)*
 - [ ] T236 (F45): The Pack dialog, Alt+F5 and the help rows (F45.1, F45.3, F45.4).
   - `ui/dialogs.rs::show_pack` and its `show` arm, replacing T235's interim arm. `ui/keys.rs`:
     Alt+F5 in `map_key`'s Alt branch, `LevelStep` and `map_pack_level_key`. `ui/key_help.rs`: the

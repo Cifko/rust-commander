@@ -20404,3 +20404,713 @@ fn pack_job_submitted_directly_is_painted_as_packing_through_the_real_app_frame(
         }
     }
 }
+
+// ---- T235 (F45): `Command::Pack`'s dispatch (F45.1/F45.2), `Dialog::Pack`'s
+// confirm (F45.5/F45.12) and the job's F45.11 refresh/marks, all driven
+// through `AppState::dispatch`/`confirm_dialog`/`cancel_dialog` directly -
+// `Alt+F5` is not mapped to `Command::Pack` until T236, so every test below
+// builds the command by hand, exactly as this file's header doc comment
+// already does for every other `Command`. ----
+
+/// F45.2 step 1 (the dispatch preamble's existing `is_blocked_in_share_list`
+/// guard, F23.14/T81): while the active panel shows a share list, Alt+F5
+/// does nothing at all - no dialog, no error, no change to the listing,
+/// cursor or marks.
+#[test]
+fn pack_f45_2_step1_share_list_active_panel_does_nothing() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line(net.state.active);
+    await_result(&mut net, 1);
+    let names_before = names_of(&net.state, Side::Left);
+    let cursor_before = net.state.left.cursor;
+
+    net.state.dispatch(Command::Pack);
+
+    assert_eq!(net.state.dialog, None, "F45.2 step 1 must be silent");
+    assert_eq!(names_of(&net.state, Side::Left), names_before);
+    assert_eq!(net.state.left.cursor, cursor_before);
+    assert!(net.state.ops.queued.is_empty());
+}
+
+/// F45.2 step 2 (the dispatch preamble's existing `is_blocked_in_archive`
+/// guard, F40.9/T185): while the active panel is inside an archive, Alt+F5
+/// shows F40.9's exact read-only text and changes nothing.
+#[test]
+fn pack_f45_2_step2_active_panel_in_archive_shows_read_only_message() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let before = archive_snapshot(&zip_path);
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    let expected = read_only_message(&state.display_path(&zip_path));
+
+    state.dispatch(Command::Pack);
+
+    assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
+    assert!(state.ops.queued.is_empty());
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F45.2 step 3/F45.1: no marks and the cursor on `[..]`, or an empty panel,
+/// both mean no target - Alt+F5 does nothing at all.
+#[test]
+fn pack_f45_2_step3_no_target_does_nothing() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert_eq!(state.left.cursor, 0, "sanity: cursor starts on [..]");
+
+    state.dispatch(Command::Pack);
+    assert_eq!(state.dialog, None);
+    assert!(state.ops.queued.is_empty());
+
+    let empty_dir = tempfile::tempdir().expect("tempdir");
+    let empty_panel = PanelState::open(empty_dir.path().to_path_buf()).expect("open empty");
+    state.left = empty_panel;
+    assert_eq!(
+        state.left.entries.len(),
+        1,
+        "sanity: an empty panel still lists [..]"
+    );
+
+    state.dispatch(Command::Pack);
+    assert_eq!(state.dialog, None);
+    assert!(state.ops.queued.is_empty());
+}
+
+// F45.2 steps 4 and 7 (the active/inactive panel being a *remote* panel) are
+// tested against a real, connected remote panel in `tests/remote.rs`
+// (`f45_2_step4_active_panel_remote_shows_the_pack_remote_source_error`/
+// `f45_2_step7_inactive_panel_remote_shows_the_pack_into_remote_message`),
+// through the existing `rig()`/`connected()` F41 test seam, rather than
+// here: `PanelState::remote` tagged directly onto an otherwise-local panel
+// (as this file's other `two_panel_state`-based tests do for every other
+// field) would never exercise the real `sftp://...` shown path these two
+// refusals' own messages depend on.
+
+/// F45.2 step 5: a share list in the *inactive* panel, with a real target in
+/// the active one, shows F23.14's existing "is not a folder" text - mirrors
+/// `copy_and_move_toward_a_share_list_in_the_other_panel_show_the_not_a_folder_error`
+/// exactly, with `Command::Pack` instead of `Copy`/`Move`.
+#[test]
+fn pack_f45_2_step5_inactive_panel_share_list_shows_the_not_a_folder_error() {
+    let mut net = net_rig(None, false);
+    net.state.active = Side::Right;
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line(net.state.active);
+    await_result(&mut net, 1);
+    net.state.active = Side::Left;
+    net.state.left.cursor = row_named(&net.state, Side::Left, "b.txt");
+
+    net.state.dispatch(Command::Pack);
+
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: not_a_folder_target_message(r"\\srv"),
+        })
+    );
+    assert!(net.state.ops.queued.is_empty());
+}
+
+/// F45.2 step 6: the inactive panel being inside an archive shows F40.9's
+/// `copy_into_message` wording with the `pack` verb - mirrors
+/// `f5_and_f6_from_a_real_panel_into_an_archive_panel_show_copy_into_message`
+/// exactly, with `Command::Pack`/`OpKind::Pack` instead of `Copy`/`Move`.
+#[test]
+fn pack_f45_2_step6_inactive_panel_in_archive_shows_copy_into_message() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+    enter_archive(&mut state, &count, "pack.zip");
+
+    std::fs::write(right_dir.path().join("note.txt"), b"hi").expect("create note.txt");
+    state
+        .navigate(Side::Right, right_dir.path().to_path_buf(), Landing::Top)
+        .expect("reread the right panel");
+    state.right.cursor = row_named(&state, Side::Right, "note.txt");
+    state.active = Side::Right;
+
+    let expected_shown = state.display_path(&state.left.path);
+
+    state.dispatch(Command::Pack);
+
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: copy_into_message(OpKind::Pack, &expected_shown),
+        })
+    );
+    assert!(state.ops.queued.is_empty());
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F45.2 step 6 (otherwise)/F45.3: a single target opens `Dialog::Pack` with
+/// `sources`/`folder`/`folder_shown` from the active/inactive panels, `name`
+/// from Q250's single-target rule, and `level` from the *current*
+/// `settings.pack` (not necessarily the default) - `effective_level`'s own
+/// round trip.
+#[test]
+fn pack_dispatch_opens_the_dialog_with_the_expected_fields_for_a_single_target() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.left.focus_name("a.txt");
+    state.settings.pack.level = 9;
+
+    state.dispatch(Command::Pack);
+
+    let expected_folder_shown = state.display_path(right_dir.path());
+    match &state.dialog {
+        Some(Dialog::Pack {
+            sources,
+            folder,
+            folder_shown,
+            name,
+            level,
+            error,
+        }) => {
+            assert_eq!(sources, &vec![left_dir.path().join("a.txt")]);
+            assert_eq!(folder, &right_dir.path().to_path_buf());
+            assert_eq!(folder_shown, &expected_folder_shown);
+            assert_eq!(name, "a.zip", "Q250: a file's name without its extension");
+            assert_eq!(*level, 9, "F45.12: the remembered level, not the default");
+            assert_eq!(*error, None);
+        }
+        other => panic!("expected Dialog::Pack, got {other:?}"),
+    }
+}
+
+/// F45.3/Q250: several targets default to the active panel's own folder
+/// name, and the level defaults to the settings' own default (6) when
+/// nothing has been remembered yet.
+#[test]
+fn pack_dispatch_opens_the_dialog_with_the_active_folder_name_for_several_targets() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    mark_row(&mut state, Side::Left, "a.txt");
+    mark_row(&mut state, Side::Left, "b.txt");
+
+    state.dispatch(Command::Pack);
+
+    let expected_name = format!(
+        "{}.zip",
+        left_dir
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+    );
+    match &state.dialog {
+        Some(Dialog::Pack {
+            sources,
+            name,
+            level,
+            ..
+        }) => {
+            // The boundary case of "more than one": exactly two targets, not
+            // one (Q250's `single` branch) and not three or more - proves
+            // `default_archive_name`'s "several" branch is reached right at
+            // the boundary, and that `sources` itself holds both full paths,
+            // in the panel's shown order (F1.13), not just a count that
+            // happens to match.
+            assert_eq!(
+                sources,
+                &vec![left_dir.path().join("a.txt"), left_dir.path().join("b.txt")],
+                "exactly two marked targets, in shown order"
+            );
+            assert_eq!(name, &expected_name);
+            assert_eq!(*level, 6, "the crate's documented Deflate default");
+        }
+        other => panic!("expected Dialog::Pack, got {other:?}"),
+    }
+}
+
+/// F45.5 check 1: a name with a `\` or `/` keeps the dialog open with the
+/// exact "type a file name only" text.
+#[test]
+fn pack_confirm_rejects_a_name_with_a_separator_and_keeps_the_dialog_open() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::Pack);
+    if let Some(Dialog::Pack { name, .. }) = &mut state.dialog {
+        *name = r"sub\backup".to_string();
+    }
+
+    state.confirm_dialog();
+
+    let expected_shown = state.display_path(right_dir.path());
+    match &state.dialog {
+        Some(Dialog::Pack { error, .. }) => {
+            assert_eq!(
+                error.as_deref(),
+                Some(
+                    format!(
+                        "Type a file name only. The zip file is always created in {expected_shown}."
+                    )
+                    .as_str()
+                )
+            );
+        }
+        other => panic!("expected Dialog::Pack to stay open, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+}
+
+/// F45.5 check 2: an invalid character keeps the dialog open with the fixed
+/// character-list text (no folder name in it).
+#[test]
+fn pack_confirm_rejects_a_name_with_an_invalid_character() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::Pack);
+    if let Some(Dialog::Pack { name, .. }) = &mut state.dialog {
+        *name = "a?b".to_string();
+    }
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Pack { error, .. }) => {
+            assert_eq!(
+                error.as_deref(),
+                Some("A file name cannot contain any of these characters: < > : \" | ? *")
+            );
+        }
+        other => panic!("expected Dialog::Pack to stay open, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+}
+
+/// F45.5 check 3: the captured target folder having been removed since the
+/// dialog opened keeps the dialog open with the "does not exist" text.
+#[test]
+fn pack_confirm_rejects_a_name_when_the_target_folder_is_gone() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::Pack);
+    std::fs::remove_dir_all(right_dir.path()).expect("remove the target folder");
+
+    state.confirm_dialog();
+
+    let expected_shown = state.display_path(right_dir.path());
+    match &state.dialog {
+        Some(Dialog::Pack { error, .. }) => {
+            assert_eq!(
+                error.as_deref(),
+                Some(format!("The folder \"{expected_shown}\" does not exist.").as_str())
+            );
+        }
+        other => panic!("expected Dialog::Pack to stay open, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+}
+
+/// F45.5 check 4: a target that already exists as a folder keeps the dialog
+/// open with the "already exists ... and is a folder" text - the prefilled
+/// default name (`a.zip`) is used as-is, with no edit needed.
+#[test]
+fn pack_confirm_rejects_a_name_that_already_exists_as_a_folder() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::Pack);
+    std::fs::create_dir_all(right_dir.path().join("a.zip")).expect("create blocking folder");
+
+    state.confirm_dialog();
+
+    let expected_shown = state.display_path(right_dir.path());
+    match &state.dialog {
+        Some(Dialog::Pack { error, .. }) => {
+            assert_eq!(
+                error.as_deref(),
+                Some(
+                    format!(r#""a.zip" already exists in {expected_shown} and is a folder."#)
+                        .as_str()
+                )
+            );
+        }
+        other => panic!("expected Dialog::Pack to stay open, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+}
+
+/// F45.5/F45.12: a valid OK closes the dialog, queues exactly one job with
+/// the expected `JobMeta`, and - since the level changed from the default -
+/// saves `[pack] level` to the configured tempdir settings location at once.
+#[test]
+fn pack_confirm_queues_one_job_and_saves_the_level_when_it_changed() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Pack);
+    if let Some(Dialog::Pack { level, .. }) = &mut state.dialog {
+        *level = 9;
+    }
+
+    state.confirm_dialog();
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.ops.queued.len(), 1);
+    let (_, meta) = &state.ops.queued[0];
+    assert_eq!(meta.kind, OpKind::Pack);
+    assert_eq!(meta.sources, vec![left_dir.path().join("a.txt")]);
+    assert_eq!(meta.destination, Some(right_dir.path().join("a.zip")));
+    assert_eq!(state.settings.pack.level, 9);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.pack.level, 9),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F45.12: OK with the level left exactly as it was loaded (the default, 6)
+/// must not write anything to disk at all, even with a configured settings
+/// location.
+#[test]
+fn pack_confirm_does_not_save_the_level_when_it_is_unchanged() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.left.focus_name("a.txt");
+    assert_eq!(state.settings.pack.level, 6, "sanity: the default level");
+
+    state.dispatch(Command::Pack);
+    state.confirm_dialog();
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.ops.queued.len(), 1);
+    assert!(
+        !loc.file().exists(),
+        "an unchanged level must not be written to disk (F45.12)"
+    );
+}
+
+/// F45.12/F6.9: no settings location at all means a changed level still
+/// applies for the rest of the session, with no save attempted and - Q151's
+/// precedent - no Error dialog either.
+#[test]
+fn pack_confirm_with_no_settings_location_applies_the_level_and_stays_silent() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert!(
+        state.settings_location.is_none(),
+        "sanity: no settings location configured"
+    );
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Pack);
+    if let Some(Dialog::Pack { level, .. }) = &mut state.dialog {
+        *level = 3;
+    }
+
+    state.confirm_dialog();
+
+    assert_eq!(
+        state.dialog, None,
+        "a successful confirm must close the dialog with no Error dialog, \
+         even with no settings location to save to"
+    );
+    assert_eq!(state.ops.queued.len(), 1);
+    assert_eq!(
+        state.settings.pack.level, 3,
+        "the level still applies for the rest of the session"
+    );
+}
+
+/// F45.4/F45.12: Cancel never stores the level, even after it was changed in
+/// the (still open) dialog.
+#[test]
+fn pack_cancel_saves_nothing() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Pack);
+    if let Some(Dialog::Pack { level, .. }) = &mut state.dialog {
+        *level = 9;
+    }
+
+    state.cancel_dialog();
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(
+        state.settings.pack.level, 6,
+        "Cancel never stores the level (F45.12)"
+    );
+    assert!(state.ops.queued.is_empty());
+    assert!(!loc.file().exists());
+}
+
+/// F45.11: once the real job finishes cleanly, both panels refresh, the new
+/// zip file is listed, and the packed source's mark is cleared.
+#[test]
+fn pack_job_finish_refreshes_both_panels_lists_the_new_file_and_clears_the_mark() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    mark_row(&mut state, Side::Left, "a.txt");
+
+    state.dispatch(Command::Pack);
+    assert!(matches!(state.dialog, Some(Dialog::Pack { .. })));
+
+    state.confirm_dialog();
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.ops.queued.len(), 1);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded");
+    assert_eq!(finished.kind, OpKind::Pack);
+    assert!(
+        finished.outcome.errors.is_empty(),
+        "{:?}",
+        finished.outcome.errors
+    );
+    assert_eq!(
+        finished.outcome.completed,
+        vec![left_dir.path().join("a.txt")]
+    );
+
+    assert!(right_dir.path().join("a.zip").is_file());
+    assert!(names_of(&state, Side::Right).contains(&"a.zip".to_string()));
+
+    assert!(!state.left.is_marked(row_named(&state, Side::Left, "a.txt")));
+}
+
+/// F45.10/F45.11: a per-item error (a source locked against reading) leaves
+/// that source marked afterward, while a source packed without error under
+/// the same job still has its mark cleared - F45.11's "only the sources that
+/// were packed without any error under them" rule, both ways in one job.
+#[cfg(windows)]
+#[test]
+fn pack_job_finish_with_a_per_item_error_keeps_only_that_source_marked() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let locked_path = left_dir.path().join("a.txt");
+    mark_row(&mut state, Side::Left, "a.txt");
+    mark_row(&mut state, Side::Left, "b.txt");
+
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked_path)
+        .expect("lock a.txt with no shared read access");
+
+    state.dispatch(Command::Pack);
+    let expected_name = format!(
+        "{}.zip",
+        left_dir
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+    );
+    state.confirm_dialog();
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.ops.queued.len(), 1);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded");
+    assert_eq!(finished.kind, OpKind::Pack);
+    assert_eq!(
+        finished.outcome.errors.len(),
+        1,
+        "{:?}",
+        finished.outcome.errors
+    );
+    assert_eq!(finished.outcome.errors[0].0, locked_path);
+    assert_eq!(
+        finished.outcome.completed,
+        vec![left_dir.path().join("b.txt")]
+    );
+
+    drop(_locked);
+
+    assert!(
+        state.left.is_marked(row_named(&state, Side::Left, "a.txt")),
+        "a source with an error under it stays marked (F45.11)"
+    );
+    assert!(
+        !state.left.is_marked(row_named(&state, Side::Left, "b.txt")),
+        "a source packed without error has its mark cleared (F45.11)"
+    );
+    assert!(names_of(&state, Side::Right).contains(&expected_name));
+}
+
+// ---- T235 independent verification (beyond the two review rounds) --------
+//
+// Whether Alt+F5 itself still gives `None` in `ui::keys::map_key` (the
+// "no other UI entry point is wired yet" half of this check) is covered as
+// a `map_key` unit test right next to its existing Alt-key table, in
+// `src/ui/keys.rs` (`alt_f5_does_not_map_to_pack_yet`) - not here, since
+// this file doesn't otherwise import `map_key`/`Key`/`Modifiers` and every
+// other `map_key` assertion already lives there. A read through `src/` for
+// any other `Dialog::Pack { .. }` construction site (`app.rs`'s own
+// `Command::Pack` dispatch arm is the only one) and any other `show`/dialog
+// wiring confirms there is no second path to it either.
+
+/// Independent verification: `confirm_dialog`'s `Dialog::Pack` arm is reached
+/// through `AppState::dispatch`'s own top-of-function guard
+/// (`if self.dialog.is_some() { return; }`), the same guard every other
+/// command goes through - so a second `dispatch(Command::Pack)` while a
+/// `Dialog::Pack` is already open is a plain no-op, not a `replace_dialog`
+/// call with fresh fields. The first dialog's exact fields (including its
+/// `sources`) survive untouched.
+#[test]
+fn pack_dispatch_while_a_pack_dialog_is_already_open_does_nothing() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::Pack);
+    let first = match &state.dialog {
+        Some(Dialog::Pack { .. }) => state.dialog.clone(),
+        other => panic!("expected Dialog::Pack, got {other:?}"),
+    };
+
+    // Change what the active panel would build a *second* `Dialog::Pack`
+    // from, so a replace (if it happened) would be observably different
+    // from the first dialog.
+    mark_row(&mut state, Side::Left, "b.txt");
+    state.dispatch(Command::Pack);
+
+    assert_eq!(
+        state.dialog, first,
+        "a second Command::Pack while Dialog::Pack is open must change \
+         nothing at all - AppState::dispatch's own guard returns before \
+         Command::Pack's arm (or replace_dialog) ever runs"
+    );
+    match &state.dialog {
+        Some(Dialog::Pack { sources, .. }) => {
+            assert_eq!(
+                sources,
+                &vec![left_dir.path().join("a.txt")],
+                "still the first dialog's sources, not a fresh snapshot \
+                 that would include the newly-marked b.txt"
+            );
+        }
+        other => panic!("expected Dialog::Pack, got {other:?}"),
+    }
+}
+
+/// Independent verification (F45.12/F6.9's "a failed save ... is silent"):
+/// the already-tested "no settings location at all" case isn't the only way
+/// a save can fail. A settings-folder path that is blocked by a regular file
+/// sitting exactly where `settings::save_to` needs to create a directory -
+/// the same failure-injection idea `f17_7_a_settings_save_failure_never_
+/// blocks_the_close` uses - makes the save genuinely fail for an unrelated
+/// OS reason, and `save_pack_level` must still be silent: no panic, no Error
+/// dialog, the level still applies for the session, and the Pack job itself
+/// still queues.
+#[test]
+fn pack_confirm_with_an_unwritable_settings_folder_stays_silent_and_still_queues_the_job() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let outer = tempfile::tempdir().expect("tempdir");
+    let blocked_folder = outer.path().join("settings_folder");
+    std::fs::write(&blocked_folder, b"not a directory").expect("create blocking file");
+    let loc = SettingsLocation::in_app_dir(blocked_folder.clone());
+    state.settings_location = Some(loc.clone());
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Pack);
+    if let Some(Dialog::Pack { level, .. }) = &mut state.dialog {
+        *level = 9;
+    }
+
+    state.confirm_dialog();
+
+    // Prove the save genuinely failed for the OS reason this test injects,
+    // not just that nothing was written because of some other bug.
+    assert!(
+        blocked_folder.is_file(),
+        "sanity: the blocking file must still be a plain file"
+    );
+    assert!(
+        !loc.file().exists(),
+        "the save must have genuinely failed - no settings.toml should \
+         exist under the blocked folder"
+    );
+    assert_eq!(
+        state.dialog, None,
+        "a save failure must never keep the dialog open or show an Error \
+         dialog (Q151's precedent)"
+    );
+    assert_eq!(
+        state.settings.pack.level, 9,
+        "the level still applies for the rest of the session even though \
+         the save failed"
+    );
+    assert_eq!(
+        state.ops.queued.len(),
+        1,
+        "the Pack job must still queue even though the level save failed"
+    );
+}
+
+/// Independent verification (F45.5's doc comment: "`name` is intentionally
+/// *not* re-read against the inactive panel's current path"): `sources` is
+/// captured once, in the dialog, when `Command::Pack` is dispatched.
+/// Marks on the active panel changing afterward - the only way this could
+/// happen is a direct call to `PanelState::toggle_mark`, since `AppState::
+/// dispatch`'s own guard (proved above) blocks every normal command path
+/// while a modal dialog is open - must never leak into the sources the job
+/// actually runs with: `submit_job`'s `JobMeta::sources` must be exactly
+/// what the dialog showed when it was confirmed, same paths, same order.
+#[test]
+fn pack_confirm_submits_the_sources_captured_at_dialog_open_even_if_marks_change_mid_dialog() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    mark_row(&mut state, Side::Left, "a.txt");
+    mark_row(&mut state, Side::Left, "b.txt");
+
+    state.dispatch(Command::Pack);
+    let dialog_sources = match &state.dialog {
+        Some(Dialog::Pack { sources, .. }) => sources.clone(),
+        other => panic!("expected Dialog::Pack, got {other:?}"),
+    };
+    assert_eq!(
+        dialog_sources,
+        vec![left_dir.path().join("a.txt"), left_dir.path().join("b.txt")]
+    );
+
+    // Simulate marks changing while the dialog is open - unreachable through
+    // any normal command while a modal dialog is up, but reachable by
+    // calling `PanelState::toggle_mark` directly, exactly as `mark_row`'s own
+    // helper does under the hood, just without going through `dispatch`'s
+    // guard.
+    state.left.cursor = row_named(&state, Side::Left, "a.txt");
+    state.left.toggle_mark(); // unmarks a.txt
+    state.left.cursor = row_named(&state, Side::Left, "c.txt");
+    state.left.toggle_mark(); // marks c.txt instead
+    assert!(
+        !state.left.is_marked(row_named(&state, Side::Left, "a.txt")),
+        "sanity: a.txt is now unmarked"
+    );
+    assert!(
+        state.left.is_marked(row_named(&state, Side::Left, "c.txt")),
+        "sanity: c.txt is now marked instead"
+    );
+
+    state.confirm_dialog();
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.ops.queued.len(), 1);
+    let (_, meta) = &state.ops.queued[0];
+    assert_eq!(meta.kind, OpKind::Pack);
+    assert_eq!(
+        meta.sources, dialog_sources,
+        "JobMeta::sources must be exactly what the dialog showed when \
+         confirmed (a.txt, b.txt), never re-snapshotted against the marks \
+         that changed mid-dialog (which would have given b.txt, c.txt)"
+    );
+    let expected_name = format!(
+        "{}.zip",
+        left_dir
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+    );
+    assert_eq!(meta.destination, Some(right_dir.path().join(expected_name)));
+}
