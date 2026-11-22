@@ -37,9 +37,11 @@ use crate::app::{
     remote_credentials_message, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog,
     HostKeyPrompt,
 };
+use crate::ops::pack::{level_label, pack_ok_enabled, MAX_PACK_LEVEL};
 use crate::ops::OpKind;
 use crate::remote::{HostKeyInfo, ServerKey};
-use crate::ui::palette::{set_text_field_selection, Palette};
+use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette};
+use crate::ui::panel_view;
 
 /// The space, in points, kept above every dialog's button row, so the row sits
 /// clear of the text above it. The space below comes from the modal frame's
@@ -467,9 +469,7 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
         }
         // `HostKey` (T198) has only buttons, no text field.
         Dialog::HostKey { .. } => false,
-        // F45.3/5.24: the field's id, named in the interfaces list -
-        // `show_pack` (T236) does not exist yet, but the id is already
-        // fixed here so the two can never drift apart once it does.
+        // F45.3/5.24: `show_pack`'s own field id (T236).
         Dialog::Pack { .. } => id == egui::Id::new("pack_dialog").with("name_field"),
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
@@ -626,11 +626,27 @@ pub fn show(
         Dialog::HostKey { server, kind, .. } => {
             show_host_key(ctx, server, kind, just_opened, palette)
         }
-        // T235 interim arm: `Dialog::Pack` can be built by `Command::Pack`'s
-        // dispatch (`app.rs`, this task) but Alt+F5 is not mapped yet, so no
-        // user-reachable path can open it before T236 replaces this with
-        // the real `show_pack` (F45.3/F45.4).
-        Dialog::Pack { .. } => None,
+        // F45.3/F45.4 (T236): replaces T235's interim `None` arm now that
+        // Alt+F5 (`ui/keys.rs::map_key`) can actually reach this dialog.
+        Dialog::Pack {
+            sources,
+            folder_shown,
+            name,
+            level,
+            error,
+            ..
+        } => show_pack(
+            ctx,
+            PackDialogParams {
+                sources,
+                folder_shown,
+                error: error.as_deref(),
+                just_opened,
+            },
+            name,
+            level,
+            palette,
+        ),
     }
 }
 
@@ -1770,6 +1786,329 @@ pub(crate) fn credentials_with_focus_snapshot(
     (outcome, user_focused_at_build, password_focused_at_build)
 }
 
+/// F45.3/5.24: the `egui::ComboBox::from_id_salt` salt `show_pack`'s own
+/// compression-level combo is built with - *not* the id that widget ends up
+/// actually registered under (`egui::ComboBox` combines a salt with the
+/// enclosing `Ui`'s own id via `Ui::make_persistent_id`, so the real widget
+/// id depends on exactly where in the tree it is built and isn't knowable
+/// from outside without rebuilding the dialog). Also reused, unchanged, as
+/// the `ctx.data` key [`pack_level_combo_widget_id`] stores that real id
+/// under every frame (a different storage map than widget ids themselves, so
+/// there is no collision in reusing one `egui::Id` value for both).
+pub(crate) fn pack_level_combo_id() -> egui::Id {
+    egui::Id::new("pack_dialog").with("level_combo")
+}
+
+/// F45.4/5.24: the level combo's own real widget id, as stored by
+/// [`show_pack`] (via [`pack_level_combo_id`]'s own value as the storage
+/// key) on the previous frame it was built - `None` before `Dialog::Pack`
+/// has ever been shown once. `CommanderApp::raw_input_hook`'s own
+/// `apply_dialog_focus_move_hook` and `ui/mod.rs`'s dialog step both need
+/// this (alongside `egui::ComboBox::is_open`, which takes exactly this kind
+/// of id) to tell whether the combo currently has focus and whether its own
+/// popup is open, without rebuilding `show_pack` themselves - the same
+/// previous-frame-lookup idiom [`DialogButtons::store`]/[`DialogButtons::
+/// load`] already use for OK/Cancel focus.
+pub(crate) fn pack_level_combo_widget_id(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|d| d.get_temp(pack_level_combo_id()))
+}
+
+/// F45.3's prompt: `Pack "<name>" into a zip file in <other panel shown
+/// path>:` for one target, or `Pack <N> item(s) into a zip file in <other
+/// panel shown path>:` for several. `<name>` is the target's full file name,
+/// with its extension (unlike the Name column's own split, F1.4) - a plain
+/// `Path::file_name` is enough here, unlike `app.rs`'s own URL-aware
+/// `display_file_name` that `transfer_prompt` needs: `Dialog::Pack`'s
+/// `sources` are always local paths, since `Command::Pack`'s dispatch arm
+/// (F45.2 step 4) already refuses a remote active panel before this dialog
+/// ever opens.
+fn pack_prompt(sources: &[PathBuf], folder_shown: &str) -> String {
+    match sources {
+        [only] => {
+            let name = only
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("Pack \"{name}\" into a zip file in {folder_shown}:")
+        }
+        many => format!(
+            "Pack {} item(s) into a zip file in {folder_shown}:",
+            many.len()
+        ),
+    }
+}
+
+/// [`show_pack`]'s fixed, per-call parameters, grouped the same way
+/// [`TextModalParams`] is (clippy's `too_many_arguments`) - `name`/`level`
+/// are kept as `show_pack`'s own separate `&mut` parameters, since they are
+/// live-bound to the field/combo and change every frame either is edited.
+struct PackDialogParams<'a> {
+    sources: &'a [PathBuf],
+    folder_shown: &'a str,
+    error: Option<&'a str>,
+    just_opened: bool,
+}
+
+/// F45.3/F45.4 (T236): the Pack dialog, built like [`show_mkdir`]/[`text_
+/// input_modal`] - the shared modal frame, the title "Pack", the prompt
+/// ([`pack_prompt`]), a name field prefilled/focused/fully-selected on
+/// `just_opened` ([`store_select_all`], as F3.1), the inline error line
+/// (`palette.error_text`, F2.6, F45.5), and OK/Cancel ([`DialogButton::Ok`]/
+/// [`DialogButton::Cancel`] in [`DialogButtons`]). OK is enabled iff
+/// [`pack_ok_enabled`] says `name` isn't blank.
+///
+/// Not built on top of [`text_input_modal`] itself: that function has no way
+/// for a caller to insert a row of its own between the field and the error
+/// line, so this duplicates its field/focus/error/button mechanics instead -
+/// the same "standalone, same shape" choice [`show_credentials`] already
+/// makes for its own two-field layout, rather than bending `text_input_
+/// modal`'s own signature to a second, unrelated use.
+///
+/// The one extra row (F45.3) sits between the field and the error line: the
+/// label `Compression level:`, then an `egui::ComboBox` (salted with
+/// [`pack_level_combo_id`]) listing the ten levels top to bottom via
+/// [`level_label`], `set_list_selection` applied first inside its own
+/// `show_ui` closure (the same palette combo-popup helper `settings_view.
+/// rs`'s theme combo already uses). The combo's *real* widget id (see
+/// [`pack_level_combo_id`]'s own doc comment for why that differs from the
+/// salt) is stored via `ctx.data` every frame, so `ui/mod.rs`'s dialog step
+/// and `CommanderApp::raw_input_hook` can read it back the next frame
+/// ([`pack_level_combo_widget_id`]).
+fn show_pack(
+    ctx: &egui::Context,
+    params: PackDialogParams,
+    name: &mut String,
+    level: &mut u8,
+    palette: &Palette,
+) -> Option<DialogOutcome> {
+    let PackDialogParams {
+        sources,
+        folder_shown,
+        error,
+        just_opened,
+    } = params;
+    let id = egui::Id::new("pack_dialog");
+    let field_id = id.with("name_field");
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
+    let prompt = pack_prompt(sources, folder_shown);
+    let mut outcome = None;
+    let mut buttons = DialogButtons::default();
+    // Set inside the `ui.horizontal` closure below, to the combo's own
+    // *real* widget id (`pack_level_combo_id`'s own doc comment on why that
+    // differs from the salt) - `restore_focus_lost_to_forced_resize` needs
+    // it alongside `field_id` in `extra_ids`, the same way every other
+    // dialog's own non-button focusable widgets are listed there, so a
+    // forced-resize frame that catches the combo focused doesn't drop that
+    // focus for good (its own doc comment's exact failure mode).
+    let mut combo_id = None;
+    if just_opened {
+        // Repeat-open half of the fix - see `text_input_modal_with_focus_
+        // snapshot`'s doc comment for why both halves are needed.
+        ctx.memory_mut(|m| m.request_focus(field_id));
+        store_select_all(ctx, field_id, name);
+    }
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 320.0);
+        ui.heading("Pack");
+        ui.separator();
+        ui.label(&prompt);
+
+        let response = ui
+            .scope(|ui| {
+                set_text_field_selection(ui.visuals_mut(), palette);
+                egui::TextEdit::singleline(name).id(field_id).show(ui)
+            })
+            .inner;
+        if just_opened {
+            // First-ever-open half of the fix - see this function's own doc
+            // comment.
+            response.response.request_focus();
+            store_select_all(ctx, field_id, name);
+        }
+
+        // F45.3: the compression level row, between the field and the error
+        // line.
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Compression level:");
+
+            // UX review Finding 7: a fixed width, sized to the widest of the
+            // ten labels (`level_label(0)`, `"0 (no compression)"`, longer
+            // than every other entry), so the button's own width stays
+            // stable as `level` changes - without this, `egui::ComboBox`'s
+            // own default sizing (no `.width()` set) tracks the *current*
+            // label's own galley width exactly (`actual_width = galley.
+            // size().x + icon_spacing + icon_size.x`, egui 0.36.2's
+            // `containers/combo_box.rs`), visibly resizing the row while
+            // stepping with Up/Down. `panel_view::measure_text` is the same
+            // `Fonts::layout_no_wrap` measurement `ui/command_line.rs` and
+            // `ui/panel_view.rs` itself already reuse it for. Matching
+            // `combo_box_dyn`'s own formula (`width` lowers `minimum_width`
+            // by `2 * button_padding.x`, and `actual_width` adds back
+            // `icon_spacing + icon_width` on top of the galley) is what
+            // keeps every shorter label's own `actual_width` pinned to this
+            // same `minimum_width` floor instead of shrinking back down.
+            let spacing = ui.spacing().clone();
+            let longest_label_width = panel_view::measure_text(
+                ui,
+                &level_label(0),
+                egui::TextStyle::Button.resolve(ui.style()),
+            );
+            let combo_width = longest_label_width
+                + spacing.icon_spacing
+                + spacing.icon_width
+                + 2.0 * spacing.button_padding.x
+                + 2.0; // a small safety margin against rounding.
+
+            // Computed ourselves (rather than read back from `combo.
+            // response.id` only after the call below) via the exact same
+            // two-step `Ui::make_persistent_id` call `egui::ComboBox` makes
+            // internally on this same `ui`, at this same position, before
+            // either builds anything - so this is already guaranteed equal
+            // to the real button id, and is what Finding 5/6's own fixes
+            // below need *while* the list is being built, not only after.
+            // The explicit `egui::IdSalt::new` wrap matters: `ComboBox::
+            // from_id_salt` stores its own salt pre-wrapped the same way
+            // (`IdSalt::new(id_salt)`, egui 0.36.2 `containers/combo_box.
+            // rs`), and `Id::with` (which `make_persistent_id` calls) wraps
+            // whatever it is given in a *further* `IdSalt::new` of its own
+            // regardless - passing the raw, un-wrapped `pack_level_combo_
+            // id()` here instead would only wrap it once, landing on a
+            // different (if equally stable) id than the real button.
+            let button_id = ui.make_persistent_id(egui::IdSalt::new(pack_level_combo_id()));
+            // Matches `egui::Popup::default_response_id`'s own public
+            // `response.id.with("popup")` formula (the same suffix
+            // `ComboBox`'s own private `widget_to_popup_id` uses) - a
+            // stable, documented convention, not a guessed-at private
+            // implementation detail.
+            let popup_id = button_id.with("popup");
+            let list_open_key = button_id.with("list_open");
+            let was_list_open = ctx
+                .data(|d| d.get_temp::<bool>(list_open_key))
+                .unwrap_or(false);
+
+            let mut entries: Vec<(u8, egui::Response)> = Vec::new();
+            egui::ComboBox::from_id_salt(pack_level_combo_id())
+                .selected_text(level_label(*level))
+                // UX review Finding 4: the default list height (`Spacing::
+                // combo_height`, 200pt) clips the last of the ten entries
+                // mid-glyph, at every window size, in both themes -
+                // `f32::INFINITY` lets the list's own `ScrollArea` grow to
+                // fit every row instead of capping and scrolling.
+                .height(f32::INFINITY)
+                .width(combo_width)
+                .show_ui(ui, |ui| {
+                    // T54 (5.7, Q59 revised): the same first-statement
+                    // palette hook `settings_view.rs`'s theme combo already
+                    // uses, scoped to this list's own `Ui` only.
+                    set_list_selection(ui.visuals_mut(), palette);
+                    for n in 0..=MAX_PACK_LEVEL {
+                        let response = ui.selectable_value(level, n, level_label(n));
+                        if response.clicked() {
+                            // F45.4/UX review Finding 5: egui's own `Popup`
+                            // close-on-click only reacts to a genuine
+                            // pointer click (`InputState::pointer.
+                            // any_click()`, egui 0.36.2 `containers/
+                            // popup.rs`), not this `clicked()` (which also
+                            // covers a focused entry's own Space/Enter
+                            // "fake primary click", `Response::
+                            // FAKE_PRIMARY_CLICKED`) - closed explicitly
+                            // here instead, with focus handed back to the
+                            // combo button, matching F45.4's "a click on an
+                            // entry picks that level and closes the list".
+                            egui::Popup::close_id(ctx, popup_id);
+                            ctx.memory_mut(|m| m.request_focus(button_id));
+                        }
+                        entries.push((n, response));
+                    }
+                });
+            // Not `combo.inner.is_some()`: `egui::Popup::show`'s own
+            // Escape/click-outside close check runs *after* it has already
+            // called our content closure for this frame (it only decides
+            // to close, updating memory, once that closure returns) - so
+            // `combo.inner` reflects whether the list was open *going into*
+            // this call, not whether it is still open once it returns. This
+            // fresh, post-call `egui::ComboBox::is_open` read is what
+            // actually reflects any close that just happened during this
+            // very call (Finding 5/6 both need to react on that same
+            // frame, not one frame later).
+            let list_open_now = egui::ComboBox::is_open(ctx, button_id);
+            if list_open_now && !was_list_open {
+                // F45.4/UX review Finding 5: the list just opened this
+                // frame (via Space, F45.4) - anchor keyboard navigation on
+                // the already-selected level, rather than leaving it to
+                // egui's own default of nothing focused inside the list at
+                // all (so the first Up/Down has no anchor to search
+                // relative to, Finding 5's own "Space+Down+Down+Enter from
+                // level 6 sets 1, not 8" repro). Post-build only: the one
+                // exception left is this app's very first-ever Space-open
+                // of the whole session, where the popup's own brand-new
+                // `egui::Area` id is itself a disabled sizing pass (the
+                // same one-time limitation every other dialog's
+                // first-ever-open mechanics in this file already carry) -
+                // self-corrects the very next frame, which egui already
+                // requests a repaint for.
+                if let Some((_, response)) = entries.iter().find(|(n, _)| *n == *level) {
+                    response.request_focus();
+                }
+            } else if !list_open_now && was_list_open && ctx.memory(|m| m.focused()).is_none() {
+                // UX review Finding 6 (F6.4's own exception): a plain Esc
+                // here is left for egui untouched on purpose, so it closes
+                // only the list, not the dialog - but egui's own `Memory::
+                // Focus::begin_pass` treats a plain Escape as "clear all
+                // focus", unconditionally, the same way it would for any
+                // other widget anywhere (egui 0.36.2 `memory/mod.rs`),
+                // independent of the list closing at all. Restored onto the
+                // combo button itself, so the focus ring, Up/Down
+                // level-stepping and the next Tab's own starting point all
+                // continue from there, exactly as if only the list itself
+                // had closed.
+                ctx.memory_mut(|m| m.request_focus(button_id));
+            }
+            ctx.data_mut(|d| d.insert_temp(list_open_key, list_open_now));
+            // F45.4/5.24: this frame's real widget id, for `ui/mod.rs`'s
+            // dialog step and `CommanderApp::raw_input_hook` to read back
+            // next frame via `pack_level_combo_widget_id` - see
+            // `pack_level_combo_id`'s own doc comment.
+            ctx.data_mut(|d| d.insert_temp(pack_level_combo_id(), button_id));
+            combo_id = Some(button_id);
+        });
+
+        // F45.5: shown inline, with the dialog staying open, as F2.6.
+        ui.add_space(4.0);
+        let line_height = ui.text_style_height(&egui::TextStyle::Body);
+        ui.scope(|ui| {
+            ui.set_min_height(line_height);
+            if let Some(message) = error {
+                ui.colored_label(palette.error_text, message);
+            }
+        });
+
+        // T150 (F32, Finding 49): read after the field above has already
+        // applied this frame's edits to `name` - see `text_input_modal_
+        // with_focus_snapshot`'s matching comment for why.
+        let ok_enabled = pack_ok_enabled(name);
+        dialog_button_row(ui, |ui| {
+            let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
+            buttons.push(&ok_response, DialogButton::Ok);
+            if ok_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
+            }
+            let cancel_response = ui.button("Cancel");
+            buttons.push(&cancel_response, DialogButton::Cancel);
+            if cancel_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
+        });
+    });
+    let mut extra_ids = vec![field_id];
+    extra_ids.extend(combo_id);
+    restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &extra_ids);
+    buttons.store(ctx, main_dialog_scope());
+    outcome
+}
+
 /// T29/F9.1: real-rendering checks that every dialog's error text is
 /// actually painted from [`Palette::error_text`] rather than a hard-coded
 /// colour. This is the exact class of bug the post-T29-review fix-up round
@@ -1896,6 +2235,31 @@ mod theme_wiring_tests {
                 painted_text_color(&output.shapes, "bad target"),
                 Some(palette.error_text),
                 "Dialog::Transfer's inline error should be painted in palette.error_text \
+                 for theme {theme:?}"
+            );
+        }
+    }
+
+    /// F45.5 (T236): `show_pack`'s own inline error line, same as every
+    /// other text-input dialog's above.
+    #[test]
+    fn pack_dialog_inline_error_uses_palette_error_text() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let mut dialog = Dialog::Pack {
+                sources: vec![PathBuf::from(r"C:\t\a.txt")],
+                folder: PathBuf::from(r"C:\u"),
+                folder_shown: r"C:\u".to_string(),
+                name: "sub\\backup".to_string(),
+                level: 6,
+                error: Some("bad name".to_string()),
+            };
+            let output = render_dialog_twice(&mut dialog, &palette);
+
+            assert_eq!(
+                painted_text_color(&output.shapes, "bad name"),
+                Some(palette.error_text),
+                "Dialog::Pack's inline error should be painted in palette.error_text \
                  for theme {theme:?}"
             );
         }

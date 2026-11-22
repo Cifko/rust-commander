@@ -70,6 +70,10 @@ fn dialogs_rows_match_design_doc_5_23_section_9() {
             ("Enter", "Press the default button"),
             ("Esc", "Cancel"),
             ("Tab / Shift+Tab", "Next / previous button or field"),
+            (
+                "Up / Down",
+                "In the Pack dialog's compression level: lower / raise the level"
+            ),
         ]
     );
 }

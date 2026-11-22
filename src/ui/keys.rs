@@ -20,8 +20,10 @@ use crate::viewer::ViewerAction;
 /// Maps one key press to a [`Command`], or `None` if the key has no meaning
 /// in the app for the given `mods`. Per DESIGN.md section 5.1's updated
 /// signature comment: `Modifiers::NONE` keeps every mapping below unchanged
-/// (Q2); **Alt (only) + F1/F2** opens the left/right drive menu (F20.1, the
-/// one Alt exception; every other Alt key maps to `None`); **Ctrl (only) +
+/// (Q2); **Alt (only) + F1/F2** opens the left/right drive menu (F20.1);
+/// **Alt (only) + F5** packs the active panel's targets into a zip file in
+/// the other panel (F45.1, T236; every other Alt key maps to `None`);
+/// **Ctrl (only) +
 /// Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
 /// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
 /// goes to the drive root respectively (F11, Q53); **Ctrl (only) + D** opens
@@ -46,12 +48,15 @@ use crate::viewer::ViewerAction;
 /// coverage test fails otherwise.
 pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     // Alt (only): F20.1's drive menus, Alt+F1 for the left panel and Alt+F2
-    // for the right. Every other Alt key stays unmapped here (Q71), and
+    // for the right, plus F45.1's Alt+F5 (T236) packing the active panel's
+    // targets into a zip file in the other panel. Every other Alt key stays
+    // unmapped here (Q71; Alt+F3/Alt+F4/Alt+F6-F8 in particular, F45.1), and
     // `matches_exact` keeps Shift+Alt, Ctrl+Alt (AltGr) and so on out.
     if mods.matches_exact(Modifiers::ALT) {
         return match key {
             Key::F1 => Some(Command::DriveMenu(Side::Left)),
             Key::F2 => Some(Command::DriveMenu(Side::Right)),
+            Key::F5 => Some(Command::Pack),
             _ => None,
         };
     }
@@ -350,6 +355,34 @@ pub fn map_dialog_key(key: Key, mods: Modifiers) -> Option<DialogKeyAction> {
     match key {
         Key::Enter => Some(DialogKeyAction::Enter),
         Key::Escape => Some(DialogKeyAction::Escape),
+        _ => None,
+    }
+}
+
+/// F45.4's `Up`/`Down` chord, in the Pack dialog (`Dialog::Pack`) only,
+/// while its compression-level combo has focus and its own popup is closed
+/// (`ui/mod.rs`'s dialog step, 5.24 "Dialog keys", T236): lowers or raises
+/// the level by one, saturating at 0/9 with no wrap. `Left`/`Right` keep
+/// egui's own focus movement there (Q253) - this function is never
+/// consulted for them.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelStep {
+    Lower,
+    Raise,
+}
+
+/// F45.4: exact `Modifiers::NONE` - `ArrowUp` -> [`LevelStep::Lower`],
+/// `ArrowDown` -> [`LevelStep::Raise`], everything else `None`.
+pub fn map_pack_level_key(key: Key, mods: Modifiers) -> Option<LevelStep> {
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::ArrowUp => Some(LevelStep::Lower),
+        Key::ArrowDown => Some(LevelStep::Raise),
         _ => None,
     }
 }
@@ -1230,16 +1263,27 @@ mod tests {
         assert_eq!(map_key(Key::F4, Modifiers::ALT), None);
     }
 
-    /// T235 independent verification (F45.1): `Command::Pack` is not yet
-    /// reachable through the keyboard - `map_key`'s Alt branch still falls
-    /// through to `None` for F5, exactly like every other Alt+Fn key this
-    /// task doesn't map. T235 only adds `Command::Pack`/`Dialog::Pack`
-    /// themselves and wires them up for direct dispatch; T236 is the task
-    /// that adds the `Key::F5 => Some(Command::Pack)` arm here and updates
-    /// this test alongside it (the design's own task note for T236 says so).
+    /// F45.1 (T236): Alt+F5 now maps to `Command::Pack` - `map_key`'s Alt
+    /// branch gains the `Key::F5 => Some(Command::Pack)` arm this task adds,
+    /// replacing T235's placeholder `alt_f5_does_not_map_to_pack_yet`.
+    /// Alt+F3, Alt+F4 (the OS close, never routed through `map_key` at all)
+    /// and Alt+F6-F8 stay `None`, exactly as `f1_f2_without_exact_alt_and_
+    /// other_alt_keys_give_none` already checks for F3/F4.
     #[test]
-    fn alt_f5_does_not_map_to_pack_yet() {
-        assert_eq!(map_key(Key::F5, Modifiers::ALT), None);
+    fn alt_f5_maps_to_pack() {
+        assert_eq!(map_key(Key::F5, Modifiers::ALT), Some(Command::Pack));
+        assert_eq!(map_key(Key::F6, Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F7, Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F8, Modifiers::ALT), None);
+        // Q259: Shift+Alt, Ctrl+Alt (AltGr) stay `None` for F5 too -
+        // `matches_exact(Modifiers::ALT)` only.
+        assert_eq!(map_key(Key::F5, Modifiers::SHIFT | Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F5, Modifiers::CTRL | Modifiers::ALT), None);
+        assert_eq!(
+            map_key(Key::F5, Modifiers::CTRL),
+            Some(Command::SortBy(SortColumn::Date))
+        );
+        assert_eq!(map_key(Key::F5, Modifiers::NONE), Some(Command::Copy));
     }
 
     /// F20.1: `map_command_line_key` maps the same two Alt keys, and nothing
@@ -1538,13 +1582,17 @@ mod tests {
 
     /// F28.2: Ctrl+Shift, Ctrl+Alt (AltGr), Shift and Alt with F3-F6 all
     /// give `None` in `map_key`, and plain F3-F6 still view/edit/copy/move
-    /// (F22.1/F3.1/F4.1).
+    /// (F22.1/F3.1/F4.1). F45.1 (T236): Alt (only) + F5 is the one exception
+    /// now - it packs (`Command::Pack`), not `None` - checked separately,
+    /// right below, by `alt_f5_maps_to_pack`.
     #[test]
     fn f3_to_f6_with_other_modifiers_give_none_and_plain_keep_their_meaning() {
         for key in [Key::F3, Key::F4, Key::F5, Key::F6] {
             assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::SHIFT), None);
             assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::ALT), None);
             assert_eq!(map_key(key, Modifiers::SHIFT), None);
+        }
+        for key in [Key::F3, Key::F4, Key::F6] {
             assert_eq!(map_key(key, Modifiers::ALT), None);
         }
         assert_eq!(map_key(Key::F3, Modifiers::NONE), Some(Command::View));

@@ -151,6 +151,11 @@ fn panels_rows_match_design_doc_5_23_section_2() {
                 vec![(Key::F5, Modifiers::NONE)]
             ),
             (
+                "Alt+F5",
+                "Pack into a zip file in the other panel",
+                vec![(Key::F5, Modifiers::ALT)]
+            ),
+            (
                 "F6",
                 "Move to the other panel",
                 vec![(Key::F6, Modifiers::NONE)]

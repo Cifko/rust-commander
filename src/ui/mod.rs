@@ -27,6 +27,7 @@ use crate::app::{AppState, CloseDecision, Dialog, HostKeyPrompt, Side};
 use crate::command::Command;
 use crate::fs::SortOrder;
 use crate::icons::{IconProvider, IconProviderFactory};
+use crate::ops::pack::MAX_PACK_LEVEL;
 use crate::window_geometry;
 use icons::IconCache;
 
@@ -4620,13 +4621,25 @@ fn apply_dialog_focus_move_hook(
     state: &mut AppState,
     raw_input: &mut egui::RawInput,
 ) {
-    let Some(dialog) = state.dialog.as_ref() else {
+    if state.dialog.is_none() {
         state.deferred_dialog_focus_move_events.clear();
         state.dialog_focus_move_split_pre_focus = None;
         state.dialog_focus_move_split_grace_used = false;
         return;
-    };
-    if !dialogs::has_live_text_field(dialog) {
+    }
+    // Deliberately not a long-lived `let Some(dialog) = state.dialog.as_
+    // ref() else { .. }` binding (as a previous round of this function had):
+    // the F45.4/5.24 Pack level-stepping block below (moved here, after the
+    // splice, by the reviewer's own MAJOR finding - see its own doc comment)
+    // needs a fresh `state.dialog.as_mut()` partway through this function,
+    // which a `dialog: &Dialog` still alive from here to its last use further
+    // down would conflict with. Every use below instead re-borrows
+    // `state.dialog.as_ref()` fresh, right where it is needed.
+    if !state
+        .dialog
+        .as_ref()
+        .is_some_and(dialogs::has_live_text_field)
+    {
         state.deferred_dialog_focus_move_events.clear();
         state.dialog_focus_move_split_pre_focus = None;
         state.dialog_focus_move_split_grace_used = false;
@@ -4802,8 +4815,85 @@ fn apply_dialog_focus_move_hook(
         state.dialog_focus_move_split_grace_used = false;
     }
 
-    let text_field_has_focus =
-        focus_before_batch.is_some_and(|id| dialogs::is_live_text_field(dialog, id));
+    // F45.4/5.24 (T236), reviewer MAJOR finding's fix: while `Dialog::Pack`'s
+    // compression-level combo has focus (`focus_before_batch`, the same
+    // snapshot the rest of this function uses - not a second, possibly
+    // differently-timed `ctx.memory` read) and its own popup is closed, Up
+    // and Down step `level` by one, saturating at 0/9, instead of ever
+    // moving dialog focus (Q253: Left/Right are untouched here). This has
+    // to run here, in the raw-input hook, *before* `egui::Context::run`'s
+    // own `begin_pass` ever sees the event - see this function's own
+    // module-level doc comment on why a key surviving to `handle_keyboard`
+    // is already too late to stop a focus move with - but strictly *after*
+    // the deferred-queue splice just above: a Tab/Shift+Tab held back from
+    // an earlier frame (because this same batch once also carried the text
+    // field focused) must be spliced back onto the *front* of this frame's
+    // events before this block ever walks them, or a `[Tab, <replayed
+    // Down>]` batch would see the replayed Down in isolation, with no Tab
+    // in front of it to stop at (Round 1 bug (a) below), and this block
+    // would never even run for the deferred-vs-combo case to begin with
+    // (Round 1 bug (b)).
+    //
+    // Walks `raw_input.events` *in order*, mirroring "one key at a time"
+    // behaviour exactly: the first event that could itself move focus or
+    // open the list - `is_dialog_focus_move_key` (Tab/Shift+Tab and, with
+    // `false`, every one of the four arrows too, same as the trailing scan
+    // below) or a plain Space/Enter press (Space opens the list; Enter is
+    // OK when combo-focused per F45.4, and must not be pre-empted here) -
+    // stops any further consumption for the rest of the batch, so only the
+    // Up/Down presses genuinely *before* that point - i.e. genuinely
+    // pressed while the combo still has focus and its list is still closed
+    // - ever step the level. Round 1 of this fix consumed every matching
+    // Up/Down in the whole batch regardless of what else it carried,
+    // wrongly stepping the level for e.g. `[Tab, ArrowDown]` (one key at a
+    // time, Tab moves focus away first, so Down must act as a plain F32.8
+    // arrow from wherever Tab left it, not as a level step) - see
+    // `combo_focused_tab_then_down_does_not_step_the_level` and
+    // `combo_focused_shift_tab_then_up_does_not_step_the_level`.
+    let combo_focused_list_closed =
+        dialogs::pack_level_combo_widget_id(ctx).is_some_and(|combo_id| {
+            focus_before_batch == Some(combo_id) && !egui::ComboBox::is_open(ctx, combo_id)
+        });
+    if combo_focused_list_closed {
+        if let Some(Dialog::Pack { level, .. }) = state.dialog.as_mut() {
+            let mut stopped = false;
+            raw_input.events.retain(|event| {
+                if stopped {
+                    return true;
+                }
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if let Some(step) = keys::map_pack_level_key(*key, *modifiers) {
+                    match step {
+                        keys::LevelStep::Lower => *level = level.saturating_sub(1),
+                        keys::LevelStep::Raise => *level = (*level + 1).min(MAX_PACK_LEVEL),
+                    }
+                    return false;
+                }
+                if *key == egui::Key::Space
+                    || *key == egui::Key::Enter
+                    || is_dialog_focus_move_key(event, false)
+                {
+                    stopped = true;
+                }
+                true
+            });
+        }
+    }
+
+    let text_field_has_focus = focus_before_batch.is_some_and(|id| {
+        state
+            .dialog
+            .as_ref()
+            .is_some_and(|d| dialogs::is_live_text_field(d, id))
+    });
 
     if let Some(move_at) = raw_input
         .events
@@ -5196,10 +5286,11 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     } else {
         // F10: the Settings exception this branch used to carry (F6.4's
         // "while a popup of Dialog::Settings's own is open, leave Enter/Esc
-        // for egui") is gone, now that Settings has its own window (T34) and
-        // can no longer be the dialog open here - no other dialog ever opens
-        // an egui popup of its own, so every dialog left in `Dialog` always
-        // wants Enter/Esc as OK/Cancel.
+        // for egui") was gone for a while, once Settings got its own window
+        // (T34) and could no longer be the dialog open here. F45/T236 brings
+        // a narrower version of the same exception back - see
+        // `pack_combo_popup_open` right below - now that `Dialog::Pack`'s
+        // own compression-level combo can open an egui popup of its own too.
         //
         // T124: `AppState::deferred_dialog_focus_move_events` is replayed by
         // `CommanderApp::raw_input_hook` (`apply_dialog_focus_move_hook`),
@@ -5426,82 +5517,103 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             });
         }
 
-        // T221 (F44 deferred follow-up): which key this is comes from
-        // `keys::map_dialog_key`, listed as a checked row in the `Dialogs`
-        // section of `ui/key_help.rs::KEY_HELP` (F44) - change both
-        // together; its coverage test fails otherwise. The actual consuming
-        // below still matches `map_dialog_key`'s own `Modifiers::
-        // matches_logically` semantics exactly (removing every matching
-        // event, not just the first), the same as the two `consume_key`
-        // calls this replaced.
-        let (enter, esc) = ctx.input_mut(|input| {
-            let mut enter = false;
-            let mut esc = false;
-            input.events.retain(|event| {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                {
-                    match keys::map_dialog_key(*key, *modifiers) {
-                        Some(keys::DialogKeyAction::Enter) => {
-                            enter = true;
-                            return false;
+        // F45/T236 (5.24 "Dialog keys", the F6.4 popup exception): while
+        // `Dialog::Pack`'s own compression-level combo has its popup open,
+        // Enter and Esc go to egui entirely untouched - not mapped by
+        // `map_dialog_key`, not resolved as OK/Cancel here at all - so an
+        // Enter there only (per `egui::ComboBox`'s own "clicking the button
+        // again toggles its popup" rule, since a focused button treats
+        // Enter as a fake primary click the same way Space does) closes the
+        // list, never confirms OK, and an Esc closes only the list (egui's
+        // own `Popup` already does this on a plain Escape, egui 0.36.2
+        // `containers/popup.rs`), leaving the dialog open with the level
+        // unchanged - never reaching `AppState::cancel_dialog` at all.
+        // Checked by the popup's own id (`egui::ComboBox::is_open`), not
+        // `egui::Popup::is_any_open`, which would also count a stray popup
+        // left open from some *other* viewport (`close_stray_popups_on_
+        // dialog_open`'s own doc comment makes the same point for the T23
+        // Settings-era version of this exception).
+        let pack_combo_popup_open = matches!(state.dialog, Some(Dialog::Pack { .. }))
+            && dialogs::pack_level_combo_widget_id(ctx)
+                .is_some_and(|combo_id| egui::ComboBox::is_open(ctx, combo_id));
+        if !pack_combo_popup_open {
+            // T221 (F44 deferred follow-up): which key this is comes from
+            // `keys::map_dialog_key`, listed as a checked row in the `Dialogs`
+            // section of `ui/key_help.rs::KEY_HELP` (F44) - change both
+            // together; its coverage test fails otherwise. The actual consuming
+            // below still matches `map_dialog_key`'s own `Modifiers::
+            // matches_logically` semantics exactly (removing every matching
+            // event, not just the first), the same as the two `consume_key`
+            // calls this replaced.
+            let (enter, esc) = ctx.input_mut(|input| {
+                let mut enter = false;
+                let mut esc = false;
+                input.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        match keys::map_dialog_key(*key, *modifiers) {
+                            Some(keys::DialogKeyAction::Enter) => {
+                                enter = true;
+                                return false;
+                            }
+                            Some(keys::DialogKeyAction::Escape) => {
+                                esc = true;
+                                return false;
+                            }
+                            None => {}
                         }
-                        Some(keys::DialogKeyAction::Escape) => {
-                            esc = true;
-                            return false;
-                        }
-                        None => {}
                     }
-                }
-                true
+                    true
+                });
+                (enter, esc)
             });
-            (enter, esc)
-        });
-        if enter {
-            if should_defer_enter {
-                // Finding 21/T112: do not resolve this Enter against
-                // `focused_button` now - a Tab/Shift+Tab/arrow seen earlier
-                // in this very batch has not had its move applied yet (egui
-                // only does that once this frame's `Ui` is built, below), so
-                // the answer would still be the button focused *before* it.
-                // Finding 9/T112: for the same reason, do not let
-                // `confirm_dialog` read the text field now either, when
-                // what's stale is a field's text rather than focus - this
-                // frame's own edit, earlier in the batch, has not been
-                // applied to it yet (`dialogs::show` hasn't built the field
-                // this frame). Either way, resolving now would act on this
-                // frame's pre-`dialogs::show` state. Consumed (so egui's own
-                // "fake primary click" on whatever currently has focus never
-                // also fires), deferred for one more call instead, and a
-                // repaint is requested so that frame isn't held up waiting
-                // on more input (the bug needs this, since the two keys
-                // already arrived together with nothing further to prompt a
-                // frame). Every text-field edit that followed the Enter in
-                // this same batch was already dropped above, before this
-                // Enter was even consumed, so this deferred frame's
-                // `TextEdit` only ever applies what was typed *before* the
-                // Enter. Other events after it (a Space on an
-                // already-focused button, say) are left alone and still
-                // apply this same frame, exactly as before this fix.
-                state.pending_dialog_enter = true;
-                ctx.request_repaint();
-            } else {
-                // 5.18 "Keyboard" step 3's fallback: resolved immediately,
-                // with no grace - see `resolve_dialog_enter_with_grace`'s
-                // own doc comment for why giving *this* branch a grace
-                // frame too would be wrong (`enter_with_nothing_focused_
-                // keeps_the_old_default_rule`'s own scenario relies on it
-                // resolving right here, the instant `should_defer_enter` is
-                // `false`, even while `ctx.memory(|m| m.focused())` is
-                // `None` - e.g. a dialog that has never once been drawn).
-                resolve_dialog_enter(ctx, state);
+            if enter {
+                if should_defer_enter {
+                    // Finding 21/T112: do not resolve this Enter against
+                    // `focused_button` now - a Tab/Shift+Tab/arrow seen earlier
+                    // in this very batch has not had its move applied yet (egui
+                    // only does that once this frame's `Ui` is built, below), so
+                    // the answer would still be the button focused *before* it.
+                    // Finding 9/T112: for the same reason, do not let
+                    // `confirm_dialog` read the text field now either, when
+                    // what's stale is a field's text rather than focus - this
+                    // frame's own edit, earlier in the batch, has not been
+                    // applied to it yet (`dialogs::show` hasn't built the field
+                    // this frame). Either way, resolving now would act on this
+                    // frame's pre-`dialogs::show` state. Consumed (so egui's own
+                    // "fake primary click" on whatever currently has focus never
+                    // also fires), deferred for one more call instead, and a
+                    // repaint is requested so that frame isn't held up waiting
+                    // on more input (the bug needs this, since the two keys
+                    // already arrived together with nothing further to prompt a
+                    // frame). Every text-field edit that followed the Enter in
+                    // this same batch was already dropped above, before this
+                    // Enter was even consumed, so this deferred frame's
+                    // `TextEdit` only ever applies what was typed *before* the
+                    // Enter. Other events after it (a Space on an
+                    // already-focused button, say) are left alone and still
+                    // apply this same frame, exactly as before this fix.
+                    state.pending_dialog_enter = true;
+                    ctx.request_repaint();
+                } else {
+                    // 5.18 "Keyboard" step 3's fallback: resolved immediately,
+                    // with no grace - see `resolve_dialog_enter_with_grace`'s
+                    // own doc comment for why giving *this* branch a grace
+                    // frame too would be wrong (`enter_with_nothing_focused_
+                    // keeps_the_old_default_rule`'s own scenario relies on it
+                    // resolving right here, the instant `should_defer_enter` is
+                    // `false`, even while `ctx.memory(|m| m.focused())` is
+                    // `None` - e.g. a dialog that has never once been drawn).
+                    resolve_dialog_enter(ctx, state);
+                }
+            } else if esc {
+                state.cancel_dialog();
             }
-        } else if esc {
-            state.cancel_dialog();
         }
     }
 }
@@ -12389,6 +12501,970 @@ mod dialog_tab_order_tests {
             }),
             "the batch must match one-key-per-frame delivery and connect as \
              aliceq/r"
+        );
+    }
+}
+
+/// F45 (T236): the Pack dialog end to end through the real `CommanderApp::
+/// frame` (`raw_input_hook` -> `begin_pass` -> `handle_keyboard` ->
+/// `dialogs::show`, exactly as `dialog_focus_tests`/`dialog_tab_order_tests`
+/// above drive every other dialog), covering F45.1's invocation, F45.3's
+/// exact texts, F45.4's keyboard/focus rules (including the level combo's
+/// own arrow-stepping and its F6.4 popup exception) and F45.5's inline
+/// error.
+#[cfg(test)]
+mod pack_dialog_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, DriveMenu, PathEdit, QuickSearch, SearchStatus, Side};
+    use crate::panel::PanelState;
+    use crate::ui::dialogs::{self, DialogButton};
+    use std::time::Duration;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Two tempdirs, so the Pack dialog's "the other panel's folder"
+    /// (F45.1) is genuinely a different folder from the active panel's own -
+    /// the left panel is active, on a folder holding one real file
+    /// (`a.txt`), cursor moved off `[..]` onto it (F2.1-style prefill, as
+    /// every other dialog test in this file does); the right panel is an
+    /// empty folder.
+    fn app_rig() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::write(left_dir.path().join("a.txt"), b"hi").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.move_cursor(1); // off `[..]`, onto `a.txt`
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// T124 redesign: calls `CommanderApp::raw_input_hook` before `run_ui`,
+    /// the same order a real run uses (see `dialog_tab_order_tests::frame`'s
+    /// own doc comment for the full reasoning) - every test below exercises
+    /// the real `raw_input_hook` -> `begin_pass` -> `handle_keyboard`
+    /// sequence, which F45.4's own arrow-stepping (`apply_dialog_focus_
+    /// move_hook`) and F6.4 popup exception both depend on.
+    fn frame(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+
+        let mut input = windowed_input();
+        input.events = events;
+        app.raw_input_hook(ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn idle(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(app, ctx, Vec::new())
+    }
+
+    fn tab(app: &mut CommanderApp, ctx: &egui::Context, shift: bool) -> egui::FullOutput {
+        let modifiers = if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        let _ = frame(app, ctx, vec![key_event(egui::Key::Tab, modifiers)]);
+        idle(app, ctx)
+    }
+
+    fn enter(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn esc(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn space(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn arrow(app: &mut CommanderApp, ctx: &egui::Context, key: egui::Key) -> egui::FullOutput {
+        frame(app, ctx, vec![key_event(key, egui::Modifiers::NONE)])
+    }
+
+    fn focused(ctx: &egui::Context) -> Option<egui::Id> {
+        ctx.memory(|m| m.focused())
+    }
+
+    /// Two frames past a dialog freshly opened (either set directly on
+    /// `app.state.dialog`, or opened by a key frame that already ran) - the
+    /// frame it is freshly set/opened on is also egui's own disabled
+    /// "sizing pass" for a brand-new modal id (`dialog_focus_tests`' own
+    /// module doc comment), so the field it focuses on open only actually
+    /// shows focused by the frame after that.
+    fn open_and_settle(app: &mut CommanderApp, ctx: &egui::Context) {
+        let _ = idle(app, ctx);
+        let _ = idle(app, ctx);
+    }
+
+    fn button_id(ctx: &egui::Context, button: DialogButton) -> egui::Id {
+        dialogs::DialogButtons::load(ctx, dialogs::main_dialog_scope())
+            .0
+            .into_iter()
+            .find(|(_, b)| *b == button)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("no {button:?} button registered"))
+    }
+
+    fn ok_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, DialogButton::Ok)
+    }
+
+    fn cancel_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, DialogButton::Cancel)
+    }
+
+    fn field_id() -> egui::Id {
+        egui::Id::new("pack_dialog").with("name_field")
+    }
+
+    fn combo_id(ctx: &egui::Context) -> egui::Id {
+        dialogs::pack_level_combo_widget_id(ctx)
+            .unwrap_or_else(|| panic!("the pack dialog's level combo has not been built yet"))
+    }
+
+    fn pack_level(app: &CommanderApp) -> u8 {
+        match &app.state.dialog {
+            Some(Dialog::Pack { level, .. }) => *level,
+            other => panic!("expected Dialog::Pack, got {other:?}"),
+        }
+    }
+
+    fn pack_name(app: &CommanderApp) -> String {
+        match &app.state.dialog {
+            Some(Dialog::Pack { name, .. }) => name.clone(),
+            other => panic!("expected Dialog::Pack, got {other:?}"),
+        }
+    }
+
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => acc.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    /// Waits (polling idle frames, as every other job-queueing test in this
+    /// file does for a real, un-gated job) until the job queue has drained
+    /// completely - both `running` and `queued` empty - so a test can then
+    /// check the real result on disk without racing the worker thread.
+    fn wait_for_jobs_to_finish(app: &mut CommanderApp, ctx: &egui::Context) {
+        for _ in 0..500 {
+            let _ = idle(app, ctx);
+            if app.state.ops.running.is_none() && app.state.ops.queued.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the pack job never finished draining");
+    }
+
+    /// Finding 57/T169's own comparison helper (`dialog_focus_tests::drain_
+    /// dialog_input_queues`'s own doc comment has the full reasoning): runs
+    /// idle frames until every mechanism that can still be holding part of
+    /// a dialog's input batch for a later frame - `AppState::deferred_
+    /// dialog_focus_move_events` itself, its one-shot `dialog_focus_move_
+    /// split_grace_used`, and the deferred-Enter one-shot `pending_dialog_
+    /// enter` - has gone quiet, so a batched test can read the final state
+    /// without having to predict exactly how many frames the splice/grace
+    /// machinery needs.
+    fn drain_input_queues(app: &mut CommanderApp, ctx: &egui::Context) {
+        let mut frames = 0;
+        while !app.state.deferred_dialog_focus_move_events.is_empty()
+            || app.state.dialog_focus_move_split_grace_used
+            || app.state.pending_dialog_enter
+        {
+            frames += 1;
+            assert!(
+                frames < 20,
+                "a dialog's deferred input queue never settled after 20 idle frames"
+            );
+            let _ = idle(app, ctx);
+        }
+    }
+
+    /// F45.1/F45.3: Alt+F5 on `a.txt` opens `Dialog::Pack` with the field
+    /// focused and fully selected, and the prompt/combo text exactly as
+    /// F45.3 - `Pack "a.txt" into a zip file in <right panel's shown
+    /// path>:`, the field prefilled `a.zip`, and the combo showing `6
+    /// (default)` (F45.12's default level).
+    #[test]
+    fn alt_f5_on_a_file_opens_the_dialog_with_field_focused_and_f45_3_texts() {
+        let (_left_dir, right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let folder_shown = app.state.display_path(right_dir.path());
+
+        let _ = idle(&mut app, &ctx); // frame 0: idle, matching normal startup
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Pack { .. })),
+            "Alt+F5 should have opened Dialog::Pack"
+        );
+        let out = idle(&mut app, &ctx); // the first actually-visible frame
+
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id()),
+            "the name field should be focused once the dialog is visible"
+        );
+        let saved_state = egui::text_edit::TextEditState::load(&ctx, field_id())
+            .expect("the field's TextEditState should have been stored");
+        let selected_range = saved_state
+            .cursor
+            .char_range()
+            .expect("a selection range should be stored");
+        assert_eq!(
+            selected_range.as_sorted_char_range(),
+            egui::text::CharIndex(0)..egui::text::CharIndex("a.zip".chars().count()),
+            "the whole prefilled name should be selected"
+        );
+        assert_eq!(pack_name(&app), "a.zip");
+        assert_eq!(pack_level(&app), 6);
+
+        let texts = collect_texts(&out);
+        let expected_prompt = format!("Pack \"a.txt\" into a zip file in {folder_shown}:");
+        assert!(
+            texts.contains(&expected_prompt),
+            "expected the prompt {expected_prompt:?} among the painted texts {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "6 (default)"),
+            "expected the combo to show \"6 (default)\" among {texts:?}"
+        );
+    }
+
+    /// F45.1: "it works with a quick search open too: the search closes
+    /// first" - Alt+F5's own `map_key` chord is dispatched before
+    /// quick-search arming (5.8 step 5), so it both closes the search and
+    /// opens the dialog in the same key press.
+    #[test]
+    fn with_a_quick_search_open_alt_f5_closes_it_and_opens_the_dialog() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.search = Some(QuickSearch {
+            query: "a".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+
+        assert!(
+            app.state.search.is_none(),
+            "Alt+F5 should have closed the quick search"
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Pack { .. })),
+            "Alt+F5 should have opened Dialog::Pack"
+        );
+    }
+
+    /// F45.1: "It does nothing while... the path field has focus, and while
+    /// the command line has focus", and "while the drive menu, the bookmark
+    /// popup or the history popup is open (they take every key)".
+    #[test]
+    fn alt_f5_does_nothing_with_the_command_line_focused_a_popup_or_the_path_field_open() {
+        // The command line has focus.
+        {
+            let (_left_dir, _right_dir, mut app) = app_rig();
+            let ctx = egui::Context::default();
+            let _ = idle(&mut app, &ctx);
+            ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+            let _ = idle(&mut app, &ctx);
+            assert!(
+                ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+                "sanity: the command line should have focus"
+            );
+            let _ = frame(
+                &mut app,
+                &ctx,
+                vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+            );
+            assert!(
+                app.state.dialog.is_none(),
+                "Alt+F5 must do nothing while the command line has focus"
+            );
+        }
+
+        // The drive menu (a popup that takes every key) is open.
+        {
+            let (_left_dir, _right_dir, mut app) = app_rig();
+            let ctx = egui::Context::default();
+            app.state.drive_menu = Some(DriveMenu {
+                side: Side::Left,
+                drives: Vec::new(),
+                highlighted: 0,
+                labels: Vec::new(),
+                nav_generation: 0,
+            });
+            let _ = frame(
+                &mut app,
+                &ctx,
+                vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+            );
+            assert!(
+                app.state.dialog.is_none(),
+                "Alt+F5 must do nothing while the drive menu is open"
+            );
+        }
+
+        // The path field is open for editing, and actually has focus (as
+        // `handle_keyboard`'s own dispatch checks, not merely `path_edit`
+        // being `Some`).
+        {
+            let (_left_dir, _right_dir, mut app) = app_rig();
+            let ctx = egui::Context::default();
+            app.state.path_edit = Some(PathEdit {
+                side: Side::Left,
+                text: String::new(),
+                focus_pending: false,
+                enter_pending: false,
+            });
+            ctx.memory_mut(|m| m.request_focus(panel_view::path_edit_id(Side::Left)));
+            let _ = idle(&mut app, &ctx);
+            assert!(
+                ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))),
+                "sanity: the path field should have focus"
+            );
+            let _ = frame(
+                &mut app,
+                &ctx,
+                vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+            );
+            assert!(
+                app.state.dialog.is_none(),
+                "Alt+F5 must do nothing while the path field is open"
+            );
+        }
+    }
+
+    /// F45.4: Tab order is the field, the combo, OK, Cancel - wrapping, with
+    /// Shift+Tab going backwards, and 10 Tabs never leaving the dialog.
+    #[test]
+    fn tab_order_is_field_combo_ok_cancel_wrapping() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+
+        let order = [field_id(), combo_id(&ctx), ok_id(&ctx), cancel_id(&ctx)];
+        assert_eq!(
+            focused(&ctx),
+            Some(order[0]),
+            "sanity: field focused on open"
+        );
+        let n = order.len();
+        for step in 1..=n {
+            let _ = tab(&mut app, &ctx, false);
+            assert_eq!(
+                focused(&ctx),
+                Some(order[step % n]),
+                "tab #{step} should focus order[{}]",
+                step % n
+            );
+        }
+        for step in 1..=n {
+            let _ = tab(&mut app, &ctx, true);
+            assert_eq!(
+                focused(&ctx),
+                Some(order[(n - step) % n]),
+                "shift+tab #{step} should focus order[{}]",
+                (n - step) % n
+            );
+        }
+
+        // F32.2: ten plain Tabs never leave the dialog's own controls.
+        for i in 0..10 {
+            let _ = tab(&mut app, &ctx, false);
+            let current = focused(&ctx);
+            assert!(
+                current.is_some_and(|id| order.contains(&id)),
+                "tab #{i}: focus should stay within the dialog, got {current:?}"
+            );
+        }
+    }
+
+    /// F45.4: with the combo focused and its list closed, Down steps the
+    /// level up (raises it) and Up steps it down (lowers it), saturating at
+    /// 9/0 with no wrap. Left genuinely moves focus away from the combo in
+    /// this dialog's own layout (confirmed live, below) - proving the event
+    /// reached egui's ordinary focus-move machinery completely untouched,
+    /// not merely that the level didn't change (a hook that wrongly
+    /// swallowed the event without stepping anything would have passed a
+    /// level-only check too). Right, in this dialog's own layout, has no
+    /// focusable widget anywhere in that cardinal direction from the combo
+    /// (the combo is the rightmost control in its own row, with empty
+    /// space - not a widget - to its right), so egui's own search leaves
+    /// focus exactly where it was; `combo_focused_left_and_right_events_
+    /// are_never_consumed_by_the_level_hook` below proves directly, at the
+    /// `apply_dialog_focus_move_hook` level, that both directions are
+    /// genuinely left untouched in `raw_input.events` either way - a
+    /// stronger, layout-independent version of the same proof this test's
+    /// own Left assertion gives only indirectly, via where focus lands.
+    #[test]
+    fn combo_focused_up_and_down_step_the_level_left_moves_focus_away() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let combo = combo_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(focused(&ctx), Some(combo), "sanity: combo focused");
+        assert_eq!(pack_level(&app), 6, "sanity: starts at the default level");
+
+        for _ in 0..3 {
+            let _ = arrow(&mut app, &ctx, egui::Key::ArrowDown);
+        }
+        assert_eq!(pack_level(&app), 9, "Down x3 from 6 should give 9");
+        let _ = arrow(&mut app, &ctx, egui::Key::ArrowDown);
+        assert_eq!(pack_level(&app), 9, "Down past 9 should stay at 9");
+
+        for _ in 0..9 {
+            let _ = arrow(&mut app, &ctx, egui::Key::ArrowUp);
+        }
+        assert_eq!(pack_level(&app), 0, "Up x9 from 9 should give 0");
+        let _ = arrow(&mut app, &ctx, egui::Key::ArrowUp);
+        assert_eq!(pack_level(&app), 0, "Up past 0 should stay at 0");
+
+        // Left (Q253) is not a level step - it is left for egui's own
+        // focus movement, which in this dialog's layout genuinely does
+        // move focus (proving the event was never consumed by our hook,
+        // not merely that it had no visible effect).
+        let _ = arrow(&mut app, &ctx, egui::Key::ArrowLeft);
+        assert_eq!(pack_level(&app), 0, "Left must not change the level");
+        assert_ne!(
+            focused(&ctx),
+            Some(combo),
+            "Left should have moved focus away from the combo (Q253) - a \
+             hook that silently consumed the event instead would leave \
+             focus right where it was, same as this assertion failing"
+        );
+    }
+
+    /// F45.4 (reviewer MINOR, following up the MAJOR ordering fix above): a
+    /// stronger, layout-independent companion to the test above - calls
+    /// `apply_dialog_focus_move_hook` directly and checks `raw_input.events`
+    /// itself (rather than inferring non-consumption from where focus ends
+    /// up, which for Right in this dialog's own layout is a no-op either
+    /// way, egui finding no widget to its right at all) - proving neither
+    /// Left nor Right is ever removed from the batch by the Pack
+    /// level-stepping block, regardless of what egui's own spatial search
+    /// then does with it. Each direction gets its own fresh app/dialog (not
+    /// reused back-to-back), so neither call's own bookkeeping (`AppState::
+    /// dialog_focus_move_split_pre_focus` et al.) can affect the other's.
+    #[test]
+    fn combo_focused_left_and_right_events_are_never_consumed_by_the_level_hook() {
+        for key in [egui::Key::ArrowLeft, egui::Key::ArrowRight] {
+            let (_left_dir, _right_dir, mut app) = app_rig();
+            let ctx = egui::Context::default();
+            let _ = frame(
+                &mut app,
+                &ctx,
+                vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+            );
+            open_and_settle(&mut app, &ctx);
+            let combo = combo_id(&ctx);
+            let _ = tab(&mut app, &ctx, false); // field -> combo
+            assert_eq!(focused(&ctx), Some(combo), "sanity: combo focused");
+
+            let mut input = windowed_input();
+            input.events = vec![key_event(key, egui::Modifiers::NONE)];
+            apply_dialog_focus_move_hook(&ctx, &mut app.state, &mut input);
+            assert_eq!(
+                input.events,
+                vec![key_event(key, egui::Modifiers::NONE)],
+                "{key:?} must not be consumed by the Pack level-stepping \
+                 hook - it is left for egui's own focus movement (Q253)"
+            );
+            assert_eq!(pack_level(&app), 6, "{key:?} must not change the level");
+        }
+    }
+
+    /// F45.4 (reviewer MAJOR finding, round 2): the Pack level-stepping
+    /// block (`apply_dialog_focus_move_hook`) must walk a same-batch input
+    /// *in order*, stopping consumption at the first event that could
+    /// itself move focus - not consume every matching Up/Down anywhere in
+    /// the batch regardless of position. With the name field focused (not
+    /// the combo), `[Tab, ArrowDown]` in one batch: one key at a time, Tab
+    /// moves focus to the combo *first*, so the Down that follows - once it
+    /// actually reaches a frame where the combo has focus, via this app's
+    /// existing deferred-splice machinery for a same-batch focus-move-then-
+    /// arrow pair - raises the level, landing on 7. `drain_input_queues`
+    /// settles that deferred replay before asserting the final state,
+    /// mirroring every other same-batch dialog-focus test in this file.
+    #[test]
+    fn field_focused_tab_then_down_in_one_batch_moves_to_the_combo_and_raises_the_level() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(field_id()), "sanity: field focused");
+        assert_eq!(pack_level(&app), 6, "sanity: starts at the default level");
+        let combo = combo_id(&ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            ],
+        );
+        drain_input_queues(&mut app, &ctx);
+
+        assert_eq!(
+            focused(&ctx),
+            Some(combo),
+            "Tab should have moved focus to the combo"
+        );
+        assert_eq!(
+            pack_level(&app),
+            7,
+            "the batched Down, delivered once the combo has focus, should \
+             have raised the level"
+        );
+    }
+
+    /// F45.4 (reviewer MAJOR finding, round 2): the mirror image of the
+    /// test above - with the combo *already* focused, `[Tab, ArrowDown]` in
+    /// one batch must leave the level unchanged: one key at a time, Tab
+    /// moves focus *away* from the combo first (to OK), so the Down that
+    /// follows acts as a plain F32.8 focus-moving arrow from wherever Tab
+    /// left it, never as a level step - Round 1 of this fix wrongly raised
+    /// the level here, by consuming every matching arrow in the whole batch
+    /// regardless of what came before it.
+    #[test]
+    fn combo_focused_tab_then_down_in_one_batch_does_not_change_the_level() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let combo = combo_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(focused(&ctx), Some(combo), "sanity: combo focused");
+        assert_eq!(pack_level(&app), 6, "sanity: starts at the default level");
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            ],
+        );
+        drain_input_queues(&mut app, &ctx);
+
+        assert_eq!(
+            pack_level(&app),
+            6,
+            "Tab moving focus away from the combo first must stop the \
+             batched Down from being treated as a level step"
+        );
+    }
+
+    /// F45.4 (reviewer MAJOR finding, round 2): the Shift+Tab/Up mirror of
+    /// the test above - with the combo focused, `[Shift+Tab, ArrowUp]` in
+    /// one batch must also leave the level unchanged, for the same reason.
+    #[test]
+    fn combo_focused_shift_tab_then_up_in_one_batch_does_not_change_the_level() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let combo = combo_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(focused(&ctx), Some(combo), "sanity: combo focused");
+        assert_eq!(pack_level(&app), 6, "sanity: starts at the default level");
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::ArrowUp, egui::Modifiers::NONE),
+            ],
+        );
+        drain_input_queues(&mut app, &ctx);
+
+        assert_eq!(
+            pack_level(&app),
+            6,
+            "Shift+Tab moving focus away from the combo first must stop \
+             the batched Up from being treated as a level step"
+        );
+    }
+
+    /// F45.4/F6.4: Space opens the combo's list; Esc then closes only the
+    /// list, leaving the dialog open with the level unchanged; a second Esc
+    /// cancels the dialog.
+    #[test]
+    fn space_opens_the_list_esc_closes_only_the_list_then_a_second_esc_cancels() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let combo = combo_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(focused(&ctx), Some(combo));
+        assert!(
+            !egui::ComboBox::is_open(&ctx, combo),
+            "sanity: the list starts closed"
+        );
+
+        let _ = space(&mut app, &ctx);
+        assert!(
+            egui::ComboBox::is_open(&ctx, combo),
+            "Space on the focused combo should open its list"
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "opening the list must not close the dialog"
+        );
+
+        let level_before = pack_level(&app);
+        let _ = esc(&mut app, &ctx);
+        assert!(
+            !egui::ComboBox::is_open(&ctx, combo),
+            "Esc should have closed the list"
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "the dialog must stay open after the first Esc (F6.4)"
+        );
+        assert_eq!(
+            pack_level(&app),
+            level_before,
+            "the level must be unchanged by the list closing"
+        );
+
+        let _ = esc(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "a second Esc should cancel the dialog"
+        );
+    }
+
+    /// UX review Finding 6: egui's own `Memory::Focus::begin_pass` treats a
+    /// plain Escape as "clear all focus", unconditionally - independent of
+    /// F6.4's own exception leaving the key for egui so it only closes the
+    /// list. Without the fix, closing the list this way leaves nothing
+    /// focused at all, so the focus ring vanishes, Up/Down stop stepping
+    /// the level, and the next Tab restarts from the name field instead of
+    /// continuing from the combo. This proves focus lands back on the
+    /// combo button itself, and that both of those knock-on effects are
+    /// fixed too.
+    #[test]
+    fn esc_closing_the_list_restores_focus_to_the_combo() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let combo = combo_id(&ctx);
+        let ok = ok_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(focused(&ctx), Some(combo));
+
+        let _ = space(&mut app, &ctx);
+        assert!(egui::ComboBox::is_open(&ctx, combo), "sanity: list open");
+
+        let _ = esc(&mut app, &ctx);
+        assert!(!egui::ComboBox::is_open(&ctx, combo), "sanity: list closed");
+        assert!(app.state.dialog.is_some(), "sanity: dialog still open");
+        assert_eq!(
+            focused(&ctx),
+            Some(combo),
+            "closing the list with Esc should restore focus to the combo \
+             button"
+        );
+
+        let level_before = pack_level(&app);
+        let _ = arrow(&mut app, &ctx, egui::Key::ArrowDown);
+        assert_eq!(
+            pack_level(&app),
+            level_before + 1,
+            "Down should still step the level once focus is restored"
+        );
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "Tab from the combo should reach OK, not restart from the field"
+        );
+    }
+
+    /// UX review Finding 5: Space opens the list (F45.4), but without the
+    /// fix the first arrow key moves focus to the *top* entry (0), not the
+    /// current level - so from level 6, Space+Down+Down+Enter wrongly set
+    /// level 1, not 8 - and picking an entry (even by this keyboard "fake
+    /// click", not just a real pointer click) left the list open
+    /// afterward too (egui's own `Popup` `CloseOnClick` only reacts to a
+    /// real pointer click). This proves both are fixed: the list opens
+    /// anchored on the current level, and picking an entry closes the list
+    /// and returns focus to the combo button, without confirming OK.
+    #[test]
+    fn space_down_down_enter_from_level_6_lands_on_8_and_closes_the_list() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let combo = combo_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(pack_level(&app), 6, "sanity: starts at the default level");
+
+        let _ = space(&mut app, &ctx);
+        assert!(egui::ComboBox::is_open(&ctx, combo), "sanity: list open");
+
+        let _ = arrow(&mut app, &ctx, egui::Key::ArrowDown);
+        let _ = arrow(&mut app, &ctx, egui::Key::ArrowDown);
+        let _ = enter(&mut app, &ctx);
+
+        assert_eq!(
+            pack_level(&app),
+            8,
+            "Space+Down+Down+Enter from level 6 should land on 8, anchored \
+             on the current level rather than the top entry"
+        );
+        assert!(
+            !egui::ComboBox::is_open(&ctx, combo),
+            "picking an entry (even via a keyboard Enter) should close the \
+             list"
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "picking a level must not confirm OK / close the dialog"
+        );
+        assert_eq!(
+            focused(&ctx),
+            Some(combo),
+            "focus should return to the combo button after picking an entry"
+        );
+    }
+
+    /// F45.4/F45.5: Enter with the combo focused (list closed) is OK - it
+    /// closes the dialog and queues (and here, runs to completion) the pack
+    /// job.
+    #[test]
+    fn enter_with_the_combo_focused_confirms_ok_and_queues_the_job() {
+        let (_left_dir, right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        assert_eq!(focused(&ctx), Some(combo_id(&ctx)));
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter on the focused combo should have closed the dialog"
+        );
+        wait_for_jobs_to_finish(&mut app, &ctx);
+        let target = right_dir.path().join("a.zip");
+        assert!(
+            target.exists(),
+            "the pack job should have created {target:?}"
+        );
+    }
+
+    /// F45.4: Enter on a focused Cancel cancels - nothing is written.
+    #[test]
+    fn enter_on_focused_cancel_cancels() {
+        let (_left_dir, right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+        let cancel = cancel_id(&ctx);
+        let _ = tab(&mut app, &ctx, false); // field -> combo
+        let _ = tab(&mut app, &ctx, false); // combo -> OK
+        let _ = tab(&mut app, &ctx, false); // OK -> Cancel
+        assert_eq!(focused(&ctx), Some(cancel));
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter on Cancel should have closed the dialog"
+        );
+        wait_for_jobs_to_finish(&mut app, &ctx);
+        assert!(
+            !right_dir.path().join("a.zip").exists(),
+            "Cancel must not have created a zip file"
+        );
+    }
+
+    /// F45.5/F32.2: an empty name disables OK, and Tab skips straight from
+    /// the field to the combo... to OK being disabled means Tab from the
+    /// combo skips it too, landing on Cancel.
+    #[test]
+    fn empty_name_disables_ok_and_tab_skips_it() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::Pack {
+            sources: vec![PathBuf::from(r"C:\t\a.txt")],
+            folder: PathBuf::from(r"C:\u"),
+            folder_shown: r"C:\u".to_string(),
+            name: String::new(),
+            level: 6,
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(field_id()));
+
+        let combo = combo_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(combo),
+            "Tab from the field should still reach the combo"
+        );
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Tab from the combo should skip the disabled OK and focus Cancel"
+        );
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter on the focused Cancel should still close the dialog"
+        );
+    }
+
+    /// F45.5: a rejected name (F45.5's "contains a separator" check) shows
+    /// its inline error in `error_text`, with the dialog staying open.
+    #[test]
+    fn rejected_name_shows_the_inline_error_and_keeps_the_dialog_open() {
+        let (_left_dir, right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::F5, egui::Modifiers::ALT)],
+        );
+        open_and_settle(&mut app, &ctx);
+
+        if let Some(Dialog::Pack { name, .. }) = app.state.dialog.as_mut() {
+            *name = "sub\\backup".to_string();
+        } else {
+            panic!("expected Dialog::Pack");
+        }
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_some(),
+            "a rejected name must keep the dialog open"
+        );
+        let folder_shown = app.state.display_path(right_dir.path());
+        let expected =
+            format!("Type a file name only. The zip file is always created in {folder_shown}.");
+        match &app.state.dialog {
+            Some(Dialog::Pack { error, .. }) => {
+                assert_eq!(error.as_deref(), Some(expected.as_str()));
+            }
+            other => panic!("expected Dialog::Pack, got {other:?}"),
+        }
+
+        let out = idle(&mut app, &ctx);
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == &expected),
+            "expected the error {expected:?} among the painted texts {texts:?}"
         );
     }
 }
@@ -36731,6 +37807,231 @@ mod modal_width_tests {
             "the closed dialog's own field must not be left dangling as \
              focused"
         );
+    }
+
+    fn click_input(size: egui::Vec2, pos: egui::Pos2) -> egui::RawInput {
+        let mut input = input_at(size);
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// Like [`text_rects`], but also returns each match's own paint layer's
+    /// `ClippedShape::clip_rect` alongside it - UX review Finding 4's own
+    /// repro (the list's default height clips the last entry mid-glyph) is
+    /// invisible to a plain painted-rect check: egui still *paints* a
+    /// clipped shape's full, unclipped galley rect, it just never shows the
+    /// part outside `clip_rect` on screen - so catching the clipping itself
+    /// needs this pairing, not just [`text_rects`]' own rects.
+    fn text_rects_with_clip(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Vec<(egui::Rect, egui::Rect)> {
+        fn walk(
+            shape: &egui::Shape,
+            text: &str,
+            clip_rect: egui::Rect,
+            acc: &mut Vec<(egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    acc.push((
+                        egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                        clip_rect,
+                    ));
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|s| walk(s, text, clip_rect, acc));
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, text, clipped.clip_rect, &mut acc);
+        }
+        acc
+    }
+
+    /// F45.3/F45.4 (T236, needs the ux-reviewer's own APPROVE too): at the
+    /// modal's minimum practical width (`NARROW`), the compression-level
+    /// row (`Compression level:` plus the combo) does not overflow, and -
+    /// UX review Finding 4, strengthened per the reviewer's own follow-up -
+    /// every one of the ten entries, not only the longest, is painted fully
+    /// inside both its own paint layer's `clip_rect` (so the list's own
+    /// height never crops it, mid-glyph or otherwise) and the popup's own
+    /// background frame, in both Light and Dark (the two check themes every
+    /// other palette-wiring test in this file already uses).
+    #[test]
+    fn pack_dialog_compression_row_fits_the_narrow_window_in_light_and_dark() {
+        for theme in [&crate::theme::LIGHT, &crate::theme::DARK] {
+            let mut app = app_with_dialog(Dialog::Pack {
+                sources: vec![PathBuf::from(r"C:\t\a.txt")],
+                folder: PathBuf::from(r"C:\u"),
+                folder_shown: r"C:\u".to_string(),
+                name: "a.zip".to_string(),
+                level: 0, // "0 (no compression)" - F45.3's longest entry.
+                error: None,
+            });
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+
+            let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+            warm_up.textures_delta.clear();
+            let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+            out.textures_delta.clear();
+
+            let label_rect = text_rect(&out.shapes, "Compression level:")
+                .unwrap_or_else(|| panic!("{theme:?}: the row's own label was not painted"));
+            assert!(
+                label_rect.left() >= -0.5 && label_rect.right() <= NARROW.x + 0.5,
+                "{theme:?}: \"Compression level:\" ({label_rect:?}) is not fully on \
+                 screen in a {}px window",
+                NARROW.x
+            );
+            let selector_rect = text_rect(&out.shapes, "0 (no compression)").unwrap_or_else(|| {
+                panic!("{theme:?}: the collapsed combo's own selected text was not painted")
+            });
+            assert!(
+                selector_rect.left() >= -0.5 && selector_rect.right() <= NARROW.x + 0.5,
+                "{theme:?}: the combo's collapsed selector ({selector_rect:?}) is not \
+                 fully on screen in a {}px window",
+                NARROW.x
+            );
+
+            // Opens the list with a real click on the combo, then settles
+            // past its own first-ever-open sizing pass (`egui::Modal`'s own
+            // mechanism, `ui/dialogs.rs`'s `text_input_modal` doc comment).
+            let click = click_input(NARROW, selector_rect.center());
+            let mut opened = ctx.run_ui(click, |ui| app.frame(ui));
+            opened.textures_delta.clear();
+            let mut visible = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+            visible.textures_delta.clear();
+
+            for n in 0..=crate::ops::pack::MAX_PACK_LEVEL {
+                let label = crate::ops::pack::level_label(n);
+                let entries = text_rects_with_clip(&visible.shapes, &label);
+                if n == 0 {
+                    // The current level's own label is painted twice: the
+                    // collapsed selector, and the opened list's own
+                    // matching item.
+                    assert!(
+                        entries.len() >= 2,
+                        "{theme:?}: expected {label:?} (level 0, the current \
+                         level) painted at least twice, got {entries:?}"
+                    );
+                } else {
+                    assert!(
+                        !entries.is_empty(),
+                        "{theme:?}: {label:?} (level {n}) was not painted in \
+                         the opened list at all - UX review Finding 4's own \
+                         repro (the list's default height clips the last \
+                         entries)"
+                    );
+                }
+                for (rect, clip_rect) in &entries {
+                    // UX review Finding 4's own clipping bug exactly: egui
+                    // still paints a clipped shape's full, unclipped galley
+                    // rect - it is only ever cut off on screen by whatever
+                    // `clip_rect` the list's own `ScrollArea` gave it - so
+                    // this is the direct, precise check for "the list's own
+                    // height no longer crops an entry mid-glyph".
+                    assert!(
+                        clip_rect.contains_rect(rect.expand(0.5)),
+                        "{theme:?}: {label:?} ({rect:?}) is clipped by its \
+                         own layer's clip_rect ({clip_rect:?}) - UX review \
+                         Finding 4's own mid-glyph clipping"
+                    );
+                    // "Inside the popup frame": the popup is anchored to,
+                    // and can never legitimately paint past, the window
+                    // itself - a direct, position-independent stand-in for
+                    // finding the popup's own background frame geometrically
+                    // (fragile here specifically because each row's own
+                    // hover/selection highlight rect is itself a smaller
+                    // `Shape::Rect` that also satisfies a naive "smallest
+                    // rect containing this text" search, confirmed live:
+                    // picking that per-row rect instead of the popup's own
+                    // outer one failed this assertion for entries whose row
+                    // highlight sits a couple of points narrower than their
+                    // own label's painted text).
+                    assert!(
+                        rect.left() >= -0.5
+                            && rect.right() <= NARROW.x + 0.5
+                            && rect.top() >= -0.5
+                            && rect.bottom() <= NARROW.y + 0.5,
+                        "{theme:?}: {label:?} ({rect:?}) is not fully inside \
+                         the {}x{} window",
+                        NARROW.x,
+                        NARROW.y
+                    );
+                }
+            }
+        }
+    }
+
+    /// UX review Finding 7: the combo button's own painted width must stay
+    /// stable as `level` changes - before the fix, `egui::ComboBox`'s own
+    /// default sizing tracked the *current* label's own galley width with
+    /// no `.width()` set (100pt for levels 1-8, 135.6pt for level 0, 113.3pt
+    /// for level 9, confirmed live by the ux-reviewer), visibly resizing
+    /// the row while stepping with Up/Down. Checked via the smallest
+    /// `Shape::Rect` containing the selected text (the button's own
+    /// background, the same `tightest_containing_rect` technique this
+    /// module's own dialog-frame checks already use) at the shortest label
+    /// (level 6, `"6 (default)"`), the longest (level 0, `"0 (no
+    /// compression)"`) and level 9 (`"9 (smallest file)"`, the reviewer's
+    /// own third data point).
+    #[test]
+    fn pack_dialog_combo_button_width_is_stable_across_levels() {
+        let mut widths = Vec::new();
+        for (level, label) in [
+            (0u8, "0 (no compression)"),
+            (6, "6 (default)"),
+            (9, "9 (smallest file)"),
+        ] {
+            let mut app = app_with_dialog(Dialog::Pack {
+                sources: vec![PathBuf::from(r"C:\t\a.txt")],
+                folder: PathBuf::from(r"C:\u"),
+                folder_shown: r"C:\u".to_string(),
+                name: "a.zip".to_string(),
+                level,
+                error: None,
+            });
+            let ctx = egui::Context::default();
+
+            let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+            warm_up.textures_delta.clear();
+            let mut out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+            out.textures_delta.clear();
+
+            let text_rect = text_rect(&out.shapes, label)
+                .unwrap_or_else(|| panic!("level {level}: {label:?} was not painted"));
+            let button_rect =
+                tightest_containing_rect(&out.shapes, text_rect).unwrap_or_else(|| {
+                    panic!("level {level}: no containing button frame found for {label:?}")
+                });
+            widths.push((level, button_rect.width()));
+        }
+
+        let (first_level, first_width) = widths[0];
+        for &(level, width) in &widths[1..] {
+            assert!(
+                (width - first_width).abs() < 0.5,
+                "the combo button's own width changed from {first_width} \
+                 (level {first_level}) to {width} (level {level}) - it \
+                 should stay stable at every level, widths: {widths:?}"
+            );
+        }
     }
 }
 

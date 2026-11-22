@@ -20219,7 +20219,7 @@ review (CLAUDE.md). T232 and T234 are egui-free.
   (bypassing the normal dispatch guard). `cargo build`/`cargo test`/`cargo clippy -D warnings`/
   `cargo fmt --check` all clean throughout (T231's `crash_log_t231_e2e.rs` noise reconfirmed
   expected for the 7th time running).)*
-- [ ] T236 (F45): The Pack dialog, Alt+F5 and the help rows (F45.1, F45.3, F45.4).
+- [x] T236 (F45): The Pack dialog, Alt+F5 and the help rows (F45.1, F45.3, F45.4).
   - `ui/dialogs.rs::show_pack` and its `show` arm, replacing T235's interim arm. `ui/keys.rs`:
     Alt+F5 in `map_key`'s Alt branch, `LevelStep` and `map_pack_level_key`. `ui/key_help.rs`: the
     two 5.23 rows. `ui/mod.rs`: 5.24 "Dialog keys". Update the existing Alt-key tests that
@@ -20244,6 +20244,40 @@ review (CLAUDE.md). T232 and T234 are egui-free.
       (`0 (no compression)`) fits in its list, in Light and Dark.
   - Needs ux-reviewer APPROVE (layout, texts, focus visuals, the combo popup's colours).
   Deps: T235.
+  *(Done - `src/ui/dialogs.rs`, `src/ui/keys.rs`, `src/ui/key_help.rs`, `src/ui/mod.rs`. Review
+  round 1: CHANGES_REQUESTED, 3 code-review findings (MAJOR - the Up/Down level-stepping hook
+  consumed matching arrows anywhere in a batched input regardless of order relative to other
+  focus-changing keys in the same batch, and ran before the deferred-event splice, breaking this
+  app's one-key-at-a-time batching guarantee for the one new control; fixed by moving it after the
+  splice and stopping consumption at the first focus-changing event. 2 MINORs: a missing combo id
+  in `restore_focus_lost_to_forced_resize`; a weak Left/Right test) and, in parallel, 4 UX-review
+  findings found via an actual offscreen-rendering harness (2 MAJORs - the open list's default
+  200pt height clipped the last entry, "9 (smallest file)", in every theme/size; Space-then-arrows
+  silently picked the wrong level entirely, since the list opened with focus on the top entry
+  rather than the current one, and then stayed open on confirm since egui's own close-on-click
+  never fires for a keyboard "click". 2 MINORs: Esc on the open list cleared all focus, including
+  the combo's; the combo button's width visibly jumped per level). All 7 fixed in one round,
+  which also surfaced and fixed a related real bug (the stored combo id didn't actually match
+  `ComboBox`'s own real internal id due to a double id-wrapping issue). Review round 2 (code):
+  APPROVE, confirmed the corrected id computation against the real egui 0.36.2 source. UX review
+  round 2: APPROVE, confirmed via re-rendering that all 4 issues are genuinely gone (the list is
+  now fully visible, the exact keyboard-trap repro now lands on the right level and closes
+  correctly, Esc restores focus, the button is a stable width at every level). Tester RESULT: PASS
+  - independently re-built every risky scenario from scratch in a new, separate test file against
+  only the public API (so it couldn't share a bug with the production code's own test module),
+  including one continuous real Alt+F5-to-a-real-zip-file-on-disk flow entirely through keyboard
+  interaction with the compression combo; 2 further keyboard-trap variations; a batched-input
+  variation not in the existing regression tests; confirmed the KEY_HELP coverage test and both
+  new rows; confirmed focus genuinely restores to the combo specifically (not just the field)
+  after a forced resize; and found that Alt+F5 correctly still works while the non-modal Settings
+  or Queue window is focused (F10.2's existing precedent, not a bug) while correctly refusing with
+  a bookmark or history popup open (2 refusal conditions the earlier tests hadn't covered).
+  `cargo build`/`cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean throughout.)*
+
+**F45 (packing files into a zip file) is now complete: T232-T236 all done.** Alt+F5 packs the
+active panel's targets into a new `.zip` file in the other panel's folder, through a Pack dialog
+(name + compression level 0-9) and the existing background-job/Queue machinery, exactly as
+designed in 2.38/5.24. No deferred follow-ups remain unassigned for this feature.
 
 ## 7. Open questions (resolved)
 

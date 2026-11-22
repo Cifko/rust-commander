@@ -264,6 +264,11 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::F5, NoMods)]),
             },
             HelpRow {
+                keys: "Alt+F5",
+                action: "Pack into a zip file in the other panel",
+                chords: Keys(&[(Key::F5, Alt)]),
+            },
+            HelpRow {
                 keys: "F6",
                 action: "Move to the other panel",
                 chords: Keys(&[(Key::F6, NoMods)]),
@@ -646,6 +651,13 @@ pub const KEY_HELP: &[HelpSection] = &[
                 keys: "Tab / Shift+Tab",
                 action: "Next / previous button or field",
                 // egui focus traversal, F32.
+                chords: Unchecked,
+            },
+            HelpRow {
+                keys: "Up / Down",
+                action: "In the Pack dialog's compression level: lower / raise the level",
+                // ui/keys.rs::map_pack_level_key, called from ui/mod.rs's
+                // dialog step, F45.4.
                 chords: Unchecked,
             },
         ],
