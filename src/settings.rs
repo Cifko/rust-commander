@@ -418,6 +418,43 @@ impl WindowSettings {
     }
 }
 
+/// The `[pack]` section of the settings file (F45.12): the last compression
+/// level used in the F45 Pack dialog. `level` is `i64`, not `u8`, so a
+/// hand-edited value outside the dialog's `0..=9` range (including a
+/// negative one) still deserializes instead of making the whole file
+/// invalid; [`PackSettings::effective_level`] is what maps an out-of-range
+/// value back to the default, per F33.3's "out of range means absent"
+/// precedent. `#[serde(default)]` means a file missing this section
+/// entirely, or missing `level` within it, loads with `level` at its
+/// default (F45.12: "an older file without it loads as 6").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PackSettings {
+    pub level: i64,
+}
+
+impl Default for PackSettings {
+    fn default() -> Self {
+        // 6 is the `zip` crate's documented `Deflated` default (2.38), also
+        // `ops::pack::DEFAULT_PACK_LEVEL` once T234 adds it.
+        Self { level: 6 }
+    }
+}
+
+impl PackSettings {
+    /// F45.12: `level` as a `u8` when it is in the dialog's `0..=9` range,
+    /// otherwise the default, 6 (F33.3's "out of range means absent"
+    /// precedent: a hand-edited `level = 10`, `level = -1` or `level = 42`
+    /// all load as the default rather than making the file invalid).
+    pub fn effective_level(&self) -> u8 {
+        if (0..=9).contains(&self.level) {
+            self.level as u8
+        } else {
+            Self::default().level as u8
+        }
+    }
+}
+
 /// The whole settings file (F6.5's schema). `#[serde(default)]` on the
 /// struct (and on every section struct nested inside it) is what makes
 /// missing keys take their default value and makes a completely empty file
@@ -429,8 +466,8 @@ impl WindowSettings {
 /// theme's name (F9.8) and the user's custom themes. `general` (F17.6) and
 /// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds,
 /// `programs` (F21.8, F22.7) holds `[programs]`, `bookmarks` (F24.7) holds
-/// `[bookmarks]`, `command_history` (F30.2) holds `[command_history]`, and
-/// `window` (F33.1) holds `[window]`.
+/// `[bookmarks]`, `command_history` (F30.2) holds `[command_history]`,
+/// `window` (F33.1) holds `[window]`, and `pack` (F45.12) holds `[pack]`.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -442,6 +479,7 @@ pub struct Settings {
     pub bookmarks: BookmarkSettings,
     pub command_history: CommandHistorySettings,
     pub window: WindowSettings,
+    pub pack: PackSettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).

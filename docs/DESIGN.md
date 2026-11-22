@@ -125,6 +125,8 @@ archive. Inside an archive you can list, sort, mark, quick-search, view a file (
 and copying into an archive are refused with a message. The user chose the formats (Zip and 7z, not
 RAR) and the read-only scope. This changes F38 for these two extensions only: Enter on `pack.zip`
 browses it instead of opening it with its associated program (Q204).
+*(Changed by F45: Alt+F5 now creates a **new** Zip file from local or share files, in the other
+panel's real folder. Writing into an existing or open archive is still refused, as above.)*
 
 **SPEC items 39 and 40 (F41, F42).**
 - **F41: SFTP, SCP and FTPS servers.** A panel opens one when its URL is typed in `cd`, in the
@@ -142,6 +144,16 @@ browses it instead of opening it with its associated program (Q204).
   application stays in its own window, and the viewer window says so.
 - Both features are Windows-only in this pass (Q81). F41's code is pure Rust and portable, but
   it is only built and tested on Windows in this pass.
+
+**Beyond SPEC.md (user request, F45):** packing files into a Zip file. Alt+F5 packs the active
+panel's selection (its marked items, or else the cursor item, exactly as F5 Copy picks them) into
+one new `.zip` file in the other panel's folder. A confirmation dialog first lets the user edit
+the file name and pick a compression level from 0 (no compression) to 9 (smallest file). The level
+picked is remembered in the settings file. The packing runs as an ordinary background job in the
+existing queue, operations strip and Queue window, next to Copy, Move and Delete. It is Zip only:
+the `zip` crate that F40 already uses writes it, and no crate is added. It works with local
+folders and with SMB shares (F23), but not inside archives or on remote servers (F41). There is no
+encryption and no split archive. Windows only in this pass (Q81).
 
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
@@ -383,6 +395,8 @@ browses it instead of opening it with its associated program (Q204).
 - Writing to an archive in any way: creating archives, adding, replacing, deleting or renaming
   members, creating folders inside one, moving out of one (F6), or editing a member (F4) and
   writing it back. The user's decision: read-only.
+  *(Changed by F45: creating a new Zip file from real files is now F45. Every other write listed
+  here is still out, including adding to or replacing members of an existing archive.)*
 - Every format except Zip and 7z: RAR (the user's decision), TAR, GZ, BZ2, XZ, ZST, CAB, ISO and
   the rest.
 - Recognising archives by their content, and other Zip-based extensions (`.jar`, `.docx`, `.xlsx`,
@@ -463,6 +477,31 @@ browses it instead of opening it with its associated program (Q204).
   field has the keyboard (Q247).
 - Deriving `map_key` and its companions from the help table in this pass. That refactor is the
   deferred follow-up T221 (Q248).
+
+**Non-goals added with F45 (pack into a zip file):**
+- Any archive format other than Zip. There is no 7z, TAR, GZ or RAR creation. `sevenz-rust2`
+  stays extraction-only (F40) and F45 does not touch it (the user's decision).
+- Passwords and encryption (ZipCrypto or AES), split or multi-volume archives, self-extracting
+  archives, archive comments, and "solid" or "store paths relative to" options (the user's
+  decision).
+- Adding files to, updating, or deleting members of an existing archive. An existing file with
+  the same name is replaced as a whole, after the F3.8 prompt, never merged (Q255).
+- Packing files that are inside an archive (F40), packing on or from a remote server (F41), and
+  packing into a share list (F23.14) (Q258).
+- Choosing an output folder other than the other panel's folder. The dialog's field takes a file
+  name only (Q251).
+- Storing Windows attributes (read-only, hidden), NTFS permissions, alternate data streams, or
+  symbolic links as links. Only names, contents, folder structure and modification times are
+  stored (Q256).
+- "Move to archive" (deleting the sources after packing), packing each item into its own archive,
+  and a "pack and then open" option.
+- A compression method other than Stored (level 0) and Deflate (levels 1-9). There is no Deflate64
+  writer in the crate, and no BZip2, Zstd or LZMA (Q252).
+- Pack from the command line (Alt+F5 while the command line has focus), from the drive menu, the
+  bookmark or history popups, the path field, or any window other than the main window's panels
+  (Q259).
+- Showing the compression level on a Settings tab. It is only remembered from the Pack dialog
+  (Q254).
 
 ## 2. Reference analysis
 
@@ -1593,6 +1632,70 @@ Not observed: the wording for several items or for directories, a permanent-dele
 - **Under-documented, assumed:** what the view looks like and where F1 works. Decided in
   Q246-Q249.
 
+### 2.38 Packing files into a zip file (F45). Source: the user's request only
+- **Nothing in SPEC.md or `reference/` covers it.** There is no screenshot, note or sample of
+  packing. Total Commander's own Alt+F5 "Pack files" dialog is known only from common knowledge.
+  Its layout, options, texts and packer list are not imitated. Only the key and the general idea
+  ("pack the selection into an archive in the other panel") come from the request.
+- **The user's fixed decisions (not reopened here):**
+  - Format: Zip only, written with the `zip` crate already in `Cargo.toml` (9.6.0). No 7z
+    creation, and `sevenz-rust2` is not touched.
+  - Trigger: Alt+F5 on the active panel. It is free in this app (only Alt+F1 and Alt+F2 are
+    mapped with Alt, F20.1).
+  - Sources: the active panel's marked items, or else its cursor item. This is F1.13's existing
+    rule, reused as `PanelState::targets()`, exactly as F5/F6 call it.
+  - Output: always the *other* panel's folder, the same panel F5 uses as its default target.
+  - A confirmation dialog, in this app's existing modal dialog pattern, with an editable file
+    name and a compression level.
+  - The level control shows the crate's native range, **0-9**, not a simplified scale. The last
+    level used is remembered in the settings file.
+  - It runs as a background job through the existing `JobQueue`, operations strip and Queue
+    window, not through a new mechanism.
+  - Out of scope: encryption, nested-archive creation and multi-volume archives.
+  - The dialog is in `src/ui/**`, so those tasks also need the ux-reviewer's APPROVE.
+- **Inputs and outputs.**
+  - Input: Alt+F5 with the active panel's targets (F1.13), plus the name and the level from the
+    dialog.
+  - Output: one new `.zip` file in the other panel's folder. It holds each target under its own
+    name, with folders packed recursively and their relative paths kept. Progress, conflicts,
+    errors and the finished summary appear in the operations strip and the Queue window, as for
+    a copy. Both panels then refresh (F1.16).
+- **Our own choices.** Everything else is decided by us and recorded as Q250-Q260:
+  - the default name;
+  - what the name field accepts;
+  - how level 0 is written;
+  - how the level control works with the keyboard;
+  - where and when the level is saved;
+  - name collisions;
+  - the archive's layout;
+  - error handling;
+  - the scope limits (archives, remote servers, shares);
+  - the keyboard reach;
+  - the strip and Queue texts.
+- **Correction of one premise in the brief (facts from the pinned `zip` 9.6.0 source, a
+  dependency we build against, not the reference app).**
+  - The crate's Deflate range is **1-9**, not 0-9. The doc of `FileOptions::compression_level`
+    says "`Deflated`: ... 1 - 9 for other encoders" (anything but Zopfli). The private
+    `deflate_compression_level_range()` in `write.rs` starts at `flate2::Compression::fast()`,
+    which is level 1, and ends at 9. With this project's features (`deflate-flate2-zlib-rs`, no
+    Zopfli), a Deflate level of 0 is rejected when the entry is started.
+  - The crate's native range for the format as a whole is therefore "Stored, or Deflate 1-9". F45
+    keeps the user's 0-9 control exactly as asked, and maps 0 to the crate's own
+    `CompressionMethod::Stored`. Stored is the method that "no compression" means in Zip, and the
+    crate requires its level to be `None`. Levels 1-9 are passed through to `Deflated` unchanged
+    (Q252).
+- **Other facts from the same source that the design relies on:**
+  - `ZipWriter::set_auto_large_file()` switches an entry to Zip64 by itself when it passes 4 GiB.
+  - `ZipWriter::abort_file()` removes the entry currently being written. This lets a source that
+    fails to read part-way through be dropped without spoiling the archive.
+  - `zip::DateTime::from_date_and_time` takes years 1980-2107 and rounds seconds down to even. It
+    is available without the crate's `time`/`chrono` features, which this project does not
+    enable (Q210, Q217).
+  - The `Deflated` default level is 6 (the same doc comment).
+- **Not copied.** Total Commander's packer list, its "Also pack path names", "Recursively pack
+  directories", "Multiple archives", "Move to archive" and "Create self-extracting" options, its
+  dialog layout and its wording are not imitated (Q256).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1841,6 +1944,8 @@ both read from any `Read + Seek`, so a local path and a UNC path work the same w
   Windows does not ship. The user then decides (Q211).
 - The test-only writer side of either crate (to build fixture archives) may be enabled in
   `[dev-dependencies]` only. The app itself never writes an archive.
+  *(Changed by F45: the app now writes new Zip files with the same `zip` dependency. It still
+  never writes 7z, and `sevenz-rust2`'s `compress` feature stays in `[dev-dependencies]` only.)*
 - Timestamps reuse `chrono`: a Zip DOS date-time is taken as local time. 7z times are UTC
   FILETIMEs (Q217).
 - `ArchiveError` uses `thiserror`.
@@ -1850,6 +1955,13 @@ both read from any `Read + Seek`, so a local path and a UNC path work the same w
 - **F43 and F44 add no crate.** F43 is a change to `AppState::open_compare` and one `PanelState`
   helper. F44's window is plain egui (`egui::ScrollArea`, labels) in its own immediate viewport,
   the Queue window's pattern (F16). Its key table is a `const` in our own code.
+- **F45 adds no crate and no crate feature.**
+  - The `zip` 9.6.0 entry already in `[dependencies]` writes the archive. Its
+    `deflate-flate2-zlib-rs` feature already includes the Deflate *compressor*, and Stored needs
+    no feature. `deflate64` stays decompression-only, as the crate provides it.
+  - Timestamps reuse `chrono` (local time, the inverse of Q217's reading rule).
+  - The job reuses `jobs.rs` and `ops::scan::build_plan` unchanged. The dialog is plain egui:
+    `TextEdit` plus `egui::ComboBox`, the same widget as the Settings theme combo.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -4523,6 +4635,7 @@ Acceptance criteria:
   - Close while an operation is running (F17.2): Yes, No;
   - Close with nothing running (F17.3): `Don't ask again`, Yes, No;
   - Connect to server: User name, Password, OK, Cancel;
+  - Pack (F45, added later): the name field, `Compression level:`, OK, Cancel;
   - Settings: unchanged from T46 (the tab row, the selected tab's controls, OK, Cancel).
   The Queue window, the drive menu, the bookmark and history popups and the operations strip are
   not dialogs and do not change (Q160).
@@ -7580,6 +7693,384 @@ not a confirmed answer):
     main window has no hint bar to put it in. The UX review may propose one as a separate task.
   - *Alternatives:* a `Mouse` section; an `F1: keys` hint in the main window's status area; only
     the active context's section.
+
+### F45 - Pack the selection into a zip file (Alt+F5) (user request, not in SPEC.md)
+Source: the user's request (2.38). Nothing in `reference/` covers it, so every rule not fixed by
+the user is our own choice (Q250-Q260).
+
+Alt+F5 packs the active panel's targets (F1.13) into one new `.zip` file in the other panel's
+folder. A modal Pack dialog first asks for the file name and the compression level (0-9). The
+packing is a background job in the existing queue (F3.5, F3.12, F15, F16), with F3.8's conflict
+prompt when a file of that name already exists.
+
+Acceptance criteria:
+- F45.1 **Invocation.**
+  - Alt+F5 (exact `Modifiers::ALT`) while the panels have the keyboard runs `Command::Pack`. It
+    works with a quick search open too: the search closes first (F8.11), because `map_key`'s
+    Alt-branch keys are dispatched before quick-search arming (5.8 step 5).
+  - Like every command, it ends a Shift sweep first (F7.4). It does nothing while a modal dialog
+    is open, while the drive menu, the bookmark popup or the history popup is open (they take
+    every key), while the path field has focus, and while the command line has focus (Q259).
+  - Shift+Alt+F5, Ctrl+Alt+F5, Ctrl+F5 (still F28's sort by date) and plain F5 (still Copy) are
+    unchanged.
+  - The sources are `PanelState::targets()` of the active panel (F1.13), in its shown order. No
+    marks and the cursor on `[..]`, or an empty panel, mean no target. Then Alt+F5 does nothing at
+    all: no dialog and no message, as for F5.
+- F45.2 **Refusals.** Each one opens the main window's Error dialog (or, for the first, does
+  nothing), and no Pack dialog opens. The first match wins, in this order:
+  1. The active panel shows a share list (F23.14): nothing happens (the existing share-list
+     guard, `is_blocked_in_share_list`).
+  2. The active panel is inside an archive (F40): F40.9's existing read-only text,
+     `The archive "C:\dl\pack.zip" is read-only. Inside an archive you can only view files (F3) and copy them out (F5).`
+     This is the existing `is_blocked_in_archive` guard. Steps 1 and 2 run before the targets
+     are looked at, as for F6/F7/F8.
+  3. There is no target (F45.1): nothing happens.
+  4. The active panel is a remote panel (F41):
+     `Files on a remote server cannot be packed. Copy them to a local folder first (F5).`
+  5. The inactive panel shows a share list: F23.14's existing
+     `"\\srv" lists the shares of a server and is not a folder. Open one of its shares first.`
+  6. The inactive panel is inside an archive: F40.9's existing `copy_into_message` wording with
+     the verb `pack`:
+     `Cannot pack into "C:\dl\pack.zip\docs": the archive is read-only.`
+  7. The inactive panel is a remote panel:
+     `Cannot pack into "sftp://bob@host/home": zip files can only be created in a local folder or a network share.`
+  Shares (F23) are not refused on either side (Q258).
+- F45.3 **The Pack dialog.** A modal dialog in the shared modal frame (5.4), titled `Pack`. From
+  top to bottom:
+  - The prompt. For one target it is `Pack "<name>" into a zip file in <other panel shown path>:`.
+    For several it is `Pack <N> item(s) into a zip file in <other panel shown path>:`. `<name>`
+    is the target's full name, and the path is the inactive panel's `display_path` (F23.6). The
+    prompt wraps like every modal prompt.
+  - The name field. It is prefilled with the default name (Q250), focused, and fully selected
+    when the dialog opens (as F3.1).
+  - A row with the label `Compression level:` and a drop-down (`egui::ComboBox`). It shows the
+    current level and lists the ten levels, top to bottom:
+    `0 (no compression)`, `1 (fastest)`, `2`, `3`, `4`, `5`, `6 (default)`, `7`, `8`,
+    `9 (smallest file)`.
+    The drop-down starts at the remembered level (F45.12).
+  - The inline error line, in `error_text`, when F45.5 rejects the name (as F2.6).
+  - The buttons `OK` and `Cancel`.
+  - The modal's width rules and spacing are the existing ones (F19.7). The UX review may tune the
+    row.
+- F45.4 **Keys and mouse in the dialog** (extends F32).
+  - Tab order: the name field, the drop-down, OK, Cancel. It wraps, and Shift+Tab goes
+    backwards (F32.2).
+  - Enter: OK, while the field or the drop-down has focus (with its list closed), or while
+    nothing has focus. Enter on a focused button presses that button (F32.4). Enter does nothing
+    while OK is disabled.
+  - Esc means Cancel wherever the focus is, except as the next point says.
+  - With the drop-down focused and its list closed, Up and Down (exact `Modifiers::NONE`) lower
+    and raise the level by one, stopping at 0 and 9 with no wrap. Left and Right keep egui's
+    focus movement (F32.8) (Q253).
+  - Space on the focused drop-down, or a click, opens its list. A click on an entry picks that
+    level and closes the list.
+  - While the list is open, Enter and Esc go to egui and not to the dialog, the F6.4 popup
+    exception: Esc closes only the list, and the dialog stays open with the level unchanged.
+  - Cancel and Esc close the dialog. Nothing is written, and the remembered level does not
+    change.
+- F45.5 **The name, checked on OK.** The field's text is trimmed.
+  - An empty or whitespace-only text leaves OK disabled, and Enter does nothing (F2.4's rule).
+  - When the trimmed text does not end in `.zip` (ASCII case-insensitive), `.zip` is appended:
+    `backup` gives `backup.zip`, and `notes.txt` gives `notes.txt.zip`. `Backup.ZIP` is kept as
+    it is (Q251).
+  - The resolved target is `<other panel folder>\<final name>`, where the folder is the inactive
+    panel's real `path` (as `Dialog::Transfer` uses), captured when the dialog opened.
+  - Rejected with an inline error, with the dialog staying open, in this order:
+    1. the text contains `\` or `/`:
+       `Type a file name only. The zip file is always created in <other panel shown path>.`
+    2. the text contains `<`, `>`, `:`, `"`, `|`, `?`, `*` or a control character:
+       `A file name cannot contain any of these characters: < > : " | ? *`
+    3. the folder no longer exists as a folder: `The folder "<other panel shown path>" does not exist.`
+    4. the target exists as a folder: `"<final name>" already exists in <other panel shown path> and is a folder.`
+  - A target that exists as a **file** is not an error here. F45.7 handles it when the job
+    starts.
+  - Otherwise OK closes the dialog, saves the level if it changed (F45.12), and queues the job
+    at once (F3.5). The UI keeps responding.
+- F45.6 **What the zip file contains.**
+  - Each source, in the panel's shown order (F1.13), at the archive's root under its own name:
+    - a file `a.txt` becomes the entry `a.txt`;
+    - a folder `docs` becomes the directory entry `docs/`, plus everything inside it,
+      recursively, with relative paths kept and `/` as the separator: `docs/x.txt`, `docs/img/`,
+      `docs/img/p.png`.
+  - Empty folders are stored as directory entries, so they come back on extraction (as F3.7
+    copies them). Hidden and system files are packed like any other (as F3.7).
+  - Q12 is reused unchanged through `ops::scan::build_plan`:
+    - a file symlink is packed with its target's contents;
+    - a directory symlink or junction is not followed, and is reported as the error
+      `directory symlinks/junctions are not followed`;
+    - an unreadable subfolder is reported with its OS error.
+  - Each entry's modification time is the source's modification time, as local time in the
+    Zip DOS format (seconds rounded down to even). A time outside 1980-2107, or a time that
+    cannot be read, is stored as 1980-01-01 00:00:00.
+  - The method is Stored for level 0, and Deflate at that level for 1-9 (Q252). Entries over
+    4 GiB switch to Zip64 automatically. Non-ASCII names are stored as UTF-8 with the Zip UTF-8
+    flag.
+  - Nothing else is stored: no attributes, permissions, comments or extra timestamps (Q256).
+  - The archive never contains itself. The job's own temporary file (F45.8) is never packed.
+    When an existing target file lies inside a packed folder (the other panel shows that
+    folder), it is left out of the plan, so the old archive is not packed into the new one.
+  - **Round trip:** opening the result with F40 (Enter on it) lists exactly these folders and
+    files, and F5 out of it gives byte-identical files with the same modification times (to the
+    second, rounded down to even).
+- F45.7 **A file with the same name already exists.** Checked on the worker thread when the job
+  starts, because the job may wait behind others (F3.12):
+  - If the target exists as a file, the job pauses on F3.8's prompt, in the strip and in the
+    Queue window (F15.2, F16.2): `"C:\u\proj.zip" already exists`, with Overwrite, Skip,
+    Overwrite all, Skip all and Cancel job.
+    - Overwrite or Overwrite all: packing goes ahead. The old file is replaced only once the new
+      archive is complete (F45.8).
+    - Skip or Skip all: nothing is written, the old file is untouched, and the job ends with the
+      clean summary `Pack finished` (Q257).
+    - Cancel job: `Pack cancelled`, and nothing is written.
+    - Only one prompt can come up per job, so the "all" choices behave like their single forms.
+  - If the target has turned into a folder since the dialog, nothing is written, and the job
+    ends with the error `"<target path>": a folder with this name already exists`.
+- F45.8 **No half-written zip file is ever left behind.**
+  - The job writes to a new temporary file next to the target: `<final name>.part`, or
+    `<final name>.1.part`, `<final name>.2.part` and so on, the first name that does not exist.
+    It is created with `create_new`, so it never touches an existing file.
+  - When the archive is complete, it is renamed onto the target name, replacing an old file
+    after an Overwrite.
+  - On Cancel (between entries, or within 1 MiB of a file's data, F3.9), and on any fatal
+    error (F45.10), the temporary file is deleted. The target is then exactly as it was before
+    the job: never created, or the old file untouched.
+  - If the temporary file cannot be deleted, the job's error list says so, with its path, as
+    F3.9's partial-file rule does.
+- F45.9 **Texts in the strip and the Queue window.** These are the existing F15/F16 layouts, with
+  the operation `Pack`:
+  - Strip, running: `Packing <current file name>  <done> / <total> files`, the progress bar with
+    its percentage, and `Cancel`. Before the first progress report it shows `Packing starting...`
+    and `Cancel`. The percentage is the uncompressed bytes read out of the total size of all
+    files.
+  - Strip and Queue, conflict: F45.7's prompt.
+  - Queue, `Running`: `Pack <N> item(s)`, then `From: <active panel folder>` and the source
+    names, then `To: <full path of the zip file>`, `Current: <full path>`,
+    `<done> / <total> files`, `<bytes done> / <bytes total> bytes` (uncompressed, with thousands
+    separators), the bar and `Cancel`.
+  - Queue, `Queued (N)`: `Pack <N> item(s)` with its `From:`, names, `To:` and `Remove` (F16.3).
+  - Finished: `Pack finished` or `Pack cancelled`, hidden after about 3 s. With errors, it shows
+    `Pack finished with N error(s)` with `Details` and `Dismiss`, and the Queue window's
+    `Last finished` section lists each error as `<path>: <error>` (F3.10, F16.5).
+  - The panels' own status lines (F1.14) are not changed. They show the new file after the
+    refresh (F45.11).
+- F45.10 **Errors during the job.**
+  - **Per item (the job goes on).** These are recorded as `(<source path>, <OS error text>)`,
+    like F3.10:
+    - a source that cannot be opened, or fails to read part-way through. Its entry is removed
+      from the archive with `abort_file`, and the next entry is packed;
+    - Q12's skips, and unreadable subfolders from the scan;
+    - a name that cannot be stored in a Zip file (a Windows name that is not valid Unicode):
+      `the name cannot be stored in a zip file`.
+    The archive is still completed and published with everything else.
+  - **Fatal (the job stops at once).** Every write to the archive itself:
+    - the temporary file cannot be created, for example access denied, or the folder was removed
+      after the dialog;
+    - a write, flush or `finish` fails, for example the disk is full;
+    - the final rename fails, for example the old target is open in another program without
+      delete sharing.
+    The job records `(<target path>, "The zip file could not be written: <OS error text>")`. For
+    the rename it is `"The zip file could not be replaced: <OS error text>"`. The temporary file
+    is deleted (F45.8), and per-item errors found earlier are kept in the list. The summary is
+    `Pack finished with N error(s)`.
+  - A fatal error, a Cancel or a Skip means nothing was published, so `completed` is empty and no
+    marks are cleared.
+- F45.11 **After the job** (F1.16, F3.11): both panels refresh.
+  - The new file appears in the other panel, and in the active one too when both show the same
+    folder. No cursor moves to it (Q259).
+  - Marks are cleared on the sources that were packed without any error under them, and only
+    when the archive was published. A source with an error, or under a cancelled, skipped or
+    failed job, stays marked.
+- F45.12 **The remembered level.**
+  - New `[pack]` section in the settings file, `level = 6` by default (the crate's Deflate
+    default). Every key is optional (F6.6), so an older file without it loads as 6.
+  - A value outside 0-9 loads as 6 (F33.3's "out of range means absent" precedent). A value of
+    the wrong type (for example a string) makes the file invalid like any other key (F6.6).
+  - OK in the Pack dialog stores the chosen level in `settings.pack.level` when it differs, and
+    saves the file at once. A failed save, or no settings location (F6.9), is silent (Q151's
+    precedent). The value still applies for the rest of the session.
+  - Cancel never stores the level.
+  - The level is not shown in the Settings window. Settings OK keeps the live value, as for
+    bookmarks and history (F24.7, F30.2), so it never undoes a level stored while the window was
+    open (Q254). The round trip is exact (F6.8).
+- F45.13 **Examples.** The left panel is active and shows `C:\t` at Name ascending: `[..]`,
+  `[docs]` (holding `x.txt` and an empty `[img]`), `a.txt`, `b.md`. The right panel shows `C:\u`
+  (empty). The level is the default 6.
+  - Cursor on `a.txt`, nothing marked, Alt+F5: the dialog says
+    `Pack "a.txt" into a zip file in C:\u:`, and the field holds `a.zip`, fully selected, with
+    `6 (default)`. Enter: the dialog closes and a job `Pack 1 item(s)` runs, `To: C:\u\a.zip`.
+    When it ends, `C:\u\a.zip` holds one entry, `a.txt`, Deflated at level 6, and the right
+    panel lists `a.zip`.
+  - Cursor on `[docs]`: the field holds `docs.zip`.
+  - `[docs]` and `b.md` marked: `Pack 2 item(s) into a zip file in C:\u:`, with the field
+    holding `t.zip`. The result holds `docs/`, `docs/x.txt`, `docs/img/` and `b.md`. Both marks
+    are cleared after the job.
+  - The left panel at `C:\` with two items marked: the field holds `archive.zip`.
+  - Cursor on `[..]`, nothing marked: Alt+F5 does nothing.
+  - The field changed to `backup`: `C:\u\backup.zip`. Changed to `sub\backup`: the error
+    `Type a file name only. The zip file is always created in C:\u.`, and the dialog stays open.
+    Changed to `a?b`: the character error.
+  - Tab, then Down three times (level 9), then Enter: the entries are Deflated at level 9, and
+    `[pack] level = 9` is saved. The next Alt+F5 opens with `9 (smallest file)`.
+  - Tab, Up six times (level 0), Enter: every entry is Stored, and level 0 is saved.
+  - Tab, Space (the list opens), Esc: the list closes and the dialog stays open. Esc again: the
+    dialog closes, nothing is written, and the saved level is unchanged.
+  - `C:\u\a.zip` already exists: the strip shows `"C:\u\a.zip" already exists` and the five
+    buttons. Skip: the old file is byte-identical afterwards, the summary is `Pack finished`, and
+    the mark (if any) stays. Overwrite: the new archive replaces it.
+  - Cancel while a large file is being packed: within about 1 MiB the job ends with
+    `Pack cancelled`. There is no `C:\u\a.zip` and no `a.zip.part`.
+  - `C:\t\locked.txt` cannot be read (opened elsewhere without read sharing), and is marked
+    with `a.txt`: the archive holds `a.txt` only. The summary is `Pack finished with 1 error(s)`,
+    and Details lists `C:\t\locked.txt: <OS text>`. `a.txt`'s mark is cleared, and
+    `locked.txt`'s stays.
+  - The right panel also shows `C:\t`, with only `[docs]` marked in the left: `C:\t\docs.zip` is
+    created, and after the refresh it appears in both panels.
+  - The right panel shows `C:\t\docs` and `[docs]` is packed: `C:\t\docs\docs.zip` is created,
+    and it does not contain itself or its `.part` file.
+  - The right panel is inside `C:\dl\pack.zip\docs` (F40): Alt+F5 gives
+    `Cannot pack into "C:\dl\pack.zip\docs": the archive is read-only.`
+  - The active panel is inside `C:\dl\pack.zip`: Alt+F5 gives F40.9's read-only message.
+  - The right panel shows `\\srv\share\out` (F23): the zip file is created there, as a local
+    folder would be.
+- F45.14 **Unchanged.** F5, F6, F8 and their dialogs. F40's reading and extraction (F45 only
+  *reads* back through F40 in its own tests). `sevenz-rust2`. Drag and drop (F39). Every other
+  key. Settings tabs.
+
+Judgment calls (the user's request leaves these open; each is an assumption, not a confirmed
+answer):
+- **Q250 - The default file name.** *Assumption:*
+  - One target: a file gives its name without its extension plus `.zip` (`report.txt` gives
+    `report.zip`, using `Entry::display_name`, F1.4's split, the same rule F2.1 uses), and a
+    folder gives its full name plus `.zip` (`photos` gives `photos.zip`). When the file has no
+    stem (`.gitignore`), the full name plus `.zip` is used.
+  - Several targets: the active panel's folder name plus `.zip` (`C:\t` gives `t.zip`), taken
+    as the last component of its `display_path`. At a drive root or a share root, which has no
+    such component, it is `archive.zip`.
+  - The whole field is selected, as in F3.1, so typing replaces it.
+  - This is the common file-manager convention, and it needs only existing helpers.
+  - *Alternatives:* always `archive.zip`; the first target's name even with several targets;
+    selecting only the stem, so that typing keeps `.zip`.
+- **Q251 - What the field accepts.** *Assumption:* a file name only. `.zip` is appended when it is
+  missing, and `\`, `/` and Windows-invalid characters are rejected inline.
+  - The user fixed "always in the other panel's folder". A field that took a path, as F3.3's
+    does, would let that be bypassed, and would bring F3.3's whole resolution and its
+    drive-relative and `..` hazards along with it.
+  - Appending `.zip` matches the fixed format, so the archive is always recognised by F40.1
+    (`format_of_name`) and opens with Enter. Checking the characters on OK gives a clear inline
+    message, instead of a job error after the dialog has gone.
+  - Windows reserved device names (`CON`, `NUL.zip`) are not checked here. Creating the
+    temporary file fails, and that is reported as F45.10's fatal error.
+  - *Alternatives:* a full-path field like Copy's; keeping the name exactly as typed, with no
+    `.zip` appended; validating only on the worker.
+- **Q252 - Level 0, and the level-to-method mapping.** *Assumption:* 0 means
+  `CompressionMethod::Stored` (with `compression_level(None)`, as the crate requires for
+  Stored), and 1-9 mean `CompressionMethod::Deflated` with `compression_level(Some(level))`.
+  - The user rejected a simplified scale and asked for the crate's real range. The crate's real
+    Deflate range is 1-9 (2.38). Level 0 sent to `Deflated` is refused when the entry starts, so
+    "Deflate level 0" cannot be the meaning.
+  - Stored is what "level 0 / no compression" means in the Zip format, and in every Zip tool
+    that offers a 0-9 scale. So the control keeps the user's 0-9, and every level is a real
+    crate setting.
+  - Directory entries use the crate's default options apart from the time, because they carry
+    no data.
+  - *Alternatives:* show only 1-9 (contradicts the user's 0-9); store level 0 as "Deflate at
+    level 1".
+- **Q253 - The level control and the keyboard.** *Assumption:* an `egui::ComboBox` with the ten
+  F45.3 entries, plus Up/Down stepping while it is focused and closed, plus F6.4's popup
+  exception for Enter and Esc.
+  - A drop-down is what the user named. egui's own `ComboBox` is already used in this app for the
+    Settings theme combo (and egui's own modal demo puts one in a `Modal`).
+  - The app is keyboard-first, and the list's own keyboard handling inside egui is not something
+    the existing dialog machinery relies on anywhere. So the dependable keyboard path is Up/Down
+    on the closed, focused combo, one level per press, with no wrap. Arrows already have a
+    meaning in dialogs (F32.8 focus movement). Claiming only Up/Down, and only on this one
+    control, mirrors how a text field already keeps Left/Right (Q162).
+  - The labels name only the four meaningful points (0, 1, 6 and 9), so the list stays narrow.
+  - *Alternatives:* ten radio buttons (ten Tab stops); an `egui::Slider` 0-9; Left/Right
+    stepping too.
+- **Q254 - Where and when the level is remembered.** *Assumption:* `[pack] level` in the settings
+  file, written on the Pack dialog's OK when the value differs, and failing silently. It is not
+  shown on a Settings tab. Settings OK keeps the live value.
+  - "Remember the last-used level" is about the Pack dialog. A Settings field for it would be a
+    second way to change it, which the user did not ask for.
+  - Saving on OK, not on Cancel, means "last used" is a level something was actually packed
+    with. Silent failure is the precedent for every save the user did not ask for explicitly
+    (Q151: history; F33.2: the window).
+  - The field is `i64`, and `effective_level()` maps anything outside 0-9 to 6. A hand-edited
+    `level = 42` therefore does not make the whole file invalid, while `level = "x"` does, like
+    every other wrongly-typed key (F6.6, T210's precedent).
+  - *Alternatives:* a `Panels` or `General` tab control; saving whenever the combo changes;
+    remembering it for the session only.
+- **Q255 - Name collisions.** *Assumption:*
+  - An existing **file** is F3.8's existing conflict prompt, asked by the worker at job start
+    through `ConflictPolicy::resolve`, the same machinery Copy, Move and F40's extraction use.
+    The old file is replaced by a rename only after the new archive is complete.
+  - An existing **folder** is an inline dialog error. Copy cannot "merge" a file into a folder
+    either (F3.3/Q5's file-vs-folder clash).
+  - The user asked for the existing overwrite convention, and Copy's is F3.8. Asking on the
+    worker covers a file that appears while the job waits in the queue. Writing to a temporary
+    file first means even Overwrite never loses the old archive to a failed or cancelled pack.
+  - *Alternatives:* a Yes/No overwrite question inside the Pack dialog (misses a file that
+    appears while the job is queued); writing straight to the target (a cancel or a full disk
+    would leave a broken file with the real name); adding to the existing archive (out of
+    scope).
+- **Q256 - The archive's layout and metadata.** *Assumption:*
+  - Each target sits at the root under its own name, and folders are recursive with relative
+    paths and explicit directory entries.
+  - `ops::scan::build_plan` gives the walk, with its Q12 symlink rule. It is called with
+    `Destination::IntoDir(PathBuf::new())`, so every planned `dst` is already the relative path
+    inside the archive.
+  - Only names, contents and modification times are stored, and the target itself is excluded
+    from the plan.
+  - "Recurse into folders, preserving relative paths, like Copy" was the request. Reusing the
+    copy plan keeps one walk, one symlink rule and one set of scan errors.
+  - Attributes and permissions are left out, because F40 does not restore them either (Q217),
+    so storing them would not round-trip inside this app.
+  - *Alternatives:* paths relative to the active panel's folder (the same thing for one panel's
+    targets); no directory entries (empty folders would be lost); storing the read-only
+    attribute in the external attributes.
+- **Q257 - Error handling.** *Assumption:*
+  - Read-side failures are per item (`abort_file`, record, continue), as F3.10 does.
+  - Write-side failures are fatal, because a Zip file cannot be "partly right" after the writer
+    fails. The job stops, the temporary file is deleted, and one `(target, ...)` error is added
+    to the per-item ones.
+  - A Skip at the conflict prompt ends with the clean summary `Pack finished`, the same as a
+    Copy where every file was skipped (F3.8, F3.10). Skip is the user's own choice, not an
+    error.
+  - Disk full and access denied are the OS's own texts inside these fixed sentences, as F2.6 and
+    F3.10 already do.
+  - *Alternatives:* stop the whole job on the first unreadable source; publish a partial archive
+    after a write error; report a Skip as `Pack skipped`.
+- **Q258 - Scope: archives, remote servers, shares.** *Assumption:* local folders and SMB shares
+  on both sides. Archive and remote panels are refused on either side. A share list is ignored as
+  a source and refused as a target.
+  - A share is an ordinary `std::fs` path. F5 already reads and writes it with the same
+    `std::fs` calls the pack job uses, so supporting shares costs nothing.
+  - An archive panel's targets are virtual paths (`C:\dl\pack.zip\docs\a.txt`), not files
+    `std::fs` can open. Packing them would need F40's extraction streams inside the pack job, a
+    second source abstraction. The active-panel case reuses the existing read-only guard and
+    text, and the inactive case reuses `copy_into_message` with the verb `pack`.
+  - A remote panel would need F41's session machinery on both ends (download, or a remote
+    temporary file and upload). Its refusal texts say how to do it in two steps.
+  - *Alternatives:* support packing from an archive panel through `extract_members`; support a
+    remote target by packing locally and then uploading.
+- **Q259 - Keyboard reach, cursor and marks.** *Assumption:*
+  - Alt+F5 is in `map_key`'s Alt branch only. It is not in `map_command_line_key`, because F5
+    itself is not there either (F22.1, F20.1's command-line list), and Pack is a panel
+    operation.
+  - After the job the cursor is not moved to the new file, the same as Copy (F1.16). Marks
+    follow F1.16 through `JobOutcome::completed`.
+  - *Alternatives:* also from the command line, like Alt+F1/Alt+F2; put the other panel's cursor
+    on the new zip file.
+- **Q260 - Strip and Queue texts.** *Assumption:*
+  - `OpKind::Pack` is a fourth job kind: `Packing` / `Pack`, with the unit `files` and the
+    `bytes` line shown (as Copy/Move).
+  - The byte counts are uncompressed bytes read, because the compressed size is not known until
+    the end. `JobMeta::destination` is the full path of the zip file, so the Queue window's
+    `To:` line shows exactly what will be created.
+  - The strip's existing layout already fits this. A fourth kind is less code than a separate
+    meta type, and `jobs.rs` stays generic (its module doc).
+  - *Alternatives:* `Packing into <name>.zip` as the strip text; counting compressed bytes.
 
 ## 5. Architecture
 
@@ -13239,6 +13730,7 @@ Rules:
   | `F3` | View the file | `(F3, None)` |
   | `F4` | Edit the file | `(F4, None)` |
   | `F5` | Copy to the other panel | `(F5, None)` |
+  | `Alt+F5` | Pack into a zip file in the other panel | `(F5, Alt)` |
   | `F6` | Move to the other panel | `(F6, None)` |
   | `F7` | Create a folder | `(F7, None)` |
   | `F8`, `Delete` | Delete | `(F8, None)`, `(Delete, None)` |
@@ -13325,6 +13817,7 @@ Rules:
   | `Enter` | Press the default button | Unchecked (`handle_keyboard`'s dialog step, 5.4) |
   | `Esc` | Cancel | Unchecked (same) |
   | `Tab` / `Shift+Tab` | Next / previous button or field | Unchecked (egui focus traversal, F32) |
+  | `Up` / `Down` | In the Pack dialog's compression level: lower / raise the level | Unchecked (`ui/keys.rs::map_pack_level_key`, called from `ui/mod.rs`'s dialog step, F45.4) |
 
   **10. `Settings window`** (no mapper):
   | Keys | Action | Chords |
@@ -13390,6 +13883,243 @@ Rules:
   (F44) - update it by hand."
 - **Spacing invariant (F19.7).** No existing spacing changes. The new window uses egui's existing
   item spacing and the shared hint-bar pattern.
+
+### 5.24 Additions and rules for F45 (pack into a zip file)
+
+New and changed files:
+
+```
+src/
+  ops/
+    mod.rs           # OpKind::Pack (+ verb() "pack"); `pub mod pack;`; doc comments
+    pack.rs          # (new, egui-free) names, target checks, level mapping, pack_job, its tests
+  settings.rs        # PackSettings ([pack] level), Settings::pack, effective_level()
+  command.rs         # Command::Pack
+  app.rs             # Dialog::Pack (+ its Debug arm); the Command::Pack dispatch arm;
+                     #   confirm_dialog's Dialog::Pack arm; save_pack_level(); confirm_settings keeps
+                     #   the live `pack`; Pack in is_blocked_in_share_list and is_blocked_in_archive;
+                     #   `OpKind::Pack => unreachable!` arms next to every existing
+                     #   `OpKind::Delete => unreachable!` arm of the Transfer code
+  ui/
+    keys.rs          # Alt+F5 in map_key's Alt branch; LevelStep + map_pack_level_key()
+    key_help.rs      # the two 5.23 rows (Panels: Alt+F5 checked; Dialogs: Up/Down unchecked)
+    dialogs.rs       # show_pack(); Dialog::Pack arms in show, is_live_text_field, has_live_text_field;
+                     #   pack_level_combo_id()
+    mod.rs           # dialog step: combo-list-open exception, Up/Down level stepping; the
+                     #   raw-input arrow hook leaves Up/Down alone while the combo has focus
+    ops_strip.rs     # Pack in progress_unit_label / operation_verb / operation_noun
+    queue_view.rs    # the bytes line also for OpKind::Pack
+tests/
+  pack.rs            # (new) end-to-end job tests on real temp folders
+  settings.rs  app.rs # [pack] round trip and defaults; dispatch, refusals, confirm, marks
+```
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// ops/mod.rs
+pub enum OpKind { Copy, Move, Delete, Pack }   // verb(): "copy" | "move" | "delete" | "pack"
+pub mod pack;
+
+// ops/pack.rs (egui-free; `thiserror` for its error type)
+pub const DEFAULT_PACK_LEVEL: u8 = 6;          // zip 9.6.0's documented Deflated default
+pub const MAX_PACK_LEVEL: u8 = 9;
+pub const PACK_REMOTE_SOURCE_ERROR: &str =
+    "Files on a remote server cannot be packed. Copy them to a local folder first (F5).";
+/// F45.2 step 7.
+pub fn pack_into_remote_message(target_shown: &str) -> String;
+/// F45.3's list entries: "0 (no compression)", "1 (fastest)", "2".."5", "6 (default)", "7", "8",
+/// "9 (smallest file)". Levels above 9 are clamped to 9.
+pub fn level_label(level: u8) -> String;
+/// Q250. `single` is the only target's panel entry when there is exactly one target, else None.
+/// `active_shown` is the active panel's display_path.
+pub fn default_archive_name(single: Option<&Entry>, active_shown: &str) -> String;
+/// F45.5: OK is enabled iff the trimmed text is non-empty.
+pub fn pack_ok_enabled(text: &str) -> bool;
+/// F45.5: trimmed text, with ".zip" appended unless it already ends in ".zip" (ASCII
+/// case-insensitive). None for an empty trimmed text.
+pub fn archive_file_name(text: &str) -> Option<String>;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackNameError {
+    #[error("Type a file name only. The zip file is always created in {folder_shown}.")]
+    HasSeparator { folder_shown: String },
+    #[error("A file name cannot contain any of these characters: < > : \" | ? *")]
+    InvalidChar,
+    #[error("The folder \"{folder_shown}\" does not exist.")]
+    FolderMissing { folder_shown: String },
+    #[error("\"{name}\" already exists in {folder_shown} and is a folder.")]
+    IsFolder { name: String, folder_shown: String },
+}
+/// F45.5, checks 1-4 in that order; Ok(folder.join(final name)). Touches the file system only
+/// for checks 3 and 4 (`is_dir`), like resolve_destination.
+pub fn resolve_pack_target(folder: &Path, folder_shown: &str, text: &str)
+    -> Result<PathBuf, PackNameError>;
+/// The job (F45.6-F45.10). Everything, including the scan, runs on the worker thread.
+pub fn pack_job(sources: Vec<PathBuf>, target: PathBuf, level: u8) -> JobRun;
+
+// private, but named so the tests can reach them through #[cfg(test)]:
+fn method_and_level(level: u8) -> (zip::CompressionMethod, Option<i64>); // 0 -> (Stored, None),
+                                                                        // n -> (Deflated, Some(n))
+fn dos_time(t: Option<SystemTime>) -> zip::DateTime;  // chrono::Local; out of range/None -> default
+fn entry_name(rel: &Path, is_dir: bool) -> Option<String>; // Normal components joined by '/',
+                                                           // + '/' for dirs; None if not UTF-8
+fn create_temp(target: &Path) -> io::Result<(PathBuf, File)>; // "<name>.part", "<name>.1.part"...
+/// The writer half, generic so the tests can inject a writer that fails after N bytes
+/// (disk full) without a real full disk.
+fn write_archive<W: Write + Seek>(ctx: &JobContext, plan: &Plan, sources: &[PathBuf],
+                                  target: &Path, level: u8, out: W) -> WriteResult;
+// WriteResult (private): per-item errors, the set of incomplete source indices, and either
+// Finished(W) / Cancelled / Fatal(io::Error).
+
+// settings.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PackSettings { pub level: i64 }               // Default: level 6
+impl Default for PackSettings { /* level: DEFAULT_PACK_LEVEL as i64 */ }
+impl PackSettings { pub fn effective_level(&self) -> u8; } // 0..=9 as is, anything else 6
+pub struct Settings { /* ... */ pub pack: PackSettings }
+
+// command.rs
+pub enum Command { /* ... */ Pack }                      // F45.1: Alt+F5
+
+// app.rs
+pub enum Dialog {
+    /* ... */
+    Pack {
+        sources: Vec<PathBuf>,   // targets(), fixed for the dialog's life (as Transfer)
+        folder: PathBuf,         // the inactive panel's real `path`, captured at open
+        folder_shown: String,    // its display_path, for the prompt and the errors
+        name: String,            // live-bound to the field (as MkDir's `text`)
+        level: u8,               // live-bound to the combo, 0..=9
+        error: Option<String>,
+    },
+}
+impl AppState {
+    // private: fn save_pack_level(&mut self, level: u8) // set settings.pack.level if it differs,
+    //                                                    // then save_to(...) silently (save_history's shape)
+}
+
+// ui/keys.rs
+pub enum LevelStep { Lower, Raise }
+/// F45.4: exact Modifiers::NONE; ArrowUp -> Lower, ArrowDown -> Raise; everything else None.
+pub fn map_pack_level_key(key: Key, mods: Modifiers) -> Option<LevelStep>;
+
+// ui/dialogs.rs
+pub(crate) fn pack_level_combo_id() -> egui::Id;  // Id::new("pack_dialog").with("level_combo")
+// the field's id: Id::new("pack_dialog").with("name_field")
+```
+
+Rules:
+- **Dispatch (F45.1, F45.2).**
+  - `Command::Pack` joins `is_blocked_in_share_list` (step 1, silent) and `is_blocked_in_archive`
+    (step 2, `read_only_message`). Both guards already run in the dispatch preamble, before the
+    arm.
+  - The arm, in this order:
+    1. `let sources = self.active_panel().targets();` and return when it is empty;
+    2. the active panel's `remote` is set: `show_error(PACK_REMOTE_SOURCE_ERROR)`;
+    3. `share_list_server(inactive)`: `not_a_folder_target_message(..)`;
+    4. `inactive_panel().archive`: `copy_into_message(OpKind::Pack, &shown)`;
+    5. the inactive panel's `remote` is set: `pack_into_remote_message(&shown)`;
+    6. otherwise `replace_dialog(Dialog::Pack { .. })`, with `name` from `default_archive_name`
+       (passing the panel's `Entry` for a single target, as `single_source_kind` finds it),
+       `level: self.settings.pack.effective_level()` and `error: None`.
+  - `Command::Pack` is never sent by `map_command_line_key`.
+- **Confirm (F45.5).** `confirm_dialog`'s `Dialog::Pack` arm:
+  - it returns at once when `!pack_ok_enabled(name)`;
+  - on `Err(e)` from `resolve_pack_target(folder, folder_shown, name)` it sets `error` to
+    `e.to_string()` and keeps the dialog open;
+  - on `Ok(target)` it closes the dialog, calls `save_pack_level(level)`, and runs
+    `submit_job(JobMeta { kind: OpKind::Pack, sources: sources.clone(), destination:
+    Some(target.clone()) }, pack_job(sources, target, level))`.
+  - `cancel_dialog` needs nothing new.
+  - `confirm_settings` gains `new.pack = self.settings.pack;` next to the bookmarks, history and
+    window lines (F45.12).
+- **The job (F45.6-F45.10),** `pack_job`'s closure, on the worker:
+  1. `let plan = scan::build_plan(&sources, &Destination::IntoDir(PathBuf::new()));` Every
+     `entry.dst` is then the relative path inside the archive. Drop every entry whose `src` is
+     the target (`ops::is_same_or_within(&entry.src, &target)`, case-insensitive). Start the
+     error list with `plan.skipped`, as `execute_plan` does.
+  2. If `target.is_dir()`: return the F45.7 folder error. If `target.exists()`:
+     `ConflictPolicy::Ask.resolve(ctx, &target)`. `Some(false)` returns a clean outcome with
+     empty `completed`. `None` returns `cancelled: true`.
+  3. `create_temp(&target)`. On failure: return the fatal error (nothing to clean up).
+  4. `ZipWriter::new(BufWriter::new(file)).set_auto_large_file()`, then `write_archive`. Per
+     entry:
+     - check `ctx.is_cancelled()` first;
+     - a `PlanKind::Dir` gets `add_directory(name, opts)`;
+     - a `PlanKind::File` opens `src` (an error is per item), then `start_file(name, opts)`, then
+       copies in 1 MiB chunks. It checks `is_cancelled()` between chunks, and calls
+       `ctx.progress(Progress { current: src, files_done, files_total: plan.total_files,
+       bytes_done, bytes_total: plan.total_bytes })`, which is throttled by `jobs.rs`;
+     - a read error part-way through calls `abort_file()` and is a per-item error;
+     - any error from a `ZipWriter` call or a write is fatal;
+     - a skipped file still counts towards `files_done`/`bytes_done`, as in `execute_plan`.
+  5. `finish()`, then `into_inner()` on the `BufWriter` (flush errors are fatal here), then drop
+     the `File`, then `fs::rename(temp, target)`. `std::fs::rename` on Windows replaces an
+     existing file. A rename error is fatal, with the "could not be replaced" wording.
+  6. On Cancel or a fatal error, drop the writer, then `fs::remove_file(temp)`. A removal error
+     is added as `(temp, "could not remove the temporary file: <text>")`.
+  7. `completed`: on publish only, every source index with no error or skip under it
+     (`path.starts_with(source)`, the rule `owning_source_index` in `copy.rs` uses), in source
+     order. Otherwise empty.
+  - `opts` = `SimpleFileOptions::default().compression_method(m).compression_level(l)
+    .last_modified_time(dos_time(meta.modified().ok()))`. Directories use `CompressionMethod::
+    Stored` and `None`. No permissions, attributes or extra fields are set (Q256).
+  - The archive is never opened for reading by the job. F40 is used only by the tests, for the
+    round trip.
+- **Labels (F45.9).**
+  - `ops_strip.rs`: `progress_unit_label(Pack) = "files"`, `operation_verb(Pack) = "Packing"`,
+    `operation_noun(Pack) = "Pack"`.
+  - `queue_view.rs`: the `bytes_line` condition becomes `Copy | Move | Pack`. `job_title`,
+    `from_line` and `to_line` need no change.
+  - Every exhaustive `match` on `OpKind` gains the arm its neighbours imply: in the
+    Transfer-only helpers (`transfer_title`, `transfer_prompt`, the three `copy_job`/`move_job`/
+    remote job selections) it is `OpKind::Pack => unreachable!("Dialog::Transfer is never built
+    with OpKind::Pack")`, the existing `Delete` pattern. `ops::validate` is never called with
+    Pack.
+- **Keyboard (F45.1, F45.4),** changing 5.8 "Keyboard (F20-F22)" and 5.23 "Keyboard (F44)":
+  - `map_key`'s `matches_exact(Modifiers::ALT)` branch gains `Key::F5 => Some(Command::Pack)`.
+    `handle_panel_keyboard` already dispatches an Alt key that `map_key` maps before the
+    quick-search arming test, so no change is needed there.
+  - `map_command_line_key`, `map_search_key` and every popup mapper are unchanged.
+  - Existing tests that assert Alt+F5 gives `None` (for example T61's "every other Alt key stays
+    unmapped" table and `unmapped_keys_return_none`, if they list it) change to expect
+    `Command::Pack`. Alt+F3, Alt+F4 (the OS close) and Alt+F6-F8 stay `None`.
+  - `KEY_HELP` gains the two 5.23 rows. The coverage test (F44.8) then needs nothing new: the
+    `Panels` row is a checked `(F5, Alt)` chord against `map_key`.
+- **The dialog (F45.3, F45.4).** `ui/dialogs.rs::show_pack` is built like `show_mkdir`/
+  `text_input_modal` (the shared modal, the title, the prompt, `store_select_all` on
+  `just_opened`, the inline error line, OK registered as `DialogButton::Ok` and Cancel as
+  `DialogButton::Cancel` in `DialogButtons`), with one extra row between the field and the error
+  line:
+  - `ui.horizontal`: the label `Compression level:`, then
+    `egui::ComboBox::from_id_salt(pack_level_combo_id()).selected_text(level_label(*level))`,
+    whose `show_ui` adds one `selectable_value(level, n, level_label(n))` per level 0-9. Call the
+    palette's existing combo-popup helper first (`ui/palette.rs`, the one the theme combo uses).
+  - OK is enabled iff `pack_ok_enabled(name)`.
+  - `is_live_text_field` gains the name field's id for `Dialog::Pack`. `has_live_text_field`
+    gains `Dialog::Pack => true`. Both stay exhaustive with no wildcard.
+- **Dialog keys (F45.4)** in `ui/mod.rs`'s dialog step and its raw-input arrow hook:
+  - While `Dialog::Pack` is open and the level combo's own popup is open (checked by the popup's
+    id, not with `egui::Popup::is_any_open`, which counts every viewport's popups, see the T23
+    Settings note), Enter and Esc are not mapped by `map_dialog_key`. They go to egui (F6.4's
+    exception).
+  - While `Dialog::Pack` is open, `memory().focused() == pack_level_combo_id()`'s widget id and
+    the list is closed, `map_pack_level_key` is checked first. `Lower` and `Raise` change
+    `level` by one, saturating at 0 and 9. The key is consumed, and it is never treated as an
+    F32.8 focus-moving arrow by the raw-input hook (the hook's existing text-field exemption
+    gains this one control).
+  - All other keys follow 5.18 "Dialog focus" unchanged.
+- **Threading and safety.** Nothing in F45 touches the file system on the UI thread except
+  `resolve_pack_target`'s two `is_dir` checks. Those are the same synchronous kind of check
+  `resolve_destination` already makes for F5 (including on shares). The job never writes the
+  target name until the archive is complete.
+- **Spacing invariant (F19.7).** No existing spacing changes. The new row uses the modal's
+  existing item spacing.
+- **Testing limits.** Disk full is tested through `write_archive` with a writer that fails after
+  N bytes. Access denied when creating the file is tested with a target folder deleted after the
+  dialog. A locked old target is tested by opening it with `OpenOptionsExt::share_mode(0)` so
+  the rename fails. Real removable media and real permission ACLs are checked by hand only.
 
 ## 6. Tasks
 
@@ -19333,6 +20063,131 @@ sections), T228 (scroll-to-section on F1 from another window).
     plus every integration test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check`
     all clean.
 
+### Tasks for F45 (pack into a zip file) (T232-T236)
+
+A user request, not in SPEC.md. No crate or crate feature is added (5.24, 2.38). T233, T235 and
+T236 touch `src/ui/**`, so each of them also needs the ux-reviewer's APPROVE alongside the code
+review (CLAUDE.md). T232 and T234 are egui-free.
+
+- [x] T232 (F45): The `[pack]` settings section (F45.12).
+  - `PackSettings { level: i64 }` with `Default` = 6, `effective_level()`, `Settings::pack`, and
+    `confirm_settings` keeping the live `pack` (5.24 "Confirm").
+  - Tests (`tests/settings.rs`, `tests/app.rs`):
+    - an older file without `[pack]` loads `level == 6`;
+    - `level = 0` and `level = 9` load as they are, while `level = 10`, `level = -1` and
+      `level = 42` give `effective_level() == 6`;
+    - `level = "x"` makes the file invalid (F6.6);
+    - the exact round trip (F6.8);
+    - Settings OK after `settings.pack.level` was changed live keeps the live value.
+  - No `src/ui/**` changes.
+  Deps: none.
+  *(Done - `src/settings.rs`, `src/app.rs`. Review: APPROVE, no findings (one harmless note: the
+  `Default` impl hardcodes 6 rather than referencing `ops::pack::DEFAULT_PACK_LEVEL`, which doesn't
+  exist until T234 - to be wired over then). Tester RESULT: PASS - independently re-verified every
+  acceptance point and added 2 further tests of its own (an out-of-range live value surviving
+  `confirm_settings` unclamped, and confirming twice in a row keeping the second value, not the
+  first or the default). Noted one unrelated, pre-existing flake in T231's
+  `tests/crash_log_t231_e2e.rs` (its temp-dir-fallback e2e test touches real machine-wide
+  `%TEMP%\crash.log` state) - not part of this task, flagged for awareness only. `cargo build`/
+  `cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean throughout.)*
+- [ ] T233 (F45): `OpKind::Pack` and its texts (F45.9).
+  - `OpKind::Pack` with `verb() == "pack"`. The `unreachable!` arms next to every existing
+    `OpKind::Delete` one in the Transfer code (5.24 "Labels"). `ops_strip.rs`'s three label
+    functions, and `queue_view.rs`'s bytes-line condition.
+  - Tests:
+    - `operation_verb`/`operation_noun`/`progress_unit_label` for Pack;
+    - `finished_clean_text` gives `Pack finished` and `Pack cancelled`;
+    - `finished_error_summary_text` gives `Pack finished with 2 error(s)`;
+    - `job_title` gives `Pack 3 item(s)`, and `to_line` gives `To: C:\u\a.zip`;
+    - `copy_into_message(OpKind::Pack, ..)` gives F45.2 step 6's exact text;
+    - headless strip and Queue renders (the `ctx.run` + synthetic `RawInput` pattern, no real
+      window) of a running Pack job with progress, showing `Packing`, `files` and the bytes line.
+  - Needs ux-reviewer APPROVE (touches `src/ui/ops_strip.rs`, `src/ui/queue_view.rs`).
+  Deps: none.
+- [ ] T234 (F45): `ops/pack.rs`, the egui-free core and the job (F45.5-F45.8, F45.10).
+  - Every 5.24 `ops/pack.rs` item: the constants and messages, `level_label`,
+    `default_archive_name`, `pack_ok_enabled`, `archive_file_name`, `PackNameError`,
+    `resolve_pack_target` and `pack_job`, with its private helpers and the `write_archive`
+    seam.
+  - Unit tests:
+    - `level_label` for 0-9;
+    - every Q250 case (file, stemless file, folder, several, drive root, share root);
+    - `archive_file_name` (`backup`, `Backup.ZIP`, `notes.txt`, `  a  `, blank);
+    - `resolve_pack_target`'s four errors in F45.5's order, with their exact texts;
+    - `method_and_level(0) == (Stored, None)` and `method_and_level(7) == (Deflated, Some(7))`;
+    - `dos_time` for 1979, 2108, `None` and an odd second;
+    - `entry_name` for a nested path and a directory.
+  - Job tests in `tests/pack.rs`, with real temp folders, run through a real `JobQueue`, and with
+    conflicts answered through `answer_conflict`:
+    - F45.13's layout example. Read it back with `archive::read_index` (F40) and with
+      `zip::ZipArchive` directly (names, `docs/img/` present, each entry's method and level
+      class). Extract it and compare bytes and modification times;
+    - level 0 gives Stored everywhere, and level 9 gives Deflated;
+    - a conflict: Skip keeps the old bytes and `completed` empty, Overwrite replaces it, and
+      Cancel job leaves the old file;
+    - cancel mid-file (a multi-MiB file) leaves no target and no `.part` file;
+    - an unreadable source (opened with `share_mode(0)`) gives a per-item error, while the rest
+      is published and that source is not in `completed`;
+    - a target folder deleted before the job gives one fatal error and no file;
+    - `write_archive` with a writer that fails after N bytes gives a fatal error, and the temp
+      file is removed;
+    - a locked old target (`share_mode(0)`) gives "could not be replaced", and the old bytes
+      are intact;
+    - a pre-existing `a.zip.part` makes the temp file `a.zip.1.part`. Afterwards the
+      pre-existing `a.zip.part` is untouched, and `a.zip.1.part` is gone;
+    - packing a folder into a target inside it never contains the target or its `.part` file;
+    - a directory junction (`mklink /J`, as `scan.rs`'s tests do) is skipped with Q12's text.
+  - No `src/ui/**` changes.
+  Deps: T233 (`OpKind::Pack`).
+- [ ] T235 (F45): `Command::Pack`, `Dialog::Pack`, the dispatch and the confirm (F45.1, F45.2,
+  F45.5, F45.11, F45.12).
+  - `command.rs`, plus the `app.rs` items of 5.24: the `Dialog::Pack` variant and its hand-written
+    `Debug` arm, the dispatch arm, the two guard lists, `confirm_dialog`'s arm and
+    `save_pack_level`.
+  - `ui/dialogs.rs`: only the `Dialog::Pack` arms of `is_live_text_field` and
+    `has_live_text_field`, and an interim `Dialog::Pack { .. } => None` arm in `show`. Alt+F5 is
+    **not** mapped in this task, so no user can reach an unrendered dialog. T236 replaces the
+    interim arm.
+  - Tests (`tests/app.rs`, calling `dispatch(Command::Pack)` directly):
+    - every F45.2 refusal, in order, with its exact text (archive and remote panels built the way
+      F40/F41's existing tests build them), and "nothing at all" for `[..]` and for an active
+      share list;
+    - the dialog's `sources`, `folder`, `folder_shown`, `name` (Q250) and `level` (from
+      settings);
+    - confirm with each F45.5 error keeps the dialog open with the text;
+    - a valid confirm queues one job with F45.9's `JobMeta` and saves `[pack] level` only when
+      it changed (a tempdir settings location; no location means no save and no error);
+    - cancel saves nothing;
+    - after the job finishes, both panels are refreshed, the new file is listed, and marks
+      follow F45.11.
+  - Needs ux-reviewer APPROVE (touches `src/ui/dialogs.rs`).
+  Deps: T232, T233, T234.
+- [ ] T236 (F45): The Pack dialog, Alt+F5 and the help rows (F45.1, F45.3, F45.4).
+  - `ui/dialogs.rs::show_pack` and its `show` arm, replacing T235's interim arm. `ui/keys.rs`:
+    Alt+F5 in `map_key`'s Alt branch, `LevelStep` and `map_pack_level_key`. `ui/key_help.rs`: the
+    two 5.23 rows. `ui/mod.rs`: 5.24 "Dialog keys". Update the existing Alt-key tests that
+    expected `None` for Alt+F5.
+  - Headless tests through `CommanderApp::frame` (synthetic `RawInput`, no real window):
+    - Alt+F5 on `a.txt` opens the dialog with the field focused and fully selected, and the
+      prompt and combo text exactly as F45.3;
+    - with a quick search open, Alt+F5 closes it and opens the dialog;
+    - with the command line focused, or a popup or the path field open, Alt+F5 does nothing;
+    - Tab order: field, combo, OK, Cancel, wrapping, and Shift+Tab backwards;
+    - with the combo focused, Down x3 from 6 gives 9 and then stays 9, Up x9 gives 0 and stays
+      0, and Left/Right move focus as before;
+    - Space opens the list, and Esc then closes only the list, with the dialog open and the
+      level unchanged. A second Esc cancels the dialog;
+    - Enter with the combo focused (list closed) is OK and queues the job;
+    - Enter on a focused Cancel cancels;
+    - an empty name disables OK, and Tab skips it (F32.2);
+    - the F45.5 error line is drawn in `error_text`;
+    - the coverage test (F44.8) passes with the new `Panels` row, and fails if the row is
+      removed (prove it once by hand and say so in the report, as T218 did);
+    - at the modal's minimum width, the combo row does not overflow, and the longest label
+      (`0 (no compression)`) fits in its list, in Light and Dark.
+  - Needs ux-reviewer APPROVE (layout, texts, focus visuals, the combo popup's colours).
+  Deps: T235.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -20962,3 +21817,34 @@ confirmed answer:
 - **Q248** - a static table plus a coverage test against the `ui/keys.rs` mappers, instead of
   making the mappers read the table. That refactor is the deferred T221.
 - **Q249** - keyboard only, no mouse section, no F1 hint in the main window.
+
+## 24. Open questions - F45
+These are recorded in full, with their assumptions and alternatives, under F45 in section 4, as
+F43 and F44's are. Each is an assumption awaiting the user's confirmation, not a confirmed answer.
+The user's fixed decisions (2.38) are not reopened here.
+- **Q250** - the default name: the single target's stem (a file) or name (a folder) plus `.zip`.
+  Several targets give the active folder's name plus `.zip`, or `archive.zip` at a root. The
+  whole field is selected.
+- **Q251** - the field takes a file name only. `.zip` is appended when missing, and separators
+  and Windows-invalid characters are rejected inline.
+- **Q252** - level 0 is written as Stored, because the crate's Deflate range is 1-9. 1-9 are
+  Deflate at that level. This corrects the brief's "Deflate 0-9" premise while keeping the
+  user's 0-9 control.
+- **Q253** - an `egui::ComboBox` with ten labelled levels, Up/Down stepping while it is focused
+  and closed, and F6.4's popup exception for Enter and Esc.
+- **Q254** - `[pack] level` (default 6) is saved silently on the Pack dialog's OK when it
+  changed. It is not on a Settings tab, out-of-range values load as 6, and Settings OK keeps the
+  live value.
+- **Q255** - an existing file gives F3.8's prompt at job start, and is replaced by rename only
+  after a complete write. An existing folder is an inline error.
+- **Q256** - each target sits at the root under its own name, recursively, with directory
+  entries. It reuses `build_plan` and Q12. Only names, contents and modification times are
+  stored.
+- **Q257** - read failures are per item (`abort_file`). Write failures are fatal, with no
+  partial file. A Skip ends as `Pack finished`.
+- **Q258** - local folders and SMB shares only. Archive and remote panels are refused on either
+  side, with the existing archive texts reused.
+- **Q259** - Alt+F5 from the panels only, not from the command line. No cursor jump to the new
+  file. Marks follow F1.16.
+- **Q260** - `OpKind::Pack` as a fourth job kind (`Packing`/`Pack`). The bytes are uncompressed
+  bytes read, and `To:` is the zip file's full path.

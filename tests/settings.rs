@@ -11,8 +11,8 @@ use commander::settings::{
     default_app_dir, from_toml_str, load_from, move_settings, parse_folder_text,
     read_location_file, same_folder, save_to, sync_location_file, to_toml_string, BookmarkSettings,
     CommandHistorySettings, DriveSelector, GeneralSettings, LoadOutcome, LocationOutcome,
-    MatchMode, PanelSettings, ProgramSettings, QuickSearchSettings, Settings, SettingsLocation,
-    WindowSettings, COMMAND_HISTORY_CAP, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
+    MatchMode, PackSettings, PanelSettings, ProgramSettings, QuickSearchSettings, Settings,
+    SettingsLocation, WindowSettings, COMMAND_HISTORY_CAP, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -1531,5 +1531,86 @@ fn window_table_out_of_range_value_loads_but_gives_no_startup_placement() {
             );
         }
         other => panic!("expected Loaded (F33.3: no error), got {other:?}"),
+    }
+}
+
+// ---- T232 (F45.12): the `[pack]` table ------------------------------------
+
+/// F45.12: the default level is 6, both on a bare `PackSettings` and inside
+/// `Settings`.
+#[test]
+fn pack_settings_default_level_is_six() {
+    assert_eq!(PackSettings::default().level, 6);
+    assert_eq!(Settings::default().pack.level, 6);
+    assert_eq!(Settings::default().pack.effective_level(), 6);
+}
+
+/// F45.12: "Every key is optional ... so an older file without it loads as
+/// 6" - a file with no `[pack]` section at all (one predating F45) loads
+/// `level == 6`.
+#[test]
+fn file_without_pack_table_loads_level_six() {
+    let loaded = from_toml_str("[general]\nconfirm_exit = false\n").expect("valid file");
+    assert_eq!(loaded.pack.level, 6);
+    assert_eq!(loaded.pack.effective_level(), 6);
+}
+
+/// F45.12: `level = 0` and `level = 9` - the control's own extremes - load
+/// exactly as written, not clamped away.
+#[test]
+fn pack_level_zero_and_nine_load_as_is() {
+    let loaded = from_toml_str("[pack]\nlevel = 0\n").expect("valid file");
+    assert_eq!(loaded.pack.level, 0);
+    assert_eq!(loaded.pack.effective_level(), 0);
+
+    let loaded = from_toml_str("[pack]\nlevel = 9\n").expect("valid file");
+    assert_eq!(loaded.pack.level, 9);
+    assert_eq!(loaded.pack.effective_level(), 9);
+}
+
+/// F45.12/F33.3: a value outside `0..=9` - above the range, below it, or far
+/// out - loads as-is in `level` (so a round trip doesn't silently rewrite a
+/// hand-edited value) but `effective_level()` gives the default, 6.
+#[test]
+fn pack_level_out_of_range_gives_effective_level_six() {
+    for level in [10, -1, 42] {
+        let loaded = from_toml_str(&format!("[pack]\nlevel = {level}\n")).expect("valid file");
+        assert_eq!(loaded.pack.level, level, "level for {level}");
+        assert_eq!(
+            loaded.pack.effective_level(),
+            6,
+            "effective_level for {level}"
+        );
+    }
+}
+
+/// F45.12/F6.6: `level = "x"` (the wrong type) makes the whole settings file
+/// invalid, the same general rule every other key follows.
+#[test]
+fn pack_level_wrong_type_is_invalid() {
+    assert!(from_toml_str("[pack]\nlevel = \"x\"\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[pack]\nlevel = \"x\"\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// F6.8: a round trip through the settings file keeps a non-default level
+/// exactly.
+#[test]
+fn pack_level_round_trip_is_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    let settings = Settings {
+        pack: PackSettings { level: 3 },
+        ..Default::default()
+    };
+
+    save_to(&path, &settings).expect("save_to");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, settings),
+        other => panic!("expected Loaded, got {other:?}"),
     }
 }

@@ -7728,6 +7728,11 @@ session only."
         // after the window has already closed, but this keeps the same
         // "OK never undoes a live field" invariant as bookmarks/history).
         new.window = self.settings.window;
+        // F45.12 "Settings OK": same reasoning again - the live `[pack]`
+        // level (kept up to date by `AppState::save_pack_level`, not shown
+        // anywhere in the Settings window) replaces the draft's stale copy,
+        // so OK can never undo a level stored while the window was open.
+        new.pack = self.settings.pack;
 
         // Step 3 (F6.15): a changed settings folder moves the file.
         // `.clone()`s `self.settings_location` so the borrow doesn't outlive

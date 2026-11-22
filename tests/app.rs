@@ -15757,6 +15757,107 @@ fn confirm_settings_keeps_the_window_saved_by_save_window_settings() {
     }
 }
 
+// ---- T232 (F45.12): confirm_settings keeps the live pack level -----------
+
+/// F45.12 "Settings OK": a level written directly into `state.settings.pack`
+/// while the Settings window is open (standing in for what the not-yet-built
+/// `save_pack_level` will do on the Pack dialog's OK, T235) survives
+/// `confirm_settings` - the same way bookmarks, the command history and the
+/// window geometry already do, so Settings OK can never undo a level stored
+/// while the window was open.
+#[test]
+fn confirm_settings_keeps_the_live_pack_level() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    // Opened first, so the draft's `pack` snapshot is taken from the OLD
+    // (default) `[pack]` value - the only way this test can actually fail if
+    // `confirm_settings` stopped copying the live `pack` value back onto
+    // `new`.
+    state.dispatch(Command::OpenSettings);
+    state.settings.pack.level = 3;
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "a successful OK closes the dialog with no error"
+    );
+    assert_eq!(state.settings.pack.level, 3);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.pack.level, 3),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// Tester follow-up to T232/F45.12: the live value `confirm_settings` keeps
+/// can itself be out of the dialog's `0..=9` range (e.g. a `location.toml`
+/// scenario aside, this can't happen from the Pack dialog's own Up/Down
+/// stepping today, but `confirm_settings` must not special-case the value -
+/// it just copies `self.settings.pack` onto `new.pack` verbatim). Confirms
+/// that the raw out-of-range value round-trips unchanged (not silently
+/// clamped to 6 on the way through `confirm_settings`/`save_to`), while
+/// `effective_level()` still maps it to the default, exactly as a file
+/// hand-edited to the same value would (`pack_level_out_of_range_gives_
+/// effective_level_six` in `tests/settings.rs`).
+#[test]
+fn confirm_settings_keeps_an_out_of_range_live_pack_level_unclamped() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    state.settings.pack.level = 42;
+    state.confirm_settings();
+
+    assert!(state.settings_window.is_none());
+    assert_eq!(state.settings.pack.level, 42);
+    assert_eq!(state.settings.pack.effective_level(), 6);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => {
+            assert_eq!(saved.pack.level, 42);
+            assert_eq!(saved.pack.effective_level(), 6);
+        }
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// Tester follow-up to T232/F45.12: confirming the Settings window twice in
+/// a row, with the live `pack.level` changed differently each time, must
+/// persist the SECOND value - not revert to the first confirm's value, and
+/// not revert to the default. This is the scenario that would catch a
+/// `confirm_settings` that only copied the live value once (e.g. from a
+/// stale snapshot taken when the window first opened) rather than reading
+/// `self.settings.pack` fresh on every OK.
+#[test]
+fn confirm_settings_twice_in_a_row_keeps_the_second_live_pack_level() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    state.settings.pack.level = 3;
+    state.confirm_settings();
+    assert!(state.settings_window.is_none());
+    assert_eq!(state.settings.pack.level, 3);
+
+    state.dispatch(Command::OpenSettings);
+    state.settings.pack.level = 9;
+    state.confirm_settings();
+    assert!(state.settings_window.is_none());
+    assert_eq!(
+        state.settings.pack.level, 9,
+        "the second confirm's live value must win, not the first"
+    );
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.pack.level, 9),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
 /// T112 final-gate spot check (tester, not a UX review finding): 5.18
 /// "Keyboard" step 3's `has_live_text_field` check is `false` for
 /// `Dialog::Error` (no live, typed-into field - only a message), so a plain
