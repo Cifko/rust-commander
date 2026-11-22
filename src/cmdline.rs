@@ -112,6 +112,7 @@ fn strip_d_switch(text: &str) -> String {
 /// - a trailing `\` is dropped except on a drive root (which always renders
 ///   with one);
 /// - the letter case of every component is kept exactly as typed.
+#[cfg(windows)]
 pub fn resolve_cd_target(current: &Path, arg: &str) -> Result<PathBuf, String> {
     let trimmed = arg.trim();
     let unquoted = strip_surrounding_quotes(trimmed);
@@ -176,8 +177,52 @@ pub fn resolve_cd_target(current: &Path, arg: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(resolved))
 }
 
+/// The non-Windows body (F23.12, later pass T73): `Path` components are used
+/// natively, with no `/` -> `\` substitution and no drive-letter concept.
+/// `\` is an ordinary character everywhere here (a leading `\\`, F23.1's UNC
+/// form, never reaches this function - callers check `net::looks_like_unc`
+/// first). `RootDir` (a leading `/`) anchors at the filesystem root; anything
+/// else is relative to `current`, folded the same way the Windows body does
+/// (`..` past the root stays at the root, since `fold_components` never pops
+/// below the anchor it started from).
+#[cfg(not(windows))]
+pub fn resolve_cd_target(current: &Path, arg: &str) -> Result<PathBuf, String> {
+    let trimmed = arg.trim();
+    let unquoted = strip_surrounding_quotes(trimmed);
+
+    let arg_path = Path::new(unquoted);
+    let mut components = arg_path.components().peekable();
+
+    let stack = if components.peek() == Some(&Component::RootDir) {
+        components.next();
+        fold_components(Vec::new(), components)
+    } else {
+        // `x/y`, `.`, `..`, `../..`, …: relative to `current`.
+        let initial = current
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        fold_components(initial, components)
+    };
+
+    let mut resolved = std::ffi::OsString::from("/");
+    for (index, part) in stack.iter().enumerate() {
+        if index > 0 {
+            resolved.push("/");
+        }
+        resolved.push(part);
+    }
+    Ok(PathBuf::from(resolved))
+}
+
 /// The root of `path`'s own drive (e.g. `D:\` for `D:\Code\proj`), the same
-/// way `PanelState::go_root` finds it (F11.6).
+/// way `PanelState::go_root` finds it (F11.6). Windows-only: off Windows
+/// there is exactly one root, `/`, which [`resolve_cd_target`]'s own body
+/// uses directly.
+#[cfg(windows)]
 fn active_drive_root(path: &Path) -> PathBuf {
     path.ancestors()
         .last()
@@ -245,10 +290,19 @@ pub(crate) fn strip_surrounding_quotes(text: &str) -> &str {
 /// mount folder into the real local filesystem above it. An absolute target
 /// (`cd D:\`, `cd \x`) is deliberately never clamped: the user explicitly
 /// named a different root, so leaving the share is the point.
+#[cfg(windows)]
 pub(crate) fn is_relative_cd_arg(arg: &str) -> bool {
     let normalized = arg.replace('/', "\\");
     !matches!(
         Path::new(&normalized).components().next(),
         Some(Component::Prefix(_)) | Some(Component::RootDir)
     )
+}
+
+/// The non-Windows twin (F23.12, later pass T73): there is no drive prefix
+/// off Windows, and `/` (not `\`) is the only separator, so a target is
+/// absolute exactly when it starts with `/`.
+#[cfg(not(windows))]
+pub(crate) fn is_relative_cd_arg(arg: &str) -> bool {
+    !matches!(Path::new(arg).components().next(), Some(Component::RootDir))
 }

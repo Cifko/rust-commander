@@ -484,12 +484,14 @@ mod tests {
         assert_eq!(to_line(&pack_meta()), Some(r"To: C:\u\a.zip".to_string()));
     }
 
+    #[cfg(windows)]
     #[test]
     fn from_line_example() {
         assert_eq!(from_line(&copy_meta_with_destination()), r"From: D:\x");
     }
 
     /// F16.2: a copy with a destination shows both `From:` and `To:` lines.
+    #[cfg(windows)]
     #[test]
     fn copy_with_destination_has_both_from_and_to_lines() {
         let meta = copy_meta_with_destination();
@@ -1129,6 +1131,7 @@ mod tests {
     /// `<bytes done> / <bytes total> bytes` line (copy/move only) and a
     /// plain `Cancel` button - and none of the conflict prompt's buttons,
     /// which only replace `Cancel` while a conflict is actually pending.
+    #[cfg(windows)]
     #[test]
     fn running_section_with_progress_shows_every_f16_2_field() {
         let id = fresh_job_id();
@@ -1186,6 +1189,7 @@ mod tests {
     /// ("files", not Delete's "items") in the `<done> / <total> files`
     /// counter, and the bytes line (shown for Pack same as Copy/Move,
     /// unlike Delete) are all painted together.
+    #[cfg(windows)]
     #[test]
     fn running_pack_job_with_progress_shows_every_f16_2_field() {
         let id = fresh_job_id();

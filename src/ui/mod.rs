@@ -16650,7 +16650,7 @@ mod ctrl_navigation_keyboard_tests {
     #[test]
     fn ctrl_backslash_goes_to_the_drive_root() {
         let (_left_dir, _right_dir, sub, mut state) = tmp_and_sub();
-        let root: PathBuf = sub.components().take(2).collect();
+        let root: PathBuf = sub.ancestors().last().expect("a root").to_path_buf();
 
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {});
@@ -16779,7 +16779,12 @@ mod ctrl_navigation_keyboard_tests {
     fn ctrl_page_up_ends_an_in_progress_shift_sweep_at_a_drive_root() {
         let left_dir = tempfile::tempdir().unwrap();
         let right_dir = tempfile::tempdir().unwrap();
-        let root: PathBuf = left_dir.path().components().take(2).collect();
+        let root: PathBuf = left_dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("a root")
+            .to_path_buf();
         let mut left = PanelState::open(root.clone()).unwrap();
         assert!(
             left.entries.len() >= 2,
@@ -16845,7 +16850,12 @@ mod ctrl_navigation_keyboard_tests {
     fn ctrl_backslash_ends_an_in_progress_shift_sweep_at_a_drive_root() {
         let left_dir = tempfile::tempdir().unwrap();
         let right_dir = tempfile::tempdir().unwrap();
-        let root: PathBuf = left_dir.path().components().take(2).collect();
+        let root: PathBuf = left_dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("a root")
+            .to_path_buf();
         let mut left = PanelState::open(root.clone()).unwrap();
         assert!(
             left.entries.len() >= 2,
@@ -17997,7 +18007,12 @@ mod command_line_keyboard_tests {
     fn field_focused_ctrl_backslash_goes_to_drive_root_keeping_focus_and_text() {
         let (left_dir, _right_dir, _sub, mut state) = tmp_and_sub();
         state.command_line = "cd x".to_string();
-        let root: PathBuf = left_dir.path().components().take(2).collect();
+        let root: PathBuf = left_dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("a root")
+            .to_path_buf();
 
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {});
@@ -21373,7 +21388,7 @@ mod theme_frame_tests {
 /// unlike `ui/panel_view.rs`'s own T38 tests), must not leave any stray
 /// keyboard focus behind that would break the ordinary Tab-switches-panels
 /// behaviour (F1.9).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod drive_buttons_tab_tests {
     use super::*;
     use crate::app::AppState;
@@ -23617,6 +23632,7 @@ mod f23_screens_tests {
     /// `on_accent`, regardless of whether the button is actually drawn
     /// selected - silently passing even with `in_share` wired to always be
     /// `false`.
+    #[cfg(windows)]
     fn painted_text_colors(
         shapes: &[egui::epaint::ClippedShape],
         text: &str,
@@ -23641,6 +23657,7 @@ mod f23_screens_tests {
         acc
     }
 
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_has_no_drive_button_selected_for_a_panel_in_a_share() {
         let (share_dir, _local_dir, mut app) = app_rig();
@@ -23712,6 +23729,7 @@ mod f23_screens_tests {
     /// F23.14 (T81): the same "no drive button is drawn selected" invariant
     /// `buttons_mode_has_no_drive_button_selected_for_a_panel_in_a_share`
     /// above checks for an open share, now for a share list.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_has_no_drive_button_selected_for_a_share_list() {
         let (_share_dir, _local_dir, mut app) = app_rig();
@@ -24745,6 +24763,7 @@ mod drive_menu_tests {
         rects
     }
 
+    #[cfg(windows)]
     fn assert_close(actual: egui::Pos2, expected: egui::Pos2, what: &str) {
         assert!(
             (actual.x - expected.x).abs() <= 1.0 && (actual.y - expected.y).abs() <= 1.0,
@@ -25179,6 +25198,7 @@ mod drive_menu_tests {
 
     // ---- rendering ----
 
+    #[cfg(windows)]
     #[test]
     fn combo_mode_popup_top_left_is_at_the_combo_bottom_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -25200,6 +25220,7 @@ mod drive_menu_tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_popup_top_left_is_at_the_buttons_row_bottom_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -25324,16 +25345,19 @@ mod drive_menu_tests {
             .collect()
     }
 
+    #[cfg(windows)]
     #[test]
     fn combo_mode_the_popup_lists_the_fake_drives() {
         the_popup_lists_the_fake_drives(DriveSelector::Combo);
     }
 
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_the_popup_lists_the_fake_drives() {
         the_popup_lists_the_fake_drives(DriveSelector::Buttons);
     }
 
+    #[cfg(windows)]
     fn the_popup_lists_the_fake_drives(mode: DriveSelector) {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(dir.path(), mode);
@@ -25437,6 +25461,7 @@ mod drive_menu_tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn combo_mode_the_highlighted_fill_spans_the_popup_inner_width() {
         the_highlighted_fill_spans_the_popup_inner_width(DriveSelector::Combo);
@@ -25650,6 +25675,7 @@ mod drive_menu_tests {
 
     // ---- mouse ----
 
+    #[cfg(windows)]
     #[test]
     fn a_click_on_an_entry_chooses_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -26036,6 +26062,7 @@ mod drive_menu_tests {
         assert_eq!(total, 7, "C, D and E asked again; F: is not");
     }
 
+    #[cfg(windows)]
     #[test]
     fn combo_selector_rect_and_text_are_unaffected_by_labels() {
         selector_identical_with_and_without_labels(DriveSelector::Combo);

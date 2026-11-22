@@ -2268,10 +2268,20 @@ pub fn drive_root(path: &Path) -> Option<PathBuf> {
 /// The drive combo box's label for one drive root: just the letter and colon
 /// (`C:` for `C:\`), so it doesn't visually clash with the full path text
 /// shown right next to it. Falls back to `"?"` for the rare case of a
-/// relative current path ([`drive_root`] returning `None`).
+/// relative current path ([`drive_root`] returning `None`). Off Windows
+/// (F23.12, later pass T73) the only drive is the filesystem root, `/`:
+/// trimming every trailing separator from it would otherwise leave an empty
+/// label, so that case keeps the text as-is.
 fn drive_combo_label(drive: Option<&Path>) -> String {
     match drive.and_then(|d| d.to_str()) {
-        Some(text) => text.trim_end_matches(['\\', '/']).to_string(),
+        Some(text) => {
+            let trimmed = text.trim_end_matches(['\\', '/']);
+            if trimmed.is_empty() {
+                text.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
         None => "?".to_string(),
     }
 }
@@ -3738,6 +3748,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn drive_root_examples() {
         assert_eq!(
@@ -3756,6 +3767,7 @@ mod tests {
         assert_eq!(drive_root(Path::new("relative")), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn drive_root_of_a_unc_path_is_the_share_root() {
         assert_eq!(
@@ -5860,6 +5872,7 @@ mod tests {
     /// button, since `Button::selectable`'s `frame_when_inactive` is only
     /// `true` for the selected one) - so this finds every button's frame,
     /// not just the selected one's.
+    #[cfg(windows)]
     fn tightest_containing_rect(
         shapes: &[egui::epaint::ClippedShape],
         inner: egui::Rect,
@@ -5904,6 +5917,7 @@ mod tests {
     /// non-opaque rects around the same spot (e.g. the popup's own shadow),
     /// which the plain smallest-area rule alone can't tell apart from the
     /// real `selection.bg_fill` highlight.
+    #[cfg(windows)]
     fn containing_rect_with_exact_fill(
         shapes: &[egui::epaint::ClippedShape],
         inner: egui::Rect,
@@ -5948,6 +5962,7 @@ mod tests {
     /// `TEMP`/`TMP` under `C:\Users\...`), so the fake `[C:\, D:\]` drive
     /// list the tests below use actually exercises "the current drive" vs.
     /// "the other drive" the way T38's task line describes.
+    #[cfg(windows)]
     fn panel_on_drive_c() -> (tempfile::TempDir, PanelState) {
         let dir = tempfile::tempdir().expect("tempdir");
         let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
@@ -5967,6 +5982,7 @@ mod tests {
     /// `SELECTED_CLASS` handling) and no other button in the row selected -
     /// each label appearing exactly once rules out a stray extra widget
     /// (e.g. the combo box) also drawing a `C:`.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_shows_one_button_per_drive_with_the_current_one_selected() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6023,6 +6039,7 @@ mod tests {
     /// reports it through the same `Option<PathBuf>` return `path_header`'s
     /// combo already uses (`PanelOutput::drive_selected` once wired through
     /// `show`).
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_click_on_the_other_drive_button_reports_drive_selected() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6076,6 +6093,7 @@ mod tests {
     /// default selected-widget style would otherwise use - and the other
     /// button's label (`D:`, not selected) stays `text`, in both `Light`
     /// and `Dark`.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_paints_the_selected_buttons_label_in_on_accent() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6152,6 +6170,7 @@ mod tests {
     /// uses) picks `text` (`#2B2824`), not `list_background` (`#FFFFFF`) -
     /// a value distinct from both built-ins' `on_accent` - so this rules out
     /// that failure mode.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_paints_the_selected_buttons_label_in_on_accent_for_a_custom_theme() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6226,6 +6245,7 @@ mod tests {
     /// `selection.stroke.color` app-wide in `visuals_for` and so broke a
     /// focused `TextEdit`'s border and the ops-strip progress bar's
     /// percentage text.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_does_not_leak_the_on_accent_override_out_of_its_row() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6294,6 +6314,7 @@ mod tests {
     /// (it lists lazily on its own popup, DESIGN.md 5.4 "Drive list") - so
     /// this would also catch a regression that made combo mode start
     /// reading it.
+    #[cfg(windows)]
     #[test]
     fn combo_mode_shows_no_drive_buttons_row() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6338,6 +6359,7 @@ mod tests {
     /// area.rs`, see `ui/dialogs.rs`'s `render_dialog_three_times_past_the_
     /// fade_in` for the same mechanism and why it matters for a colour
     /// check like this one).
+    #[cfg(windows)]
     #[test]
     fn combo_mode_drive_combo_highlighted_item_uses_on_accent() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6485,6 +6507,7 @@ mod tests {
     /// and every single one still lands fully inside the panel - none cut
     /// off, hidden, or spilling past the panel's edge (and no horizontal
     /// scrolling, which this app never adds a `ScrollArea` for here at all).
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_wraps_many_drives_and_keeps_every_button_inside_the_panel() {
         let (_dir, panel) = panel_on_drive_c();
@@ -6562,6 +6585,7 @@ mod tests {
     /// already claimed its own space) still consumes exactly whatever is
     /// left, not a stale/precomputed amount that would either leave a gap
     /// above the status line or overflow the panel.
+    #[cfg(windows)]
     #[test]
     fn show_in_buttons_mode_still_fills_its_given_height_with_a_wrapped_button_strip() {
         let (_dir, panel) = panel_on_drive_c();
@@ -7563,6 +7587,7 @@ mod tests {
     /// `Ui`'s own `visuals().selection`/`text_cursor` and
     /// `ctx.style_of(..)`'s (both slots) still equal the base, unmodified
     /// `visuals_for(theme)` values.
+    #[cfg(windows)]
     #[test]
     fn show_does_not_leak_the_list_selection_override_out_of_the_drive_combo() {
         let (_dir, panel) = panel_on_drive_c();
@@ -8572,6 +8597,7 @@ mod tests {
     // fake, plus a fake per-drive provider via `FakeDriveFactory`) is built
     // directly, the same seam `ui/mod.rs`'s own F26 tests use one level up.
 
+    #[cfg(windows)]
     fn drive_key_for(letter: char) -> IconKey {
         IconKey::Drive(format!("{letter}:\\"))
     }
@@ -8598,6 +8624,7 @@ mod tests {
     /// `drive_slot_side`/`icon_spacing`, measured from a real `Ui` the same
     /// way the production code reads them, for tests that need to predict
     /// exact pixel geometry rather than just compare two renders.
+    #[cfg(windows)]
     fn measure_drive_slot_geometry(ctx: &egui::Context) -> (f32, f32) {
         let mut side = 0.0;
         let mut gap = 0.0;
@@ -8670,6 +8697,7 @@ mod tests {
     /// `text_rect` above (which only returns the first), needed once the
     /// same label (e.g. `"C:"`) can be painted by more than one widget at
     /// once (the closed combo and its own open list).
+    #[cfg(windows)]
     fn text_rects(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Rect> {
         fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
             match shape {
@@ -8696,6 +8724,7 @@ mod tests {
     /// y-range because the Name column has one slot per row; several drive
     /// widgets (buttons, combo list items, menu entries) can share a row's
     /// y-range, so these are told apart by their full 2D position instead.
+    #[cfg(windows)]
     fn drive_mesh_centers(
         shapes: &[egui::epaint::ClippedShape],
     ) -> Vec<(egui::Pos2, egui::Rect, egui::TextureId)> {
@@ -8720,6 +8749,7 @@ mod tests {
     /// closest to `near` - for scenes with more than one slot painted at a
     /// similar height (several drive buttons/list items/menu entries in a
     /// row or column).
+    #[cfg(windows)]
     fn nearest_drive_mesh(
         shapes: &[egui::epaint::ClippedShape],
         near: egui::Pos2,
@@ -8741,6 +8771,7 @@ mod tests {
     /// scrolled-into-view row might not have been requested yet - every
     /// drive widget here is drawn in full on every single pass, so one
     /// render already starts every lookup the scene needs.
+    #[cfg(windows)]
     fn settle_drive_icons(
         ctx: &egui::Context,
         cache: &mut IconCache,
@@ -8793,6 +8824,7 @@ mod tests {
     /// slot shows its own drive's colour, and the selected drive's (`C:`)
     /// icon is painted on the `accent` fill (same visual treatment F18.2
     /// already gives its label, F26.7).
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_each_slot_shows_its_drives_colour_and_selected_is_on_accent() {
         let (_dir, panel) = panel_on_drive_c();
@@ -8882,6 +8914,7 @@ mod tests {
     /// F26.8/Q123: a drive button's height is unchanged by drive icons, and
     /// its width grows by exactly `drive_slot_side` + `icon_spacing` - the
     /// one deliberate exception to F19.7.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_height_is_unchanged_and_width_grows_by_the_slot_plus_gap() {
         let (_dir, panel) = panel_on_drive_c();
@@ -8946,6 +8979,7 @@ mod tests {
 
     /// F18.3/F26.7: a click on `D:`'s icon slot is a click on that button,
     /// same as a click anywhere else on it.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_click_on_drives_icon_slot_reports_that_drive() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9013,6 +9047,7 @@ mod tests {
     /// F26.8/Q123: unlike the drive buttons, the closed combo's own rect is
     /// identical whether drive icons are on or off - it already has enough
     /// unused width (2.26's `max(text + 18, 92)`).
+    #[cfg(windows)]
     #[test]
     fn combo_mode_closed_rect_is_identical_with_drive_icons_on_and_off() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9070,6 +9105,7 @@ mod tests {
     /// with icons off (measured from the actual painted glyphs, not the
     /// galley's own box, since the reserved leading space is part of that
     /// box either way).
+    #[cfg(windows)]
     #[test]
     fn combo_mode_closed_slot_shows_the_current_drives_icon_and_shifts_the_text_right() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9145,6 +9181,7 @@ mod tests {
 
     /// F26.1/F26.7: a click on the closed combo's icon slot opens the list,
     /// same as a click on its text.
+    #[cfg(windows)]
     #[test]
     fn combo_mode_click_on_the_closed_slot_opens_the_list() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9272,6 +9309,7 @@ mod tests {
     /// asserted on, since that is guaranteed present via this test's own
     /// tempdir, T38's own assumption): the open list's item for `C:` has its
     /// icon, and the list's width is unchanged from icons off.
+    #[cfg(windows)]
     #[test]
     fn combo_list_item_for_c_has_its_icon_and_the_list_width_is_unchanged() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9455,6 +9493,7 @@ mod tests {
     /// F20.2/F26.1/Q124: the Alt+F1/F2 drive menu shows the same icons the
     /// combo's own list does, and the highlighted entry's icon is drawn on
     /// the `accent` fill (same visual treatment F18.2 gives the buttons).
+    #[cfg(windows)]
     #[test]
     fn drive_menu_entries_show_their_icons_and_the_highlighted_one_is_on_accent() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9585,6 +9624,7 @@ mod tests {
     /// `"C:"`) - a label only changes the text passed to the same
     /// `drive_entry` widget F26 already draws the icon slot into, so the two
     /// never swap order.
+    #[cfg(windows)]
     #[test]
     fn drive_menu_entries_with_labels_still_show_their_icons_before_the_label_text() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9691,6 +9731,7 @@ mod tests {
     /// tests below that each need the highlighted entry's own painted frame
     /// (`containing_rect_with_exact_fill`), once with drive icons off and
     /// once on.
+    #[cfg(windows)]
     fn render_drive_menu_settled(
         ctx: &egui::Context,
         panel: &PanelState,
@@ -9761,6 +9802,7 @@ mod tests {
     /// container (a `ScrollArea` under `ComboBox::show_ui` here, `Frame::
     /// popup`/`Area` there) - this test exercises that claim directly
     /// instead of leaving it as an inference.
+    #[cfg(windows)]
     #[test]
     fn drive_menu_entry_height_is_unchanged_by_drive_icons() {
         let (_dir, panel) = panel_on_drive_c();
@@ -9820,6 +9862,7 @@ mod tests {
     /// T108/F31.3: a label longer than any drive letter is never wrapped or
     /// cut (one row, the whole text), stays inside the popup's own frame
     /// rect, and widens the menu compared to the same list with no labels.
+    #[cfg(windows)]
     #[test]
     fn drive_menu_long_label_is_never_wrapped_and_widens_the_menu() {
         fn find_text_shape<'a>(
@@ -10254,6 +10297,7 @@ mod tests {
     /// `share_mounted_on_a_drive_root_asks_no_drive_key` below covers that
     /// case, with a share whose local mount sits on a drive root exactly
     /// like F23.14's own `mount_left_panel_in_the_share` fixture (`ui/mod.rs`).
+    #[cfg(windows)]
     #[test]
     fn non_share_drive_root_combo_does_ask_for_a_drive_key() {
         let (_dir, mut panel) = panel_on_drive_c();
@@ -10297,6 +10341,7 @@ mod tests {
     /// without the `in_share` guard this would yield a genuine `Drive(...)`
     /// key and trigger a lookup - this is the one test that would actually
     /// fail if the guard were ever removed or broken.
+    #[cfg(windows)]
     #[test]
     fn share_mounted_on_a_drive_root_asks_no_drive_key() {
         let (dir, mut panel) = panel_on_drive_c();
@@ -10347,6 +10392,7 @@ mod tests {
     /// `ui.selectable_label` - no slot, no image - the same as `icons: None`
     /// already proven elsewhere, but here with a cache that is genuinely
     /// `Some` and `shows_icons()`, just not `shows_drive_icons()`.
+    #[cfg(windows)]
     #[test]
     fn a_real_cache_with_no_drive_provider_draws_no_drive_icon_slot() {
         let (_dir, panel) = panel_on_drive_c();
@@ -11471,6 +11517,7 @@ mod tests {
     /// own default visuals (which a bare `egui::Context::default()` never
     /// matches this app's theme), since `is_selected` being forced `false`
     /// means the real colour painted is the only reliable signal.
+    #[cfg(windows)]
     fn text_colors(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Color32> {
         shapes
             .iter()
@@ -11492,6 +11539,7 @@ mod tests {
     /// `in_remote` guard something real to suppress (a genuine remote
     /// panel's own `path`, `PathBuf::from(loc.shown())`, never matches a
     /// drive root on its own, F41, 5.21 "Where \"remote\" lives").
+    #[cfg(windows)]
     #[test]
     fn remote_panel_highlights_no_drive_in_the_buttons_row() {
         let (_dir, mut panel) = panel_on_drive_c();
@@ -11537,6 +11585,7 @@ mod tests {
     /// suppress (a genuine remote panel's own `path`,
     /// `PathBuf::from(loc.shown())`, never matches a drive root on its own,
     /// F41, 5.21 "Where \"remote\" lives").
+    #[cfg(windows)]
     #[test]
     fn remote_panel_combo_list_highlights_no_drive() {
         let (_dir, mut panel) = panel_on_drive_c();
@@ -12516,6 +12565,7 @@ mod tests {
     /// matches `drives` at every step - the only way any of this is a real
     /// test of the guard rather than an accident of `current_drive` being
     /// `None` anyway.
+    #[cfg(windows)]
     #[test]
     fn drive_highlight_updates_correctly_when_toggling_between_share_remote_and_local_drive_states()
     {
@@ -12588,6 +12638,7 @@ mod tests {
     /// never paints [`REMOTE_COMBO_LABEL`] anywhere. This is the independent
     /// check that buttons mode genuinely needs no "//" rendering of its own,
     /// rather than assuming it from the combo-mode tests above.
+    #[cfg(windows)]
     #[test]
     fn buttons_mode_remote_panel_never_paints_the_double_slash_combo_label() {
         let (_dir, mut panel) = panel_on_drive_c();

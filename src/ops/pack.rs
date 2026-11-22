@@ -798,16 +798,19 @@ mod tests {
         assert_eq!(default_archive_name(Some(&e), r"C:\u"), "photos.zip");
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_archive_name_several_targets_uses_active_folder_name() {
         assert_eq!(default_archive_name(None, r"C:\t"), "t.zip");
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_archive_name_drive_root_has_no_component() {
         assert_eq!(default_archive_name(None, r"C:\"), "archive.zip");
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_archive_name_share_root_has_no_component() {
         assert_eq!(default_archive_name(None, r"\\srv\share"), "archive.zip");

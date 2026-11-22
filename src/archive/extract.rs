@@ -1063,6 +1063,7 @@ mod tests {
         assert_eq!(plan.immediate_done_files, 0);
     }
 
+    #[cfg(windows)]
     #[test]
     fn plan_item_refuses_each_unsafe_file_independently_and_keeps_the_safe_one() {
         // A safe item ("a") holding a safe file (ok.txt), an ADS-style

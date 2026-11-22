@@ -136,11 +136,20 @@ pub fn sort_entries(entries: &mut [Entry]) {
 
 /// Lists the existing local drive roots (`C:\`, `D:\`, ...), by probing
 /// every letter (F1.15 / DESIGN section 3).
+#[cfg(windows)]
 pub fn list_drives() -> Vec<PathBuf> {
     (b'A'..=b'Z')
         .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
         .filter(|root| root.exists())
         .collect()
+}
+
+/// Off Windows there are no drive letters, just the one filesystem root
+/// (F23.12, later pass T73): the drive combo, the drive buttons and the
+/// drive menu all end up listing this single entry.
+#[cfg(not(windows))]
+pub fn list_drives() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
 }
 
 /// The Windows `FILE_ATTRIBUTE_HIDDEN` bit. Hidden-ness is an OS attribute,

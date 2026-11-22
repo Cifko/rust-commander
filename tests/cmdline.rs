@@ -144,6 +144,7 @@ fn proj() -> PathBuf {
 /// handling that `PathBuf`'s `PartialEq` would silently paper over on
 /// Windows (it case-folds drive letters, and treats `/` vs `\`, a trailing
 /// separator, and interior `.` components as equal).
+#[cfg(windows)]
 fn res(cur: &Path, arg: &str) -> String {
     resolve_cd_target(cur, arg)
         .expect("resolves")
@@ -152,6 +153,7 @@ fn res(cur: &Path, arg: &str) -> String {
         .expect("valid utf-8")
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_relative_path_joins_onto_current() {
     assert_eq!(
@@ -160,6 +162,7 @@ fn resolve_relative_path_joins_onto_current() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_dotdot_without_a_space_form() {
     // `cd..`: parse() hands resolve_cd_target the bare `..` argument.
@@ -169,6 +172,7 @@ fn resolve_dotdot_without_a_space_form() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_backslash_without_a_space_form() {
     // `cd\Code`: parse() hands resolve_cd_target the `\Code` argument.
@@ -178,6 +182,7 @@ fn resolve_backslash_without_a_space_form() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_slash_d_argument_after_switch_removal() {
     // `cd /d C:\Program Files`: parse() has already stripped `/d`.
@@ -187,6 +192,7 @@ fn resolve_slash_d_argument_after_switch_removal() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_quoted_path() {
     assert_eq!(
@@ -203,6 +209,7 @@ fn resolve_single_stray_quote_is_left_alone() {
     assert!(resolved.to_string_lossy().contains('"'));
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_doubled_quotes_leaves_only_one_pair_removed() {
     // Review fix-up (finding 3): resolving the *raw*, doubly-quoted text
@@ -214,16 +221,19 @@ fn resolve_doubled_quotes_leaves_only_one_pair_removed() {
     assert_eq!(resolved, proj().join("\"x\""));
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_forward_slash_counts_as_backslash() {
     assert_eq!(res(&proj(), "C:/Program Files"), r"C:\Program Files");
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_leading_backslash_alone_is_active_drive_root() {
     assert_eq!(resolve_cd_target(&proj(), r"\"), Ok(PathBuf::from(r"D:\")));
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_leading_backslash_with_path_is_rooted_on_active_drive() {
     assert_eq!(
@@ -232,12 +242,14 @@ fn resolve_leading_backslash_with_path_is_rooted_on_active_drive() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_drive_letter_alone_is_that_drives_root() {
     assert_eq!(resolve_cd_target(&proj(), "D:"), Ok(PathBuf::from(r"D:\")));
     assert_eq!(res(&proj(), "c:"), r"c:\");
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_drive_relative_path_anchors_at_that_drives_root() {
     // `D:x` -> `D:\x`: no per-drive current directory (Q48), unlike
@@ -252,6 +264,7 @@ fn resolve_drive_relative_path_anchors_at_that_drives_root() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_absolute_drive_path_is_used_as_is() {
     assert_eq!(
@@ -260,6 +273,7 @@ fn resolve_absolute_drive_path_is_used_as_is() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_mid_path_drive_component_does_not_reset_the_anchor() {
     // A typo/bad paste like `C:\x\D:\y` must not let the mid-path `D:`
@@ -273,6 +287,7 @@ fn resolve_mid_path_drive_component_does_not_reset_the_anchor() {
         .is_absolute());
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_mid_path_drive_component_in_a_relative_path_is_literal() {
     // `foo\C:` (relative to `current`) must stay anchored under `current`,
@@ -280,6 +295,7 @@ fn resolve_mid_path_drive_component_in_a_relative_path_is_literal() {
     assert_eq!(res(&proj(), r"foo\C:"), r"D:\Code\proj\foo\C:");
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_dotdot_past_the_root_stays_at_the_root() {
     assert_eq!(
@@ -288,6 +304,7 @@ fn resolve_dotdot_past_the_root_stays_at_the_root() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_dotdot_past_the_root_on_an_explicit_drive_path() {
     assert_eq!(
@@ -296,16 +313,19 @@ fn resolve_dotdot_past_the_root_on_an_explicit_drive_path() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_dot_component_is_a_no_op() {
     assert_eq!(res(&proj(), r".\src"), r"D:\Code\proj\src");
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_trailing_backslash_is_dropped() {
     assert_eq!(res(&proj(), r"src\"), r"D:\Code\proj\src");
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_trailing_backslash_on_a_drive_root_is_kept() {
     assert_eq!(
@@ -314,6 +334,7 @@ fn resolve_trailing_backslash_on_a_drive_root_is_kept() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_keeps_the_case_the_user_typed() {
     assert_eq!(res(&proj(), "c:"), r"c:\");
@@ -327,6 +348,7 @@ fn resolve_keeps_the_case_the_user_typed() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn resolve_full_f12_9_walkthrough() {
     let current = proj();
@@ -368,11 +390,61 @@ fn resolve_full_f12_9_walkthrough() {
 
 /// Sanity check that `resolve_cd_target`'s signature takes `&Path`, not
 /// `&PathBuf`, per DESIGN.md's `cmdline.rs` interface.
+#[cfg(windows)]
 #[test]
 fn resolve_cd_target_accepts_a_path_reference() {
     let current: &Path = &proj();
     assert_eq!(
         resolve_cd_target(current, "src"),
         Ok(PathBuf::from(r"D:\Code\proj\src"))
+    );
+}
+
+// ---- resolve_cd_target off Windows (F23.12, later pass T73) -------------
+
+#[cfg(unix)]
+#[test]
+fn resolve_cd_target_absolute_path_off_windows() {
+    assert_eq!(
+        resolve_cd_target(Path::new("/home/me"), "/tmp"),
+        Ok(PathBuf::from("/tmp"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_cd_target_dotdot_at_root_stays_at_root_off_windows() {
+    assert_eq!(
+        resolve_cd_target(Path::new("/"), ".."),
+        Ok(PathBuf::from("/"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_cd_target_relative_subfolder_off_windows() {
+    assert_eq!(
+        resolve_cd_target(Path::new("/home/me"), "a/b"),
+        Ok(PathBuf::from("/home/me/a/b"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_cd_target_quoted_name_with_a_space_off_windows() {
+    assert_eq!(
+        resolve_cd_target(Path::new("/home/me"), r#""x y""#),
+        Ok(PathBuf::from("/home/me/x y"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_cd_target_keeps_a_backslash_inside_a_name_off_windows() {
+    // F23.12: "`\` is an ordinary character" off Windows - never a
+    // separator, so it stays part of the one component it's typed in.
+    assert_eq!(
+        resolve_cd_target(Path::new("/home/me"), r"fo\o"),
+        Ok(PathBuf::from("/home/me/fo\\o"))
     );
 }

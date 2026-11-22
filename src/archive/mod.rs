@@ -82,6 +82,13 @@ pub fn format_of_name(name: &str) -> Option<ArchiveFormat> {
 /// that can trigger a refusal, never a write) - fixed anyway, for consistency
 /// and to close the hole before some future caller relies on it differently.
 pub fn archive_candidates(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
+    // F23.12 (later pass, T73): the native separator (`\` on Windows, `/`
+    // off it), not a hardcoded `\` - the same class of bug
+    // `ops::normalize_lexically`/`cmdline::resolve_cd_target` had before
+    // this pass, which would otherwise have left every joined component
+    // below glued together with a literal backslash on Unix, so no archive
+    // ever actually opened there.
+    let sep = std::path::MAIN_SEPARATOR;
     let components: Vec<_> = path.components().collect();
     let mut result = Vec::new();
     let mut root = PathBuf::new();
@@ -107,11 +114,11 @@ pub fn archive_candidates(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
         } else {
             past_root = true;
             if !extra.is_empty() {
-                extra.push('\\');
+                extra.push(sep);
             } else {
                 let r = root.to_string_lossy();
                 if has_root_dir && !r.ends_with('\\') && !r.ends_with('/') {
-                    extra.push('\\');
+                    extra.push(sep);
                 }
             }
             extra.push_str(&component.as_os_str().to_string_lossy());
@@ -1987,6 +1994,7 @@ mod tests {
         assert!(!item.files[0].name_ok);
     }
 
+    #[cfg(windows)]
     #[test]
     fn an_unsafe_file_leaf_directly_under_the_root_can_still_parse_with_a_prefix() {
         // Known, accepted exception (see `PlannedMember::rel`'s and
@@ -2708,6 +2716,7 @@ mod tests {
 
     // ---- archive_candidates --------------------------------------------
 
+    #[cfg(windows)]
     #[test]
     fn archive_candidates_nested_example() {
         let candidates = archive_candidates(Path::new(r"C:\a.zip\b.7z\c"));
@@ -2756,6 +2765,7 @@ mod tests {
     /// gives `C:\x\pack.zip`); needs the same programmer fix (track whether
     /// a real `Component::RootDir` was seen before inserting the separator
     /// right after the root).
+    #[cfg(windows)]
     #[test]
     fn archive_candidates_keeps_a_drive_relative_root_un_rooted() {
         let candidates = archive_candidates(Path::new(r"C:x\pack.zip\y"));

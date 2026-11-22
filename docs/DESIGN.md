@@ -15063,7 +15063,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
     - F3 and F4 on a share file;
     - unplugging the network while a share is shown, then Backspace.
   - Deps: T69, T70.
-- [ ] T73 (F23) (later, not in this pass; Q81): The macOS and Linux platform layer (F23.12).
+- [x] T73 (F23) (later, not in this pass; Q81): The macOS and Linux platform layer (F23.12).
   - The per-OS bodies listed in 5.9 "Platform layer": `resolve_cd_target`, `list_drives`,
     `drive_combo_label`, `default_app_dir`, `parse_folder_text`, `launch_system`,
     `is_program_file` and `is_unix_executable`.
@@ -15087,6 +15087,79 @@ pass, except the T42 UNC-error case, which T68 replaces.
     - `cd`, Backspace, the drive menu (`/`), F5, F6, F7 and F8 in local folders, F3 and F4 with
       the default and with a custom program, and Settings saved and loaded again.
   - Deps: T66, T64, T65.
+  *(Done, with two explicit, accepted gaps: no macOS hardware this pass (Q81 restated - the user
+  has only a real Linux VM), and no GUI/display on the Linux VM's SSH session, so no literal
+  interactive click-through happened even on Linux - equivalent coverage came from the real,
+  non-mocked automated suite plus two throwaway `examples/` binaries (run, then deleted, never
+  committed) that called the real launcher directly to confirm F3/F4/F21 actually spawn processes.
+  `src/cmdline.rs`, `src/fs/listing.rs`, `src/ui/panel_view.rs`, `src/settings.rs`, `src/launch.rs`,
+  `src/app.rs`, plus two real bugs found and fixed beyond T73's own named function list because
+  they blocked its own acceptance criteria (F5/F6 in local folders): `ops/mod.rs`'s
+  `normalize_lexically` and `cmdline.rs`'s `is_relative_cd_arg` were both hardcoded to Windows
+  backslash joining with no Unix body at all. Review round 1: CHANGES_REQUESTED, 3 MAJORs - (1)
+  `same_file`'s Unix stub always returned `false`, so the same-file copy backstop never fired,
+  risking silent data loss (same-path overwrite truncating the source); fixed with a real
+  `dev()`/`ino()` comparison. (2) `archive_candidates` and `TempFiles::alloc` had the identical
+  hardcoded-backslash bug, which broke archive browsing entirely off Windows and leaked temp files
+  outside the session folder - fixed with `MAIN_SEPARATOR`, which also surfaced and fixed an
+  eighth related bug in `app.rs`'s `archive_path`. (3) a throwaway script holding the test VM's
+  real credentials had been created inside the repo's `scripts/` directory (untracked, never
+  committed) - moved out to the orchestrator's scratchpad immediately. Plus 4 MINORs: Q101 (same
+  Q101/below) left unresolved and untested on Unix; `paths_equal`/`is_same_or_within` still
+  lowercasing paths on Unix, contradicting the new case-sensitive decision; `set_readonly(false)`
+  making a file world-writable on Unix instead of owner-write-only; two stale doc comments. Review
+  round 2: APPROVE, all fixed, one new non-blocking MINOR (a follow-up task for other
+  `set_readonly(false)` sites outside T73's own scope - recorded as T238 below). First tester pass
+  found 28 further failing tests beyond the reviewed diff, across `tests/copy.rs`, `tests/move.rs`,
+  `tests/listing.rs`, `tests/pack.rs`, `tests/mkdir.rs` and `tests/panel.rs` - the orchestrator
+  triaged these as in-scope (they test exactly F5/F6/F7/F8 in local folders, `cd` and Backspace,
+  T73's own manual-check list) versus `tests/app.rs`/`tests/archive.rs`/`tests/remote*.rs`'s
+  failures (unrelated features - F40, F41 - already Windows-only this pass per their own Q81
+  restriction, out of scope). Of the 28: most were genuinely Windows-only and gated (reserved
+  device names, NTFS case-insensitive-but-preserving behavior, `attrib`/`mklink` with no Unix
+  equivalent, drive-letter/UNC syntax); several were real bugs fixed outright, including a fourth
+  and fifth instance of the same hardcoded-separator mistake (`tests/panel.rs`'s own `drive_root`
+  test helper, and `ops/mkdir.rs`'s test fixtures - though `ops/mkdir.rs` itself turned out to have
+  no bug, only its tests needed `/`-spelled Unix siblings alongside the existing Windows ones,
+  preserving every security property - `..`-escape and absolute-path rejection - on both
+  platforms). Review round 3: APPROVE, one more cheap MINOR (5 more lib tests gated only because
+  of their own `take(2)` fixture, not the production code) - fixed the same way. Final,
+  independent tester pass: RESULT: PASS - traced 6 of the fixed-not-gated tests by hand against
+  their production code to confirm each was a real, previously-failing fix; re-swept the whole of
+  `src/` for a sixth instance of the hardcoded-separator bug and found one more, cosmetic-only,
+  instance (`archive/extract.rs`'s `shown_path`, display-text only, never used for real file I/O -
+  recorded as T239 below rather than blocking on it, since F40 itself is out of T73's scope); found
+  and closed one real test-coverage gap itself (no test exercised `component_key`'s
+  case-sensitivity split for the actual "copy as a case-differing name" scenario it protects -
+  added two `#[cfg(not(windows))]` tests, independently reconfirmed passing on the Linux VM by the
+  orchestrator). `cargo build`/`cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all
+  clean on both Windows and the Linux VM throughout every round (the Linux VM's pre-existing,
+  intermittent `--lib` parallel-execution flake - a different unrelated test fails at random under
+  full parallelism, always passes alone or with `--test-threads=1` - was repeatedly reconfirmed as
+  unrelated to this diff, not something `#[cfg]` gating could fix). Two optional, deferred
+  test-coverage ideas noted but not pursued: Unix `symlink`-based siblings for the junction tests
+  in `tests/listing.rs`/`tests/pack.rs`, and a `chmod 000`-based Unix sibling for the
+  `DenyReadGuard` read-error tests in `tests/copy.rs`/`tests/move.rs` (self-skipping under root).)*
+- [ ] T238 (follow-up to T73, no F-number): `set_readonly(false)` makes a file world-writable on
+  Unix instead of owner-write-only, the same bug T73's review found and fixed in `ops/copy.rs`'s
+  overwrite-prep path (fixed there with a shared `allow_write` helper: `#[cfg(windows)]` unchanged,
+  `#[cfg(unix)]` sets only the owner write bit, `0o200`). The same call is still present,
+  unfixed, in: `src/archive/extract.rs:94`, `src/ops/delete.rs:153`, `src/ops/mv.rs:751`, and
+  `src/remote/transfer.rs:709` - all now reachable on Linux since T73 landed. Move `ops::copy`'s
+  `allow_write` helper to a shared location (e.g. `pub(crate)` in `ops/mod.rs`) and use it at
+  these four sites too.
+  Deps: T73.
+- [ ] T239 (follow-up to T73, no F-number, cosmetic only): `archive/extract.rs`'s `shown_path`
+  hardcodes `format!("{}\\{}", source.display(), rel.display())` with no `#[cfg(windows)]` guard,
+  the same bug class T73 found and fixed five times elsewhere (`resolve_cd_target`,
+  `normalize_lexically`, `archive_candidates`, `TempFiles::alloc`, `app.rs`'s `archive_path`, and
+  two test-helper `drive_root` functions). Unlike those, this one is display-text only - confirmed
+  never used for real file I/O, just error/progress messages for F3/F5 inside an archive panel -
+  so it is not a correctness or data-loss bug, only a cosmetic inconsistency (a Linux/macOS
+  message would show a Windows-style path). Left unfixed because F40 (archive browsing) is itself
+  out of T73's scope and not built/tested off Windows this pass. Fix with `MAIN_SEPARATOR`, the
+  same way `archive_path` was fixed, whenever F40 itself is picked up for macOS/Linux.
+  Deps: T73.
 - [ ] T74 (F23) (later, not in this pass; Q81): The macOS backend.
   - `net/macos.rs`: `smbfs_url`, `parse_mount_output`, `classify_smbfs_error` and the
     `#[cfg(target_os = "macos")]` `SystemNetBackend` (5.9 "Backends", macOS).
@@ -21389,9 +21462,16 @@ and the code, not a choice (like Q69 and Q80).
     dropped, and compared case-insensitively. So `\\srv\share\` and `\\SRV\share` are the same,
     and so are `d:\x\` and `D:\X`;
   - duplicates written into the file by hand are kept;
-  - `same_folder` is Windows-style. The later macOS and Linux pass (Q81, T73) has to decide
-    whether bookmarks compare case-sensitively there.
-  *Alternatives:* allow duplicates; compare case-sensitively; normalise the list on load.
+  - `same_folder` is Windows-style. **Resolved by T73:** off Windows, `same_folder` drops one
+    trailing `/` and then compares case-**sensitively** (ext4 and most other Unix filesystems are
+    case-sensitive by default, unlike NTFS; this one rule is shared between macOS and Linux rather
+    than split further). So `/srv/share/` and `/srv/share` are the same bookmark, but `/srv/Share`
+    is a different one. This does mean a case-insensitive filesystem (the common case on macOS,
+    APFS by default) can end up with two bookmarks, `/Users/Me` and `/Users/me`, that the OS
+    itself treats as one folder - accepted as a known edge case rather than detecting the
+    filesystem's own case sensitivity at runtime, which `same_folder` has no cheap way to do.
+  *Alternatives:* allow duplicates; compare case-sensitively; normalise the list on load; detect
+  each filesystem's real case sensitivity at runtime instead of assuming by OS.
 - **Q102 - Display text and labels.** SPEC does not mention labels. *Assumption:* the path only.
   A long path is elided at the front, with the full path as a tooltip. A label is not cheap: it
   needs a text field inside the popup (with its own focus and key routing, which the popup's

@@ -34,7 +34,9 @@
 //! exactly, and `egui` never stretches or shrinks it itself
 //! (`TextureOptions::LINEAR` in `ui::icons` still applies, but to a 1:1 draw).
 
-use super::{IconImage, IconKey, IconProvider};
+use super::IconKey;
+#[cfg(windows)]
+use super::{IconImage, IconProvider};
 
 /// A directory, for the made-up name `SHGetFileInfoW` is asked about
 /// (`shell_query`'s `Folder`/`Parent` case, T85).

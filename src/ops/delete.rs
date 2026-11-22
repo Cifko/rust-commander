@@ -263,7 +263,7 @@ fn execute_delete(ctx: &JobContext, sources: &[PathBuf], trasher: &dyn Trasher) 
 // `JobContext`. `PermanentDelete::trash`, below, needs no `JobContext` and
 // is unit-tested directly.
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod permanent_delete_tests {
     use super::*;
     use std::process::Command;
@@ -283,6 +283,7 @@ mod permanent_delete_tests {
     /// followed." A junction needs no admin rights, unlike a symlink, so
     /// `mklink /J` is used here - the same pattern as `tests/listing.rs`'s
     /// and `ops::scan`'s T2/T13 junction tests.
+    #[cfg(windows)]
     #[test]
     fn permanently_deleting_a_directory_junction_removes_only_the_link() {
         let dir = tempfile::tempdir().expect("tempdir");

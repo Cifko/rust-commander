@@ -523,13 +523,7 @@ pub fn copy_file_chunked(
             if let Ok(existing) = fs::metadata(dst) {
                 let mut perms = existing.permissions();
                 if perms.readonly() {
-                    // clippy::permissions_set_readonly_false warns that this
-                    // makes a file world-writable on Unix - inapplicable here,
-                    // this crate is Windows-only (DESIGN.md: "It works on local
-                    // drives only", Win32-specific throughout), where the
-                    // read-only bit has no such side effect.
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
+                    allow_write(&mut perms);
                     let _ = fs::set_permissions(dst, perms);
                 }
             }
@@ -621,6 +615,26 @@ fn cleanup_and_wrap_error(dst: &Path, source: io::Error) -> CopyError {
     }
 }
 
+/// Clears the read-only bit so an overwrite (Q5: "the Overwrite choice
+/// clears read-only first") or a test's own cleanup can proceed. On Windows
+/// this is exactly `Permissions::set_readonly(false)` - the read-only
+/// *attribute*, with no other side effect. On Unix, `set_readonly(false)` is
+/// documented to instead OR in *every* write bit (owner, group, other,
+/// `0o222`), which would make the file world-writable - not what "clear
+/// read-only" means here - so this only adds the owner's own write bit
+/// (`0o200`) instead, leaving every other permission bit exactly as it was.
+#[cfg(windows)]
+fn allow_write(perms: &mut fs::Permissions) {
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+}
+
+#[cfg(unix)]
+fn allow_write(perms: &mut fs::Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(perms.mode() | 0o200);
+}
+
 /// True if `dst` (which must already exist) is the exact same file as the
 /// one open as `src_file`, per the open handles' volume serial number + file
 /// index (`GetFileInformationByHandle`) - a real-filesystem identity check
@@ -656,7 +670,27 @@ fn same_file(src_file: &File, dst: &Path) -> bool {
     same_identity(&src_info, &dst_info)
 }
 
-#[cfg(not(windows))]
+/// The Unix twin of the Windows body above (Q94, 5.9 "Copy engine"): the
+/// same real-filesystem identity check, using `stat`'s device + inode number
+/// (`std::os::unix::fs::MetadataExt::dev`/`ino`) instead of a volume serial
+/// number + file index - Unix's own stable, unique-per-file identity, no
+/// `unsafe` or FFI needed. Same "never a false positive" rule as the Windows
+/// body: any metadata failure (`dst` gone, a permissions error, ...) returns
+/// `false` rather than blocking an otherwise-legitimate copy.
+#[cfg(unix)]
+fn same_file(src_file: &File, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(src_meta) = src_file.metadata() else {
+        return false;
+    };
+    let Ok(dst_meta) = fs::metadata(dst) else {
+        return false;
+    };
+    src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino()
+}
+
+#[cfg(not(any(windows, unix)))]
 fn same_file(_src_file: &File, _dst: &Path) -> bool {
     false
 }
@@ -924,11 +958,11 @@ mod tests {
         assert!(dst_meta.permissions().readonly(), "read-only must be kept");
 
         // Cleanup: the source is read-only, which would otherwise make the
-        // TempDir's own Drop cleanup fail. Windows-only crate; see the
-        // similar `#[allow]` above for why this lint doesn't apply here.
+        // TempDir's own Drop cleanup fail. Same `allow_write` helper
+        // production code uses, so this never makes the file world-writable
+        // on Unix either.
         let mut perms = fs::metadata(&src).expect("metadata").permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
+        allow_write(&mut perms);
         fs::set_permissions(&src, perms).expect("clear readonly for cleanup");
     }
 

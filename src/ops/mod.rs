@@ -300,8 +300,9 @@ fn reject_drive_relative(trimmed: &str) -> Option<OpError> {
 /// absolute path, never from an archive member name), so only that part is
 /// still built via `push`; every component after it - whether an ordinary
 /// `Normal` name, or a `..`/leading-`..` kept literally per the folding rule
-/// below - is appended as plain text (`segments`, joined with `\` and wrapped
-/// in `PathBuf::from` at the end, never reparsed as a path).
+/// below - is appended as plain text (`segments`, joined with the native
+/// separator - `\` on Windows, `/` off it, F23.12 later pass T73 - and
+/// wrapped in `PathBuf::from` at the end, never reparsed as a path).
 pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
     let mut root = PathBuf::new();
     let mut has_root = false;
@@ -353,11 +354,18 @@ pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
     if segments.is_empty() {
         return root;
     }
+    // F23.12 (later pass, T73): joined with the native separator (`\` on
+    // Windows, `/` off it - the only two `MAIN_SEPARATOR` is ever defined
+    // for), not a hardcoded `\`, so a target text resolved off Windows
+    // doesn't end up with literal backslashes inside what should be separate
+    // path components (the same class of bug `cmdline::resolve_cd_target`
+    // had before this pass).
+    let sep = std::path::MAIN_SEPARATOR;
     let mut text = root.to_string_lossy().into_owned();
     if has_root_dir && !text.ends_with('\\') && !text.ends_with('/') {
-        text.push('\\');
+        text.push(sep);
     }
-    text.push_str(&segments.join("\\"));
+    text.push_str(&segments.join(&sep.to_string()));
     PathBuf::from(text)
 }
 
@@ -548,14 +556,28 @@ fn canonicalize_destination(dest: &Destination, src: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Lower-cased path components, for case-insensitive Windows path
-/// comparison without touching the file system.
+/// Path components normalized for same-path comparison, without touching
+/// the file system: lower-cased on Windows (NTFS is case-insensitive) via
+/// [`component_key`], or kept exactly as typed off it.
 fn normalize_components(path: &Path) -> Vec<String> {
     path.components().map(component_key).collect()
 }
 
+/// Q101 (F23.12, later pass T73): the same case-sensitivity split as
+/// `settings::same_folder` - Windows folds case (NTFS is case-insensitive),
+/// off Windows the comparison is case-sensitive (most Unix filesystems are),
+/// so this one rule is shared between macOS and Linux rather than split
+/// further. Without this split, `validate`'s "onto/into itself" check
+/// (below) would wrongly refuse copying `a.txt` onto a same-folder `A.txt`
+/// on a case-sensitive filesystem, treating two different files as one.
+#[cfg(windows)]
 fn component_key(component: Component<'_>) -> String {
     component.as_os_str().to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn component_key(component: Component<'_>) -> String {
+    component.as_os_str().to_string_lossy().into_owned()
 }
 
 /// True if `path` and `ancestor` are the same path, or `path` is anywhere
@@ -644,6 +666,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn nonexistent_target_whose_parent_is_also_missing_is_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -715,6 +738,50 @@ mod tests {
         let dest = Destination::IntoDir(base.to_path_buf());
         let err = validate(OpKind::Move, &[a], &dest).expect_err("must fail");
         assert_eq!(err.to_string(), "Cannot move a file onto itself");
+    }
+
+    /// Q101 (F23.12, later pass T73): on Windows, `copy_onto_itself_is_
+    /// rejected_with_copy_wording` above would also reject this input, since
+    /// `component_key` lower-cases there - but off Windows (ext4 and most
+    /// other Unix filesystems are case-sensitive by default), `A.TXT` and
+    /// `a.txt` are two different names, so copying `a.txt` "as" `A.TXT` in
+    /// the same directory must succeed, not be rejected as "onto itself".
+    /// This pins down that `component_key`'s `#[cfg(not(windows))]` body
+    /// (which keeps case exactly as typed) is genuinely wired into
+    /// `validate`'s own comparison, not just present but unused - the
+    /// regression this would have caught is the MINOR T73's review round 1
+    /// found and fixed: `paths_equal`/`is_same_or_within` still lower-casing
+    /// on Unix despite the new case-sensitive decision.
+    #[cfg(not(windows))]
+    #[test]
+    fn copy_as_a_case_differing_name_in_the_same_folder_is_not_onto_itself_off_windows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        let a = base.join("a.txt");
+        touch(&a);
+
+        let dest = Destination::As(base.join("A.TXT"));
+        validate(OpKind::Copy, &[a], &dest).expect(
+            "a.txt and A.TXT are different files on a case-sensitive filesystem, not the same path",
+        );
+    }
+
+    /// The exact-case counterpart of the test above: `a.txt` "as" `a.txt` in
+    /// the same directory (no case difference at all) must still be
+    /// rejected as "onto itself" off Windows, same as it always was - the
+    /// case-sensitivity split only changes behaviour when the case actually
+    /// differs.
+    #[cfg(not(windows))]
+    #[test]
+    fn copy_as_the_exact_same_name_in_the_same_folder_is_still_onto_itself_off_windows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        let a = base.join("a.txt");
+        touch(&a);
+
+        let dest = Destination::As(base.join("a.txt"));
+        let err = validate(OpKind::Copy, &[a], &dest).expect_err("must fail");
+        assert_eq!(err.to_string(), "Cannot copy a file onto itself");
     }
 
     #[test]
@@ -803,6 +870,7 @@ mod tests {
 
     // ---- `..` normalization (T13 review finding 1) ------------------------
 
+    #[cfg(windows)]
     #[test]
     fn dotdot_target_resolving_to_source_directory_is_rejected_as_file_onto_itself() {
         // Reproduces the data-loss scenario from the T13 review: in panel
@@ -832,6 +900,7 @@ mod tests {
         assert_eq!(err.to_string(), "Cannot copy a file onto itself");
     }
 
+    #[cfg(windows)]
     #[test]
     fn dotdot_target_into_own_subdirectory_is_rejected_as_dir_into_itself() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -852,6 +921,7 @@ mod tests {
 
     // ---- resolve_destination edge cases (T13 review findings 4, 5) --------
 
+    #[cfg(windows)]
     #[test]
     fn target_whose_parent_is_an_existing_file_resolves_to_parent_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -880,6 +950,7 @@ mod tests {
         assert!(matches!(err, OpError::TargetDirMissing));
     }
 
+    #[cfg(windows)]
     #[test]
     fn drive_relative_target_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -898,6 +969,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn verbatim_and_unc_prefixed_targets_are_not_rejected_as_drive_relative() {
         // T13 review round 3, finding 3: only a plain `Prefix::Disk` (e.g.
@@ -945,6 +1017,7 @@ mod tests {
     // combinations of those that would otherwise let a copy/move land back
     // on (or inside) its own source undetected.
 
+    #[cfg(windows)]
     #[test]
     fn trailing_dot_file_target_matching_source_is_rejected_as_onto_itself() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -961,6 +1034,7 @@ mod tests {
         assert_eq!(err.to_string(), "Cannot copy a file onto itself");
     }
 
+    #[cfg(windows)]
     #[test]
     fn trailing_dot_or_space_directory_target_matching_source_is_rejected_as_onto_itself() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -981,6 +1055,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn extended_length_prefixed_target_matching_plain_path_source_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -994,6 +1069,7 @@ mod tests {
         assert_eq!(err.to_string(), "Cannot copy a file onto itself");
     }
 
+    #[cfg(windows)]
     #[test]
     fn trailing_dot_directory_target_landing_source_inside_itself_is_rejected_as_into_itself() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1106,6 +1182,7 @@ mod tests {
     /// If the third check were removed from `validate`, this call would
     /// return `Ok(())` instead of failing (going on to have T14 copy `real`'s
     /// own contents into itself through the junction).
+    #[cfg(windows)]
     #[test]
     fn directory_junction_source_landing_on_its_own_real_target_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1167,6 +1244,7 @@ mod tests {
     /// just any `Component::Prefix`) before inserting that separator, per
     /// the reviewer's suggested fix in `normalize_lexically`'s own doc
     /// comment.
+    #[cfg(windows)]
     #[test]
     fn normalize_lexically_keeps_a_drive_relative_root_un_rooted() {
         let normalized = normalize_lexically(Path::new(r"C:x\..\y"));

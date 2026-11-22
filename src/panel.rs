@@ -596,6 +596,7 @@ mod tests {
     /// alone used to fall back to an empty name for - `RemotePath::
     /// child("")` on a non-root parent resolves to the parent folder
     /// *itself*, silently making it a transfer/delete target.
+    #[cfg(windows)]
     #[test]
     fn target_names_gives_back_the_cursor_entrys_exact_name_with_a_backslash_or_trailing_dotdot() {
         let (_dir, mut panel) = open_empty();

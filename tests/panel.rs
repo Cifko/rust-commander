@@ -12,9 +12,17 @@ use commander::format::{format_status, PanelSummary};
 use commander::fs::EntryKind;
 use commander::panel::PanelState;
 
-/// The root of whichever drive `path` lives on, e.g. `C:\`.
+/// The root of whichever drive `path` lives on, e.g. `C:\` - or, off
+/// Windows, the one filesystem root, `/` (F23.12, later pass T73).
+/// `Path::ancestors` walks from `path` up to its root inclusive, so the last
+/// ancestor is always the real root on every OS - the same approach
+/// `PanelState::go_root`'s own `root_target` uses, and the one
+/// `plan_up_and_plan_root_are_none_at_a_drive_root` below already used
+/// directly (rather than this helper's old, Windows-only `take(2)` of the
+/// first two path components, which only happened to work there because a
+/// Windows root is always exactly `Prefix` + `RootDir`).
 fn drive_root(path: &std::path::Path) -> PathBuf {
-    path.components().take(2).collect()
+    path.ancestors().last().expect("a root").to_path_buf()
 }
 
 /// The first-level directory on `path`'s drive that `path` descends from,
@@ -204,7 +212,15 @@ fn go_up_at_drive_root_is_a_noop() {
 /// `go_up` still lands the cursor on the directory just left when the
 /// panel's path has different case than the on-disk name (Windows
 /// filesystems are case-insensitive but case-preserving, so `root.join`
-/// with the "wrong" case still resolves).
+/// with the "wrong" case still resolves). Windows-only: this is a genuine
+/// NTFS filesystem feature with no Unix equivalent - on ext4 and most other
+/// Unix filesystems (case-sensitive by default, Q101), `root.join("SUB")`
+/// simply does not exist when only `sub` does, so `PanelState::open` itself
+/// would fail outright before `go_up` is ever reached. The part of this that
+/// *is* cross-platform - landing on the directory just left by name,
+/// regardless of case - is `focus_name_ignore_case`, already covered on
+/// every OS by the exact-case `go_up` tests elsewhere in this file.
+#[cfg(windows)]
 #[test]
 fn go_up_places_cursor_correctly_with_mismatched_case() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -282,16 +282,19 @@ fn round_trip_via_toml_string_functions() {
 /// is (today) only a safeguard against a future test doing so without
 /// noticing the shared, mutable, process-global state; it costs nothing
 /// since there is no contention.
+#[cfg(windows)]
 static APPDATA_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// Restores the `APPDATA` environment variable to whatever it was before a
 /// test that holds this guard changed it, including when that test panics
 /// (e.g. from a failed `assert_eq!`), so a panic in one run can never leak a
 /// test-chosen `APPDATA` value into later test runs that share this process.
+#[cfg(windows)]
 struct AppDataEnvGuard {
     original: Option<std::ffi::OsString>,
 }
 
+#[cfg(windows)]
 impl AppDataEnvGuard {
     fn capture() -> Self {
         Self {
@@ -300,6 +303,7 @@ impl AppDataEnvGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for AppDataEnvGuard {
     fn drop(&mut self) {
         match &self.original {
@@ -316,6 +320,7 @@ impl Drop for AppDataEnvGuard {
 /// `SettingsLocation::in_app_dir`/`file` end to end (not just each in
 /// isolation): the composed location's `file()` is `<APPDATA>\Commander\
 /// settings.toml`.
+#[cfg(windows)]
 #[test]
 fn default_app_dir_reflects_appdata_env_var_at_call_time() {
     let _lock = APPDATA_ENV_LOCK
@@ -343,6 +348,132 @@ fn default_app_dir_reflects_appdata_env_var_at_call_time() {
     );
 }
 
+// ---- F6.9/F23.12 (later pass, T73): default_app_dir / parse_folder_text
+// off Windows - same env-var-lock-and-restore pattern as `APPDATA_ENV_LOCK`/
+// `AppDataEnvGuard` above, for `HOME`/`XDG_CONFIG_HOME` instead.
+
+#[cfg(unix)]
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+struct EnvVarGuard {
+    name: &'static str,
+    original: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl EnvVarGuard {
+    fn capture(name: &'static str) -> Self {
+        Self {
+            name,
+            original: std::env::var_os(name),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.original {
+            Some(value) => std::env::set_var(self.name, value),
+            None => std::env::remove_var(self.name),
+        }
+    }
+}
+
+/// F23.12: on Linux, `default_app_dir` is `$XDG_CONFIG_HOME/commander` when
+/// that variable is set (and non-empty).
+#[cfg(target_os = "linux")]
+#[test]
+fn default_app_dir_uses_xdg_config_home_when_set() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore_xdg = EnvVarGuard::capture("XDG_CONFIG_HOME");
+    let _restore_home = EnvVarGuard::capture("HOME");
+
+    std::env::set_var("XDG_CONFIG_HOME", "/home/test/.config");
+    std::env::set_var("HOME", "/home/test");
+    assert_eq!(
+        default_app_dir(),
+        Some(PathBuf::from("/home/test/.config/commander"))
+    );
+}
+
+/// F23.12: on Linux, `default_app_dir` falls back to `~/.config/commander`
+/// when `XDG_CONFIG_HOME` is not set (or empty).
+#[cfg(target_os = "linux")]
+#[test]
+fn default_app_dir_falls_back_to_dot_config_when_xdg_config_home_is_unset() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore_xdg = EnvVarGuard::capture("XDG_CONFIG_HOME");
+    let _restore_home = EnvVarGuard::capture("HOME");
+
+    std::env::remove_var("XDG_CONFIG_HOME");
+    std::env::set_var("HOME", "/home/test");
+    assert_eq!(
+        default_app_dir(),
+        Some(PathBuf::from("/home/test/.config/commander"))
+    );
+
+    std::env::set_var("XDG_CONFIG_HOME", "");
+    assert_eq!(
+        default_app_dir(),
+        Some(PathBuf::from("/home/test/.config/commander")),
+        "an empty XDG_CONFIG_HOME must be treated the same as unset"
+    );
+}
+
+/// F23.12: on macOS, `default_app_dir` is
+/// `~/Library/Application Support/Commander`. This pass has no Mac to run
+/// it on (the task report records that as an accepted gap); it is written
+/// now so a later macOS pass starts from a real check, not a blind spot.
+#[cfg(target_os = "macos")]
+#[test]
+fn default_app_dir_uses_library_application_support_on_macos() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore_home = EnvVarGuard::capture("HOME");
+
+    std::env::set_var("HOME", "/Users/test");
+    assert_eq!(
+        default_app_dir(),
+        Some(PathBuf::from(
+            "/Users/test/Library/Application Support/Commander"
+        ))
+    );
+}
+
+/// F23.12: off Windows, `parse_folder_text` accepts any absolute path (no
+/// drive-letter concept), and an empty/whitespace-only text still means the
+/// app folder.
+#[cfg(unix)]
+#[test]
+fn parse_folder_text_off_windows_accepts_any_absolute_path() {
+    let app_dir = PathBuf::from("/home/me/.config/commander");
+    assert_eq!(parse_folder_text("", &app_dir), Ok(app_dir.clone()));
+    assert_eq!(parse_folder_text("   ", &app_dir), Ok(app_dir.clone()));
+    assert_eq!(
+        parse_folder_text("/home/me/settings", &app_dir),
+        Ok(PathBuf::from("/home/me/settings"))
+    );
+}
+
+/// F23.12: off Windows, a relative folder text is rejected with the F23.12
+/// message (no drive letter in the example, unlike the Windows wording).
+#[cfg(unix)]
+#[test]
+fn parse_folder_text_off_windows_rejects_a_relative_path_with_the_f23_12_message() {
+    let app_dir = PathBuf::from("/home/me/.config/commander");
+    assert_eq!(
+        parse_folder_text("relative/path", &app_dir),
+        Err("Settings folder must be an absolute path, such as /home/me/settings".to_string())
+    );
+}
+
 // ---- T31 (F6.12-F6.16, Q22): the movable settings file -------------------
 
 // ---- same_folder / parse_folder_text (F6.14, F6.15 step 1) --------------
@@ -350,6 +481,7 @@ fn default_app_dir_reflects_appdata_env_var_at_call_time() {
 /// F6.14's own example: `D:\Cfg\` and `d:\cfg` are the same folder (equal
 /// after trimming, dropping one trailing `\`, and comparing
 /// case-insensitively).
+#[cfg(windows)]
 #[test]
 fn same_folder_f6_14_example_matches_despite_case_and_trailing_slash() {
     assert!(same_folder(Path::new(r"D:\Cfg\"), Path::new(r"d:\cfg"),));
@@ -378,6 +510,7 @@ fn parse_folder_text_empty_or_whitespace_means_app_dir() {
 /// F6.15 step 1's own example: an absolute path with a drive letter (like
 /// `D:\Settings`) parses successfully - trimmed, and even with a trailing
 /// backslash.
+#[cfg(windows)]
 #[test]
 fn parse_folder_text_absolute_drive_path_is_ok() {
     let app_dir = PathBuf::from(r"C:\Users\me\AppData\Roaming\Commander");
@@ -395,6 +528,7 @@ fn parse_folder_text_absolute_drive_path_is_ok() {
 /// no drive), `D:cfg` (drive-relative, not absolute) and `\\server\share\cfg`
 /// (a UNC path, no drive letter) are all rejected with the exact F6.15 step 1
 /// wording.
+#[cfg(windows)]
 #[test]
 fn parse_folder_text_rejects_every_f6_15_step_1_counter_example() {
     let app_dir = PathBuf::from(r"C:\Users\me\AppData\Roaming\Commander");
@@ -420,6 +554,7 @@ fn read_location_file_missing_is_default() {
 
 /// A valid location file (a `folder` that passes the F6.15 step 1 check) is
 /// `Custom(folder)`.
+#[cfg(windows)]
 #[test]
 fn read_location_file_valid_is_custom() {
     let app_dir = tempfile::tempdir().expect("tempdir");
@@ -617,6 +752,7 @@ fn move_settings_rolls_back_the_new_file_when_the_location_file_cannot_be_writte
 /// folder beforehand, `move_settings` must not end up deleting the very file
 /// step 3 just wrote: `Ok` must come back with the new file still on disk,
 /// holding the settings that were passed in.
+#[cfg(windows)]
 #[test]
 fn move_settings_trailing_backslash_alias_of_the_same_empty_folder_does_not_delete_the_new_file() {
     let a = tempfile::tempdir().expect("tempdir");
@@ -709,6 +845,7 @@ fn move_settings_dot_alias_of_an_existing_folder_is_refused_without_touching_the
 /// path with its case flipped, which NTFS treats as the same directory.
 /// `move_settings` must still end up with exactly one settings file, holding
 /// the new settings.
+#[cfg(windows)]
 #[test]
 fn move_settings_case_flip_alias_of_the_same_empty_folder_does_not_delete_the_new_file() {
     let a = tempfile::tempdir().expect("tempdir");

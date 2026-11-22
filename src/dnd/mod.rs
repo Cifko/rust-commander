@@ -527,6 +527,7 @@ mod tests {
 
     // ---- plan_drop (F39.3-F39.5) ------------------------------------------
 
+    #[cfg(windows)]
     #[test]
     fn one_dropped_file_gives_the_single_item_wording_and_no_file_name_in_the_field() {
         let folder = PathBuf::from(r"D:\b");
@@ -586,6 +587,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn every_source_already_in_the_target_folder_is_ignored() {
         let folder = PathBuf::from(r"D:\a");
@@ -652,6 +654,7 @@ mod tests {
     /// through it rather than a bytewise comparison, so a dropped path whose
     /// parent differs from the target only by case is still "already here"
     /// and gets `Ignore`.
+    #[cfg(windows)]
     #[test]
     fn source_parent_that_differs_only_by_case_is_still_the_same_folder() {
         let folder = PathBuf::from(r"D:\a");

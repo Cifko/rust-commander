@@ -1939,16 +1939,27 @@ pub(crate) fn relative_parts(path: &Path, base: &Path) -> Vec<String> {
 /// `file` joined with `inner`'s parts (5.20 "navigate"/F40.6), built as text
 /// rather than through `Path::join` - the same way `UncPath::display` builds
 /// a share path, so the archive's own root (`inner` empty) carries a
-/// trailing `\` baked directly into the real `PathBuf`, exactly the
-/// mechanism a share root's trailing `\` already comes from (`Mount::
+/// trailing separator baked directly into the real `PathBuf`, exactly the
+/// mechanism a share root's trailing separator already comes from (`Mount::
 /// local_root`/`ShareName::root_text`), not a display-time add-on -
 /// `AppState::display_path` needs no extra logic for F40.6 because of this.
+/// The separator itself is `\` when `file` is a UNC path (F23.6: a share
+/// always displays with `\`, on every OS) and the native separator
+/// otherwise (`\` on Windows, `/` off it, F23.12 later pass T73) - the same
+/// class of hardcoded-`\` bug `ops::normalize_lexically`/`archive_candidates`/
+/// `cmdline::resolve_cd_target` had before this pass.
 pub(crate) fn archive_path(file: &Path, inner: &[String]) -> PathBuf {
-    let mut text = file.to_string_lossy().into_owned();
-    if !text.ends_with('\\') {
-        text.push('\\');
+    let file_text = file.to_string_lossy();
+    let sep = if looks_like_unc(&file_text) {
+        '\\'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
+    let mut text = file_text.into_owned();
+    if !text.ends_with(sep) {
+        text.push(sep);
     }
-    text.push_str(&inner.join(r"\"));
+    text.push_str(&inner.join(&sep.to_string()));
     PathBuf::from(text)
 }
 
@@ -3270,7 +3281,8 @@ impl AppState {
         let pathext = std::env::var("PATHEXT").ok();
         if key == OpenKey::Edit
             && launch::program_text(&setting).is_none()
-            && launch::is_program_file(&name, pathext.as_deref())
+            && (launch::is_program_file(&name, pathext.as_deref())
+                || is_extensionless_unix_executable(&path, &name))
         {
             self.show_error(format!(
                 "\"{name}\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
@@ -8688,6 +8700,26 @@ enum OpenKey {
     Edit,
 }
 
+/// F22.3/F23.12 (later pass T73): off Windows, a file with no extension at
+/// all is still a "program" `open_cursor_file` must not hand to F4 if its
+/// execute permission bit is set - `launch::is_program_file` alone never
+/// catches this, since it only ever looks at an extension. Always `false` on
+/// Windows, which has no such bit and where `name`'s extension (or lack of
+/// one) is already fully covered by `is_program_file`.
+#[cfg(unix)]
+fn is_extensionless_unix_executable(path: &Path, name: &str) -> bool {
+    Path::new(name).extension().is_none()
+        && path
+            .metadata()
+            .map(|metadata| launch::is_unix_executable(&metadata))
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_extensionless_unix_executable(_path: &Path, _name: &str) -> bool {
+    false
+}
+
 /// Whether `cmd` is one of the `Command::QuickSearch*` variants - `dispatch`'s
 /// own DESIGN.md section 5.2 dispatch-order rule (F8.11): every other command
 /// closes an open search first. A free function (rather than an inline
@@ -8956,9 +8988,10 @@ fn display_file_name(source: &Path) -> Option<String> {
 /// The separator appended is `\` when `other_display` is itself a UNC
 /// display path, `/` when it is a remote URL display path (F41.9's own
 /// worked example, `sftp://bob@srv/home/bob/docs/b.txt` - T200), and
-/// `std::path::MAIN_SEPARATOR` otherwise (F23.12: on this Windows-only pass
-/// the two are the same character, but the later macOS/Linux pass's local
-/// separator is `/` while a share still displays with `\`).
+/// `std::path::MAIN_SEPARATOR` otherwise (F23.12, T73: on Windows that is
+/// `\`, the same character the UNC case above already uses; off Windows it
+/// is `/`, so a local source still prefills with `/` even while a share -
+/// still Windows-only, F23.12's "later pass" note - would display with `\`).
 fn transfer_prefill(
     other_display: &str,
     sources: &[PathBuf],
@@ -9383,6 +9416,7 @@ mod tests {
     /// same display-text concern `confirm_delete_message`/
     /// `confirm_permanent_delete_message`/`transfer_prompt`/
     /// `transfer_prefill` all rely on this for.
+    #[cfg(windows)]
     #[test]
     fn display_file_name_examples() {
         assert_eq!(
@@ -11033,7 +11067,12 @@ replaced by its administrator."
     #[test]
     fn has_parent_row_is_still_false_at_an_unmounted_drive_root() {
         let (left_dir, _right_dir, state) = two_panel_state();
-        let root: PathBuf = left_dir.path().components().take(2).collect();
+        let root: PathBuf = left_dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("a root")
+            .to_path_buf();
         assert_eq!(
             root.parent(),
             None,
@@ -13015,6 +13054,7 @@ replaced by its administrator."
     /// Review round 1 (MINOR 5): also drives the launch itself, and checks
     /// it actually runs on `file` - the real temporary extracted copy - not
     /// `shown`, which only names and judges the session.
+    #[cfg(windows)]
     #[test]
     fn f42_2_judges_an_archive_member_by_its_own_shown_name() {
         let (left_dir, _right_dir, mut state) = two_panel_state();

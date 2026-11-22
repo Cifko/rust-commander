@@ -28,6 +28,12 @@ fn simple_name_creates_one_directory_and_returns_it() {
 /// F2.5: a name with backslash separators, none of whose components exist
 /// yet, creates every missing intermediate directory and returns the first
 /// path component (`parent/a`), matching "the cursor goes to `[a]`".
+/// Windows-only: off Windows `\` is an ordinary character, not a separator
+/// (F23.12), so this exact input would create one directory literally named
+/// `a\b\c` instead - the forward-slash sibling test right below already
+/// covers the same "nested name, first component returned" behaviour on
+/// every OS.
+#[cfg(windows)]
 #[test]
 fn nested_backslash_name_creates_all_components_and_returns_the_first() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -65,7 +71,11 @@ fn nested_name_with_existing_first_component_still_returns_first_component() {
     let parent = dir.path();
     fs::create_dir(parent.join("a")).expect("pre-create a");
 
-    let created = create_directory(parent, "a\\b\\c").expect("create_directory");
+    // Forward slash, not backslash: this scenario is about the "first
+    // component already exists" edge case, not about which separator
+    // spelling works, and `/` (unlike `\`, F23.12) is a separator on every
+    // OS this builds for.
+    let created = create_directory(parent, "a/b/c").expect("create_directory");
 
     assert_eq!(created, parent.join("a"));
     assert!(parent.join("a").join("b").is_dir());
@@ -122,13 +132,22 @@ fn already_existing_nested_target_creates_nothing() {
     let parent = dir.path();
     fs::create_dir_all(parent.join("a").join("b").join("c")).expect("pre-create nested");
 
-    let err = create_directory(parent, "a\\b\\c").expect_err("must fail");
-    assert!(matches!(err, OpError::AlreadyExists { name } if name == "a\\b\\c"));
+    // Forward slash, not backslash (F23.12): same reasoning as the sibling
+    // "first component already exists" test above.
+    let err = create_directory(parent, "a/b/c").expect_err("must fail");
+    assert!(matches!(err, OpError::AlreadyExists { name } if name == "a/b/c"));
 }
 
 /// F2.6: other OS errors (here: a directory name containing a character
 /// Windows rejects) surface as an `Io` error using the OS error text, and
-/// nothing is created.
+/// nothing is created. Windows-only: `?` is one of Windows' reserved
+/// filename characters (`< > : " / \ | ? *`), but an entirely ordinary one
+/// on Unix filesystems - `a?b` there is just a valid directory name, so
+/// `create_directory` would succeed, not fail, and there's no comparably
+/// "OS rejects this character outright" case to substitute off Windows
+/// (Unix filename rules only exclude `/` and the null byte, both already
+/// covered by the separator/empty-name tests elsewhere in this file).
+#[cfg(windows)]
 #[test]
 fn invalid_character_in_name_is_reported_as_io_error() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -165,6 +184,12 @@ fn empty_or_whitespace_name_is_rejected_without_creating_anything() {
 /// root/drive) must be rejected, and nothing created outside `parent`. This
 /// covers the case that already worked before the fix for finding 1, kept
 /// here alongside the "later component" cases below for completeness.
+/// Windows-only (the `\` spelling specifically): off Windows `\` is an
+/// ordinary character, not a separator (F23.12), so `"..\\evil"` there is
+/// just a harmless, literal directory name, not a traversal attempt at all -
+/// the `/`-only sibling test right below covers the real, OS-independent
+/// security property (a `..` escape attempt is rejected) on every OS.
+#[cfg(windows)]
 #[test]
 fn leading_parent_dir_component_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -182,9 +207,33 @@ fn leading_parent_dir_component_is_rejected() {
     assert!(names.is_empty());
 }
 
+/// The same security property, off Windows: only the `/` spelling is
+/// meaningful there (F23.12), but the property itself - a leading `..`
+/// component is rejected, nothing created outside `parent` - must hold on
+/// every OS.
+#[cfg(not(windows))]
+#[test]
+fn leading_parent_dir_component_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path();
+    let grandparent = parent.parent().expect("tempdir has a parent");
+    let escape_marker = grandparent.join("evil");
+
+    let err = create_directory(parent, "../evil").expect_err("must fail");
+    assert!(matches!(err, OpError::Io(_)), "got {err:?}");
+    assert!(!escape_marker.exists(), "escaped");
+
+    let names: Vec<_> = fs::read_dir(parent).expect("read_dir").collect();
+    assert!(names.is_empty());
+}
+
 /// Security regression test (finding 1): a `..` component *after* the first
 /// segment must also be rejected - not just the first component - and no
-/// directory may be created either under `parent` or outside it.
+/// directory may be created either under `parent` or outside it. Windows-
+/// only (the `\` spelling specifically): see `leading_parent_dir_component_
+/// is_rejected`'s doc comment for why - the `/`-only sibling test right
+/// below covers the same, OS-independent property.
+#[cfg(windows)]
 #[test]
 fn parent_dir_component_after_first_segment_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -203,9 +252,32 @@ fn parent_dir_component_after_first_segment_is_rejected() {
     assert!(names.is_empty());
 }
 
+/// The same security property, off Windows: only the `/` spelling applies.
+#[cfg(not(windows))]
+#[test]
+fn parent_dir_component_after_first_segment_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path();
+    let grandparent = parent.parent().expect("tempdir has a parent");
+    let escape_marker = grandparent.join("evil");
+
+    let err = create_directory(parent, "a/../../evil").expect_err("must fail");
+    assert!(matches!(err, OpError::Io(_)), "got {err:?}");
+    assert!(!escape_marker.exists(), "escaped");
+    assert!(!parent.join("a").exists(), "created `a`");
+
+    let names: Vec<_> = fs::read_dir(parent).expect("read_dir").collect();
+    assert!(names.is_empty());
+}
+
 /// Security regression test (finding 1): `x\..\y` stays fully inside
 /// `parent` after resolution, but must still be rejected up front - and must
 /// not create `y` (or anything else) as a side effect of the rejection.
+/// Windows-only (the `\` spelling specifically): see
+/// `leading_parent_dir_component_is_rejected`'s doc comment for why - the
+/// `/`-only sibling test right below covers the same, OS-independent
+/// property.
+#[cfg(windows)]
 #[test]
 fn parent_dir_component_that_stays_inside_parent_is_still_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -222,8 +294,30 @@ fn parent_dir_component_that_stays_inside_parent_is_still_rejected() {
     assert!(names.is_empty());
 }
 
+/// The same security property, off Windows: only the `/` spelling applies.
+#[cfg(not(windows))]
+#[test]
+fn parent_dir_component_that_stays_inside_parent_is_still_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path();
+
+    let err = create_directory(parent, "x/../y").expect_err("must fail");
+    assert!(matches!(err, OpError::Io(_)), "got {err:?}");
+    assert!(!parent.join("x").exists(), "created `x`");
+    assert!(!parent.join("y").exists(), "created `y`");
+
+    let names: Vec<_> = fs::read_dir(parent).expect("read_dir").collect();
+    assert!(names.is_empty());
+}
+
 /// Security regression test: a rooted name (no drive letter) must be
 /// rejected rather than being resolved against the current drive's root.
+/// Windows-only (the `\` spelling specifically): off Windows `\` is an
+/// ordinary character, not a separator (F23.12), so `"\\evil"` there is just
+/// a harmless, literal (and, incidentally, *relative*) directory name, not a
+/// rooted one at all - the `/`-only sibling test right below covers the
+/// real, OS-independent property (an absolute name is rejected) on every OS.
+#[cfg(windows)]
 #[test]
 fn rooted_name_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -238,9 +332,29 @@ fn rooted_name_is_rejected() {
     assert!(names.is_empty());
 }
 
+/// The same security property, off Windows: `/` is the only rooted spelling
+/// there.
+#[cfg(not(windows))]
+#[test]
+fn rooted_name_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path();
+
+    let err = create_directory(parent, "/evil").expect_err("must fail");
+    assert!(matches!(err, OpError::Io(_)), "got {err:?}");
+
+    let names: Vec<_> = fs::read_dir(parent).expect("read_dir").collect();
+    assert!(names.is_empty());
+}
+
 /// Security regression test: a name carrying its own drive/prefix (with or
 /// without a root, e.g. `C:\evil` vs the drive-relative `C:evil`) must be
 /// rejected rather than silently creating a directory on that drive.
+/// Windows-only: there is no drive-letter concept at all off Windows
+/// (F23.12) - `Path::components()` never yields a `Component::Prefix` there,
+/// so `"C:\\evil"`/`"C:evil"` are just two more ordinary (if unusual)
+/// relative names, with nothing to reject.
+#[cfg(windows)]
 #[test]
 fn drive_prefixed_name_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -262,7 +376,11 @@ fn drive_prefixed_name_is_rejected() {
 
 /// Security regression test: a UNC path (`\\server\share\...`) must be
 /// rejected too - its first component is a [`std::path::Component::Prefix`],
-/// same as a drive letter.
+/// same as a drive letter. Windows-only: see `drive_prefixed_name_is_
+/// rejected`'s doc comment - off Windows this is just an ordinary (if
+/// unusual) relative name, since `\` is not a separator and there is no
+/// `Prefix` component at all (F23.12).
+#[cfg(windows)]
 #[test]
 fn unc_path_name_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");

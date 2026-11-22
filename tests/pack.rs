@@ -20,6 +20,7 @@ use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
@@ -676,6 +677,7 @@ fn packing_a_folder_into_a_target_inside_it_never_contains_the_target_or_its_par
 
 /// Mirrors `src/ops/scan.rs`'s own junction tests: `mklink /J` needs no
 /// elevated privilege, unlike a real symlink.
+#[cfg(windows)]
 #[test]
 fn directory_junction_is_skipped_with_q12_text() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -187,6 +187,7 @@ fn walk_dir(src: &Path, dst: &Path, plan: &mut Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::process::Command;
 
     fn mkdir_all(path: &Path) {
@@ -307,6 +308,7 @@ mod tests {
     /// never recursed into, and never appears as a normal entry - reusing
     /// the `mklink /J` pattern from `tests/listing.rs`'s T2 tests (junctions
     /// don't need admin rights, unlike symlinks).
+    #[cfg(windows)]
     #[test]
     fn directory_junction_inside_a_scanned_dir_is_skipped_not_recursed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -368,6 +370,7 @@ mod tests {
     /// skip applies at any depth and not just directly under the scanned
     /// root - the recursion code in `walk_dir` is identical at every depth,
     /// but this removes any doubt.
+    #[cfg(windows)]
     #[test]
     fn directory_junction_nested_one_level_deeper_is_also_skipped_not_recursed() {
         let dir = tempfile::tempdir().expect("tempdir");

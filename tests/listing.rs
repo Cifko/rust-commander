@@ -3,12 +3,14 @@
 
 use std::fs::File;
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 
 use commander::fs::{list_drives, read_dir, EntryKind, ListError};
 
 /// Sets the Windows `hidden` attribute on `path` via the `attrib` tool
 /// (there is no `std`-only way to set file attributes).
+#[cfg(windows)]
 fn set_hidden(path: &std::path::Path) {
     let status = Command::new("attrib")
         .arg("+h")
@@ -21,6 +23,7 @@ fn set_hidden(path: &std::path::Path) {
 /// F1.2: `[..]` first, then all directories, then all files; within each
 /// group sorted by full name case-insensitively. Hidden items are shown.
 /// This is the exact example from docs/DESIGN.md F1.2.
+#[cfg(windows)]
 #[test]
 fn f1_2_sort_order_with_hidden_items() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -93,7 +96,14 @@ fn f1_2_sort_order_with_hidden_items() {
     );
 }
 
-/// F1.3: a drive root such as `C:\` has no `[..]` row.
+/// F1.3: a drive root such as `C:\` has no `[..]` row. The root itself is
+/// found differently per OS (F23.12, later pass T73): on Windows, a drive
+/// root is the first two path components (`Prefix` + `RootDir`) of any real
+/// path - here, the temp dir's own drive, so the test doesn't depend on
+/// which drive letter happens to be current. Off Windows there is only the
+/// one root, `/`, which is already the first (and only) `RootDir` component
+/// of any absolute path, so no derivation from a temp dir is needed at all.
+#[cfg(windows)]
 #[test]
 fn f1_3_drive_root_has_no_parent_row() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -108,8 +118,24 @@ fn f1_3_drive_root_has_no_parent_row() {
     );
 }
 
+/// The same F1.3 rule off Windows: the filesystem root `/` has no `[..]`
+/// row either.
+#[cfg(unix)]
+#[test]
+fn f1_3_drive_root_has_no_parent_row() {
+    let entries = read_dir(std::path::Path::new("/")).expect("read_dir of /");
+    assert!(
+        entries.iter().all(|e| e.kind != EntryKind::Parent),
+        "/ must not contain a `..` row, got: {:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+}
+
 /// F1.4, exercised through real files and `Entry::display_name`/`ext`
-/// rather than `split_name_ext` in isolation.
+/// rather than `split_name_ext` in isolation. `split_name_ext` itself is
+/// pure string logic with no OS dependency at all, so (unlike the trailing-
+/// dot case just below, which is a genuine Windows path-normalization quirk)
+/// this holds on every OS.
 #[test]
 fn f1_4_name_ext_split_via_real_files() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -118,11 +144,6 @@ fn f1_4_name_ext_split_via_real_files() {
     for name in ["CLAUDE.md", "archive.tar.gz", ".gitignore", "README"] {
         File::create(root.join(name)).expect("create file");
     }
-    // Win32 silently strips a bare trailing dot from a path (`"x."` ->
-    // `"x"`), so creating the literal `F1.4` example file needs the
-    // extended-length (`\\?\`) prefix, which bypasses that normalization.
-    let extended_root = format!(r"\\?\{}", root.display());
-    File::create(format!("{extended_root}\\x.")).expect("create file with trailing dot");
     // A directory with a dotted name must never be split (Q14).
     std::fs::create_dir(root.join("some.dir")).expect("create dir");
 
@@ -159,10 +180,6 @@ fn f1_4_name_ext_split_via_real_files() {
         (by_name("README").display_name(), by_name("README").ext()),
         ("README", "")
     );
-    assert_eq!(
-        (by_name("x.").display_name(), by_name("x.").ext()),
-        ("x.", "")
-    );
 
     let some_dir = by_name("some.dir");
     assert_eq!(some_dir.kind, EntryKind::Dir);
@@ -170,9 +187,35 @@ fn f1_4_name_ext_split_via_real_files() {
     assert_eq!(some_dir.ext(), "");
 }
 
+/// F1.4's trailing-dot example (`"x."` stays whole, with an empty
+/// extension), through a real file - Windows-only, since this needs the
+/// extended-length (`\\?\`) prefix to even create such a file: Win32
+/// silently strips a bare trailing dot from an ordinary path (`"x."` ->
+/// `"x"`) otherwise. Off Windows a trailing dot is an ordinary character -
+/// `std::fs::File::create` makes the literal file with no special handling
+/// needed - so this case isn't a separate OS-dependent path at all there;
+/// it's already covered by `split_name_ext`'s own cross-platform unit tests
+/// in `src/fs/entry.rs`.
+#[cfg(windows)]
+#[test]
+fn f1_4_windows_trailing_dot_name_via_the_extended_length_prefix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let extended_root = format!(r"\\?\{}", root.display());
+    File::create(format!("{extended_root}\\x.")).expect("create file with trailing dot");
+
+    let entries = read_dir(root).expect("read_dir");
+    let x_dot = entries
+        .iter()
+        .find(|e| e.name == "x.")
+        .expect("missing entry x.");
+    assert_eq!((x_dot.display_name(), x_dot.ext()), ("x.", ""));
+}
+
 /// Q12: a directory junction is listed as its target kind (`Dir`), not as a
 /// `File`, and sorts with the directories. Junctions don't need admin
 /// rights, unlike symlinks, so `mklink /J` is used here.
+#[cfg(windows)]
 #[test]
 fn q12_directory_junction_lists_as_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -224,6 +267,7 @@ fn q12_directory_junction_lists_as_dir() {
 
 /// F1.2: "system" items (the `FILE_ATTRIBUTE_SYSTEM` bit) are shown, same as
 /// hidden ones - `read_dir` must not filter them out.
+#[cfg(windows)]
 #[test]
 fn f1_2_system_items_are_shown() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -312,6 +356,7 @@ fn read_dir_of_missing_directory_returns_error() {
 /// `list_drives` (used by F1.15's drive selector) returns at least the
 /// drive the test itself is running from, only existing roots in
 /// `"<LETTER>:\\"` form, and no duplicates.
+#[cfg(windows)]
 #[test]
 fn list_drives_includes_current_drive_and_only_existing_roots() {
     let drives = list_drives();
@@ -338,5 +383,24 @@ fn list_drives_includes_current_drive_and_only_existing_roots() {
     assert!(
         drives.contains(&cwd_root),
         "expected {cwd_root:?} (the current drive) among {drives:?}"
+    );
+}
+
+/// F23.12 (later pass, T73): off Windows there are no drive letters, just
+/// the one filesystem root, which `list_drives` always returns as its only
+/// entry - a real, existing directory that is also the current folder's own
+/// root (there is only ever one).
+#[cfg(unix)]
+#[test]
+fn list_drives_is_exactly_the_filesystem_root_off_windows() {
+    let drives = list_drives();
+    assert_eq!(drives, vec![PathBuf::from("/")]);
+    assert!(drives[0].exists());
+    assert!(drives[0].is_dir());
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        cwd.starts_with(&drives[0]),
+        "every real path, including cwd, is under the one root"
     );
 }

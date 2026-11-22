@@ -3170,6 +3170,7 @@ mod tests {
     /// `show_one`'s own `ViewportId::from_hash_of(("viewer_window", id))` -
     /// under the default `EmbeddedWindow` fallback every other test in this
     /// file uses, that map would have no such entry at all to inspect.
+    #[cfg(windows)]
     #[test]
     fn show_one_wires_viewer_title_into_the_real_viewport_builder() {
         let ctx = egui::Context::default();

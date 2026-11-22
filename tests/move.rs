@@ -8,6 +8,7 @@ use std::fs;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -316,11 +317,13 @@ fn f4_4_forced_fallback_moves_a_directory_tree_by_copy_then_remove() {
 /// `DenyReadGuard`, duplicated here since `tests/` files don't share code):
 /// denies "list folder / read data" on `path` via `icacls`, restoring access
 /// when dropped (including on panic).
+#[cfg(windows)]
 struct DenyReadGuard {
     path: PathBuf,
     username: String,
 }
 
+#[cfg(windows)]
 impl DenyReadGuard {
     fn new(path: &Path) -> Self {
         let username = std::env::var("USERNAME").expect("USERNAME env var must be set on Windows");
@@ -342,6 +345,7 @@ impl DenyReadGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DenyReadGuard {
     fn drop(&mut self) {
         let _ = Command::new("icacls")
@@ -358,6 +362,7 @@ impl Drop for DenyReadGuard {
 /// successfully is gone. This also proves per-item granularity: one failing
 /// source does not stop the whole job from moving the other sources (F3.10
 /// reused via F4.5).
+#[cfg(windows)]
 #[test]
 fn f4_4_failed_copy_leaves_that_source_in_place_but_others_still_move() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1123,6 +1128,7 @@ fn f4_5_review_finding_5_merge_with_mixed_conflicting_and_non_conflicting_files(
 /// raw path text with no normalization first, bypassing the trailing-dot
 /// cleanup that `MoveFileExW` (and `std::fs::rename`) would otherwise apply
 /// to a non-verbatim path.
+#[cfg(windows)]
 #[test]
 fn f4_6_review_trailing_dot_target_resolves_to_the_dotless_name() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1175,6 +1181,7 @@ fn f4_6_review_trailing_dot_target_resolves_to_the_dotless_name() {
 /// `ERROR_PATH_NOT_FOUND` (raw OS error 3), which is what happened before
 /// this fix because the raw `\\?\`-prefixed path made `MoveFileExW` require
 /// a literal directory named "sub." to exist.
+#[cfg(windows)]
 #[test]
 fn f4_6_review_trailing_dot_existing_directory_target_lands_inside_the_real_directory() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1277,6 +1284,7 @@ fn f4_3_review_forward_slashes_in_source_path_are_normalized() {
 /// `move_job`, this must fail loudly with a per-item error - never silently
 /// lose or truncate the source - regardless of the exact underlying Win32
 /// error text, which isn't part of the documented contract here.
+#[cfg(windows)]
 #[test]
 fn f4_2_hardening_reserved_device_name_target_fails_loudly_without_losing_the_source() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -540,6 +540,63 @@ fn real_cmd_exe_leaves_an_undefined_or_empty_reference_as_literal_text() {
     );
 }
 
+// ---- is_program_file / is_unix_executable off Windows (F22.3, F23.12,
+// later pass T73) -----------------------------------------------------------
+
+/// F22.3/F23.12: off Windows, `is_program_file` uses the Unix extension list
+/// (`.app`, `.command`, `.sh`, `.desktop`, `.appimage`, `.run`), case-
+/// insensitively, and ignores `pathext` entirely (a Windows-only concept).
+#[cfg(unix)]
+#[test]
+fn is_program_file_unix_extension_list() {
+    use commander::launch::is_program_file;
+
+    for name in [
+        "Installer.app",
+        "run.command",
+        "setup.SH",
+        "app.desktop",
+        "Tool.AppImage",
+        "install.run",
+    ] {
+        assert!(is_program_file(name, None), "{name}");
+        // `pathext` is ignored off Windows either way.
+        assert!(is_program_file(name, Some(".COM;.EXE")), "{name}");
+    }
+    for name in ["a.txt", "README", "archive.tar.gz", ".gitignore", "a.", ""] {
+        assert!(!is_program_file(name, None), "{name}");
+    }
+}
+
+/// F22.3/F23.12: off Windows, an extensionless file's execute permission bit
+/// is what makes it a "program" (`is_program_file` alone never catches a
+/// no-extension name) - mode `0o755` (owner/group/other all executable) is
+/// true, `0o644` (no execute bit anywhere) is false, against two real files
+/// on disk.
+#[cfg(unix)]
+#[test]
+fn is_unix_executable_mode_0755_against_0644() {
+    use commander::launch::is_unix_executable;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let executable = dir.path().join("a_program");
+    fs::write(&executable, b"#!/bin/sh\n").expect("write");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    assert!(is_unix_executable(
+        &fs::metadata(&executable).expect("metadata")
+    ));
+
+    let not_executable = dir.path().join("not_a_program");
+    fs::write(&not_executable, b"just text\n").expect("write");
+    fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    assert!(!is_unix_executable(
+        &fs::metadata(&not_executable).expect("metadata")
+    ));
+}
+
 /// F21.3: `ComSpec` names the interpreter; when it is unset or empty, the
 /// default is `cmd.exe`. Only this test in this binary touches `ComSpec`, and
 /// the original value is restored.

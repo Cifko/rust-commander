@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -507,11 +508,13 @@ fn f3_9_cancel_mid_copy_leaves_no_partial_file_and_keeps_earlier_completed_files
 /// and `tests/`'s integration tests don't share code): denies "list folder /
 /// read data" on `path` via `icacls`, restoring access when dropped
 /// (including on panic).
+#[cfg(windows)]
 struct DenyReadGuard {
     path: PathBuf,
     username: String,
 }
 
+#[cfg(windows)]
 impl DenyReadGuard {
     fn new(path: &Path) -> Self {
         let username = std::env::var("USERNAME").expect("USERNAME env var must be set on Windows");
@@ -533,6 +536,7 @@ impl DenyReadGuard {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DenyReadGuard {
     fn drop(&mut self) {
         let _ = Command::new("icacls")
@@ -545,6 +549,7 @@ impl Drop for DenyReadGuard {
 
 /// F3.10: an unreadable source file is collected as a per-file error, but
 /// the job still copies the other files instead of stopping.
+#[cfg(windows)]
 #[test]
 fn f3_10_unreadable_source_file_is_collected_as_an_error_without_stopping_the_job() {
     let dir = tempfile::tempdir().expect("tempdir");

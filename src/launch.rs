@@ -21,9 +21,11 @@ pub const DEFAULT_TERMINAL_ARGUMENTS: &str = "/K {command}";
 const COMMAND_PLACEHOLDER: &str = "{command}";
 
 /// Windows' default `PATHEXT` list, used when the variable is not set (F22.3).
+#[cfg(windows)]
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
 
 /// Extensions that F22.3 counts as programs whatever `PATHEXT` says.
+#[cfg(windows)]
 const EXTRA_PROGRAM_EXTENSIONS: [&str; 3] = ["msi", "scr", "lnk"];
 
 /// `CREATE_NO_WINDOW` from `winbase.h`: the hidden `cmd` gets no console window
@@ -120,10 +122,73 @@ fn launch_system(request: &LaunchRequest) -> Result<(), String> {
     }
 }
 
-/// Programs are only started on Windows (the app is Windows-only, F1).
+/// The non-Windows body (F23.12, later pass T73). There is no hidden command
+/// interpreter to go through off Windows (that mechanism, Q74, is Windows-
+/// only): [`LaunchRequest::Associated`] spawns the platform opener directly
+/// (`open` on macOS, `xdg-open` on Linux - picked with a `cfg!` check rather
+/// than a split function, since this body is shared between the two, not
+/// split further) with the file as its only argument, and
+/// [`LaunchArgs::File`] spawns `program` the same way with the file as its
+/// one argument. [`LaunchArgs::Raw`] (F21's terminal request) is not run at
+/// all: there is no terminal mechanism off Windows yet, so this returns the
+/// F23.12 error message instead. Every spawn uses `cwd` as the child's
+/// working directory and null stdio, and leaves no zombie process: the
+/// `Child` is handed to a detached thread that just `wait()`s for it, since
+/// (unlike Windows) dropping a `Child` without waiting leaves a zombie.
 #[cfg(not(windows))]
-fn launch_system(_request: &LaunchRequest) -> Result<(), String> {
-    Err("Launching programs is only supported on Windows.".to_string())
+fn launch_system(request: &LaunchRequest) -> Result<(), String> {
+    match request {
+        LaunchRequest::Associated { file, cwd } => {
+            spawn_detached(Path::new(unix_opener()), file, cwd)
+        }
+        LaunchRequest::Program {
+            program,
+            args: LaunchArgs::File(file),
+            cwd,
+        } => spawn_detached(program, file, cwd),
+        LaunchRequest::Program {
+            args: LaunchArgs::Raw(_),
+            ..
+        } => Err("Running commands in a terminal is only supported on Windows.".to_string()),
+    }
+}
+
+/// `open` on macOS, `xdg-open` on Linux (F23.12's "F3 and F4 with the default
+/// setting" rule) - the two platforms' equivalent of Windows' file
+/// association launch.
+#[cfg(not(windows))]
+fn unix_opener() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
+}
+
+/// Starts `program` with `file` as its one argument in `cwd`, null stdio,
+/// and leaves no zombie process behind: the spawned [`std::process::Child`]
+/// is handed to a detached thread that only `wait()`s for it, since this
+/// process never otherwise reaps it.
+#[cfg(not(windows))]
+fn spawn_detached(program: &Path, file: &Path, cwd: &Path) -> Result<(), String> {
+    use std::process::Stdio;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .arg(file)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+        Err(e) => Err(launch_error_message(program, &e.to_string())),
+    }
 }
 
 /// The command interpreter named by the `ComSpec` environment variable, or
@@ -210,6 +275,7 @@ pub fn file_request(program_setting: &str, file: &Path, cwd: &Path) -> LaunchReq
 /// Its extension, compared case-insensitively, is `.msi`, `.scr` or `.lnk`, or
 /// an entry of `pathext` (the `PATHEXT` variable's value; `None` means Windows'
 /// default list).
+#[cfg(windows)]
 pub fn is_program_file(file_name: &str, pathext: Option<&str>) -> bool {
     let Some((_, ext)) = file_name.rsplit_once('.') else {
         return false;
@@ -231,11 +297,55 @@ pub fn is_program_file(file_name: &str, pathext: Option<&str>) -> bool {
         .any(|entry| entry.eq_ignore_ascii_case(ext))
 }
 
+/// F22.3/F23.12 (later pass T73) off Windows: `.app`, `.command`, `.sh`,
+/// `.desktop`, `.appimage` and `.run`, compared case-insensitively.
+/// `pathext` is a Windows-only concept and is ignored here. This list is
+/// shared between macOS and Linux rather than split further, even though
+/// some entries (`.app`, `.command`) only ever occur on macOS and others
+/// (`.desktop`, `.appimage`) only on Linux - an extension that doesn't occur
+/// on the running OS simply never matches a real file there.
+/// [`is_unix_executable`] covers the other half of F22.3 off Windows: a file
+/// with no extension at all that has an execute permission bit.
+#[cfg(not(windows))]
+const UNIX_PROGRAM_EXTENSIONS: [&str; 6] = ["app", "command", "sh", "desktop", "appimage", "run"];
+
+#[cfg(not(windows))]
+pub fn is_program_file(file_name: &str, _pathext: Option<&str>) -> bool {
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    UNIX_PROGRAM_EXTENSIONS
+        .iter()
+        .any(|extra| ext.eq_ignore_ascii_case(extra))
+}
+
+/// F22.3's execute-bit half off Windows (later pass T73): whether `metadata`
+/// has any of the owner/group/other execute bits set - Unix's equivalent of
+/// a no-extension name being a program. `metadata` is expected to come from
+/// [`Path::metadata`] (which follows symlinks), the way `open_cursor_file`'s
+/// only caller gets it, so a symlink to an executable counts as executable
+/// too, same as running it from a shell would. `open_cursor_file` only calls
+/// this for a file with no extension at all; a file with an extension is
+/// decided by [`is_program_file`] alone, whatever its permission bits are.
+#[cfg(unix)]
+pub fn is_unix_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
 /// The real file path `request` needs carried through
 /// [`LAUNCH_FILE_ENV_VAR`]: [`LaunchRequest::Associated`]'s `file`, and
 /// [`LaunchArgs::File`]'s path. `None` for [`LaunchArgs::Raw`], whose text is
 /// shell-like and already expands the way a real `cmd` prompt would (Q74),
 /// so it is put on `line` as text, not carried through the environment.
+/// Windows-only: the `LAUNCH_FILE_ENV_VAR` mechanism it supports exists only
+/// to work around `cmd /C`'s own `%NAME%` expansion (Q74) - the non-Windows
+/// `launch_system` body passes a file's path as a real argument instead, with
+/// no shell of its own to (mis)expand it.
+#[cfg(windows)]
 fn launch_file(request: &LaunchRequest) -> Option<&Path> {
     match request {
         LaunchRequest::Associated { file, .. } => Some(file),
@@ -342,6 +452,9 @@ mod tests {
     }
 
     /// F22.3: PATHEXT with the default list, and the extra extensions.
+    /// Windows-only: off Windows `is_program_file` uses a different, fixed
+    /// extension list and ignores `pathext` entirely (its own test below).
+    #[cfg(windows)]
     #[test]
     fn is_program_file_uses_pathext_and_the_extra_extensions() {
         for name in ["setup.EXE", "a.msi", "x.lnk"] {
@@ -356,6 +469,7 @@ mod tests {
         assert!(!is_program_file("run.bat", Some(".COM;.EXE")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn is_program_file_reads_the_default_list_and_scr() {
         assert!(is_program_file("tool.Msc", None));
@@ -364,6 +478,7 @@ mod tests {
         assert!(!is_program_file("x.wsh", Some(".COM;.EXE")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn is_program_file_accepts_an_explicit_pathext_without_leading_dots() {
         assert!(is_program_file("x.PS1", Some("PS1; .exe ;")));
@@ -371,6 +486,7 @@ mod tests {
         assert!(!is_program_file("x.exe", Some("PS1")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn is_program_file_catches_a_name_that_is_only_an_extension() {
         for name in [".exe", ".JS", ".lnk"] {
@@ -378,6 +494,27 @@ mod tests {
             assert!(is_program_file(name, Some(".COM;.EXE;.JS")), "{name}");
         }
         for name in [".gitignore", "a.", ""] {
+            assert!(!is_program_file(name, None), "{name}");
+        }
+    }
+
+    /// F22.3/F23.12 (later pass T73) off Windows: the Unix extension list,
+    /// case-insensitively, with `pathext` ignored.
+    #[cfg(not(windows))]
+    #[test]
+    fn is_program_file_uses_the_unix_extension_list() {
+        for name in [
+            "Installer.app",
+            "run.command",
+            "setup.sh",
+            "app.desktop",
+            "Tool.AppImage",
+            "install.run",
+        ] {
+            assert!(is_program_file(name, None), "{name}");
+            assert!(is_program_file(name, Some(".COM;.EXE")), "{name}");
+        }
+        for name in ["a.txt", "README", "archive.tar.gz", ".gitignore", "a.", ""] {
             assert!(!is_program_file(name, None), "{name}");
         }
     }
@@ -477,6 +614,9 @@ mod tests {
 
     /// `launch_file`: the real path for `Associated` and `File` args, and
     /// `None` for `Raw` (so `launch_system` knows when to set the env var).
+    /// Windows-only: `launch_file` itself only exists there (see its own doc
+    /// comment).
+    #[cfg(windows)]
     #[test]
     fn launch_file_finds_the_real_path_for_associated_and_file_args_only() {
         let file = PathBuf::from(r"D:\x\a.txt");
@@ -515,7 +655,9 @@ mod tests {
     /// (empty setting) and F3/F4 with a custom `Program:` setting both go
     /// through `file_request`, and both correctly classify a `%NAME%`-shaped
     /// file name as a real file path: `launch_file` finds it, and
-    /// `start_line` never embeds its text.
+    /// `start_line` never embeds its text. Windows-only: `launch_file` itself
+    /// only exists there.
+    #[cfg(windows)]
     #[test]
     fn file_request_pipeline_routes_a_percent_named_file_through_the_env_var_for_every_shape() {
         let file = Path::new(r"D:\x\report%TEMP%.txt");
@@ -543,7 +685,9 @@ mod tests {
     /// from the file's name), so `start_line` still emits the fixed
     /// placeholder text no matter what the file is actually named, and
     /// `launch_file` still reports the real, literal name (placeholder text
-    /// and all) as the path to carry through that variable.
+    /// and all) as the path to carry through that variable. Windows-only:
+    /// `launch_file` itself only exists there.
+    #[cfg(windows)]
     #[test]
     fn launch_file_and_start_line_are_unconfused_by_a_file_literally_named_the_placeholder() {
         let cwd = Path::new(r"D:\x");
@@ -569,7 +713,9 @@ mod tests {
     /// Point 2 continued: multiple separate `%NAME%`-shaped patterns in one
     /// file name, and a non-ASCII name alongside a `%`, are both still
     /// carried through whole, structurally - `launch_file` finds the exact
-    /// path and `start_line` never embeds any part of its text.
+    /// path and `start_line` never embeds any part of its text. Windows-only:
+    /// `launch_file` itself only exists there.
+    #[cfg(windows)]
     #[test]
     fn launch_file_and_start_line_handle_multiple_percent_patterns_and_unicode_names() {
         let cwd = Path::new(r"D:\x");
@@ -593,7 +739,8 @@ mod tests {
     /// it were a real file's name instead. The distinction is about which
     /// `LaunchRequest` shape a request is, built through the real
     /// `terminal_request`/`file_request` functions, not about the text's
-    /// own shape.
+    /// own shape. Windows-only: `launch_file` itself only exists there.
+    #[cfg(windows)]
     #[test]
     fn terminal_request_raw_arguments_are_excluded_even_when_percent_shaped() {
         let settings = ProgramSettings {

@@ -584,9 +584,31 @@ impl SettingsLocation {
 /// not set (F6.9). Windows always sets `APPDATA` for a normal user session,
 /// so `None` is an edge case (a stripped-down or misconfigured environment),
 /// not the common path.
+#[cfg(windows)]
 pub fn default_app_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(appdata).join("Commander"))
+}
+
+/// `~/Library/Application Support/Commander` on macOS, or
+/// `$XDG_CONFIG_HOME/commander` (falling back to `~/.config/commander` when
+/// that variable is unset or empty) on Linux (F23.12, later pass T73). `None`
+/// only in the edge case that `HOME` itself is not set.
+#[cfg(not(windows))]
+pub fn default_app_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join("Library/Application Support/Commander"))
+    } else {
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty());
+        match xdg_config_home {
+            Some(dir) => Some(PathBuf::from(dir).join("commander")),
+            None => {
+                let home = std::env::var_os("HOME")?;
+                Some(PathBuf::from(home).join(".config/commander"))
+            }
+        }
+    }
 }
 
 /// Serializes `settings` to a TOML string (the same text [`save_to`] writes
@@ -708,17 +730,40 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 /// `D:\Cfg` and `D:\Cfg\Sub` are not. `SettingsLocation::is_default` and
 /// `AppState::confirm_dialog`'s OK sequence (5.2, T31) both use this instead
 /// of `Path`'s own `PartialEq` (which doesn't ignore case).
+#[cfg(windows)]
 pub fn same_folder(a: &Path, b: &Path) -> bool {
     normalize_folder_for_compare(a) == normalize_folder_for_compare(b)
 }
 
 /// `path`'s display text, trimmed, with at most one trailing `\` dropped,
 /// lowercased - the normal form [`same_folder`] compares.
+#[cfg(windows)]
 fn normalize_folder_for_compare(path: &Path) -> String {
     let text = path.to_string_lossy();
     let trimmed = text.trim();
     let without_trailing_slash = trimmed.strip_suffix('\\').unwrap_or(trimmed);
     without_trailing_slash.to_lowercase()
+}
+
+/// The non-Windows twin (F23.12, later pass T73, Q101): the same trim-and-
+/// drop-one-trailing-separator rule, but with `/` as the separator and a
+/// case-*sensitive* compare - `same_folder` is otherwise Windows-style (case-
+/// insensitive, because NTFS is), and Q101 left deciding the non-Windows rule
+/// to this pass. Most Linux filesystems (ext4 and friends) are case-sensitive
+/// by default, and this one rule is shared between macOS and Linux rather
+/// than split further, so it is the rule applied on both.
+#[cfg(not(windows))]
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    normalize_folder_for_compare(a) == normalize_folder_for_compare(b)
+}
+
+/// `path`'s display text, trimmed, with at most one trailing `/` dropped -
+/// the normal form [`same_folder`] compares, off Windows.
+#[cfg(not(windows))]
+fn normalize_folder_for_compare(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim();
+    trimmed.strip_suffix('/').unwrap_or(trimmed).to_string()
 }
 
 /// F6.12's `Folder:` field / F6.15 step 1: parses raw folder text into an
@@ -728,6 +773,7 @@ fn normalize_folder_for_compare(path: &Path) -> String {
 /// anything else - a relative path (`cfg`), a rooted-but-driveless path
 /// (`\cfg`), a drive-relative path (`D:cfg`) or a UNC path
 /// (`\\server\share\cfg`) - is the F6.15 step 1 error.
+#[cfg(windows)]
 pub fn parse_folder_text(text: &str, app_dir: &Path) -> Result<PathBuf, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -746,6 +792,22 @@ pub fn parse_folder_text(text: &str, app_dir: &Path) -> Result<PathBuf, String> 
         Ok(path)
     } else {
         Err("Settings folder must be an absolute path on a drive, such as D:\\Settings".to_string())
+    }
+}
+
+/// The non-Windows twin (F23.12, later pass T73): there is no drive-letter
+/// concept, so any absolute path (one starting with `/`) is accepted.
+#[cfg(not(windows))]
+pub fn parse_folder_text(text: &str, app_dir: &Path) -> Result<PathBuf, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(app_dir.to_path_buf());
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("Settings folder must be an absolute path, such as /home/me/settings".to_string())
     }
 }
 
@@ -1031,6 +1093,7 @@ mod tests {
 
     /// 5.10/Q101: `position` ignores case and one trailing `\`, for a local
     /// path (`d:\x\` finds `D:\X`).
+    #[cfg(windows)]
     #[test]
     fn position_ignores_case_and_one_trailing_backslash_for_local_path() {
         let bookmarks = BookmarkSettings {
@@ -1039,7 +1102,30 @@ mod tests {
         assert_eq!(bookmarks.position(r"d:\x\"), Some(0));
     }
 
+    /// Q101 (F23.12, later pass T73): off Windows, `position` still ignores
+    /// one trailing `/`, but the compare is case-*sensitive* (most Unix
+    /// filesystems are) - `/a/B/` still finds `/a/B`, but `/a/b` does not,
+    /// since that names a different filesystem location there.
+    #[cfg(unix)]
+    #[test]
+    fn position_ignores_one_trailing_slash_but_is_case_sensitive_off_windows() {
+        let bookmarks = BookmarkSettings {
+            paths: vec!["/a/B".to_string()],
+        };
+        assert_eq!(
+            bookmarks.position("/a/B/"),
+            Some(0),
+            "a trailing slash alone must still match"
+        );
+        assert_eq!(
+            bookmarks.position("/a/b"),
+            None,
+            "a case difference must not match off Windows"
+        );
+    }
+
     /// The same rule for a UNC path (`\\SRV\share\` finds `\\srv\share`).
+    #[cfg(windows)]
     #[test]
     fn position_ignores_case_and_one_trailing_backslash_for_unc_path() {
         let bookmarks = BookmarkSettings {
@@ -1074,6 +1160,7 @@ mod tests {
     /// F24.5/Q101: adding a path that is already in the list (compared as
     /// `position` does) returns the existing index and `false`, and the list
     /// is left unchanged.
+    #[cfg(windows)]
     #[test]
     fn add_a_duplicate_returns_existing_index_unchanged() {
         let mut bookmarks = BookmarkSettings {
@@ -1165,6 +1252,7 @@ mod tests {
     /// `\`, so a drive root written as `C:\` and the same root written
     /// without the backslash, `C:`, compare equal - consistent with F24.5's
     /// own example (`D:\x` locally, `D:\` at a drive root).
+    #[cfg(windows)]
     #[test]
     fn position_treats_drive_root_with_and_without_trailing_backslash_as_same() {
         let bookmarks = BookmarkSettings {
@@ -1210,6 +1298,7 @@ mod tests {
     /// the same folder are added in turn, the list keeps only the FIRST
     /// one's original spelling - later "duplicate" calls never rewrite the
     /// stored entry's casing or trailing slash.
+    #[cfg(windows)]
     #[test]
     fn repeated_adds_of_case_and_slash_variants_keep_the_first_entrys_spelling() {
         let mut bookmarks = BookmarkSettings::default();
@@ -1222,6 +1311,7 @@ mod tests {
 
     /// The same, for a UNC path: repeated case/trailing-slash variants never
     /// replace the originally stored spelling.
+    #[cfg(windows)]
     #[test]
     fn repeated_adds_of_unc_case_and_slash_variants_keep_the_first_entrys_spelling() {
         let mut bookmarks = BookmarkSettings::default();

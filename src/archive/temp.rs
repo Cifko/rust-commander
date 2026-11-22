@@ -55,13 +55,21 @@ impl TempFiles {
     pub fn alloc(&mut self, name: &str) -> PathBuf {
         let n = self.next;
         self.next += 1;
+        // F23.12 (later pass, T73): the native separator (`\` on Windows,
+        // `/` off it), not a hardcoded `\` - the same class of bug
+        // `ops::normalize_lexically`/`cmdline::resolve_cd_target` had before
+        // this pass. `MAIN_SEPARATOR` is ASCII on every OS this builds for,
+        // so comparing/pushing it a byte at a time is safe here, same as the
+        // old backslash-only check this replaces.
+        let sep = std::path::MAIN_SEPARATOR;
+        let sep_str = sep.to_string();
         let mut text: OsString = self.root.as_os_str().to_owned();
-        let ends_with_backslash = text.as_encoded_bytes().last() == Some(&b'\\');
-        if !ends_with_backslash {
-            text.push("\\");
+        let ends_with_sep = text.as_encoded_bytes().last() == Some(&(sep as u8));
+        if !ends_with_sep {
+            text.push(&sep_str);
         }
         text.push(n.to_string());
-        text.push("\\");
+        text.push(&sep_str);
         text.push(name);
         PathBuf::from(text)
     }
@@ -108,6 +116,7 @@ mod tests {
     /// exercised directly here, rather than only incidentally through
     /// `tempdir()`'s own (never trailing-backslash) paths like the other
     /// tests above do.
+    #[cfg(windows)]
     #[test]
     fn alloc_handles_a_root_with_or_without_a_trailing_backslash() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -152,6 +161,7 @@ mod tests {
     /// `!name_ok` guard) - this test is about `alloc`'s own path
     /// construction staying safe regardless, as the design's own "required,
     /// not just a second line of defence" framing asks for.
+    #[cfg(windows)]
     #[test]
     fn alloc_never_escapes_the_root_for_a_drive_prefixed_name() {
         let dir = tempfile::tempdir().expect("tempdir");
