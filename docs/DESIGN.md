@@ -155,6 +155,16 @@ the `zip` crate that F40 already uses writes it, and no crate is added. It works
 folders and with SMB shares (F23), but not inside archives or on remote servers (F41). There is no
 encryption and no split archive. Windows only in this pass (Q81).
 
+**Beyond SPEC.md (user request, F46):** Windows' own context menu on the panels. Right-clicking a
+file or folder row, or the empty part of a panel's list below its last row, opens the menu Windows
+Explorer shows for those items or for that folder. That means the system's own entries plus every
+entry that third-party shell extensions add (7-Zip, antivirus scanners, `Open with`, Git tools and
+so on). The app draws nothing and adds nothing: Windows builds the menu, shows it and runs the
+entry that is picked. With several marked rows it is Windows' own menu for that multiple
+selection. Windows only in this pass (Q81, Q261). On Windows 11 it is the classic menu, the one
+Explorer shows under "Show more options", because the compact Windows 11 menu has no public API
+(Q263).
+
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
   *(Changed by F23: Samba shares opened by their UNC path are now in scope. Browsing the network,
@@ -502,6 +512,27 @@ encryption and no split archive. Windows only in this pass (Q81).
   (Q259).
 - Showing the compression level on a Settings tab. It is only remembered from the Pack dialog
   (Q254).
+
+**Non-goals added with F46 (the Windows shell context menu):**
+- A menu drawn by the app, and items of our own added to Windows' menu. The menu is exactly what
+  Windows and the installed shell extensions build (the user's request).
+- The compact Windows 11 menu (Q263).
+- A key that opens the menu (Shift+F10, the Menu key) in this pass (Q271).
+- Context menus anywhere except a panel's list. That rules out the path header, the column
+  header, the status line, the drive selector and drive menu, the bookmark and history popups,
+  the command line, the operations strip, and the Settings, Queue, viewer, compare and shortcuts
+  windows.
+- Menus for archive members (F40), remote files (F41) and a server's share list (F23.14) (Q266).
+- Renaming through the menu. `Rename` is not offered, and rename-in-place stays a non-goal (Q270).
+- Explorer's own view entries in the background menu: View, Sort by, Group by, Refresh, Undo and
+  Customize this folder. They belong to an Explorer window, not to the folder, and Windows does
+  not give them to another program (2.39).
+- Showing a menu entry's help text anywhere (Q269).
+- Following what a picked entry does after it starts. There is no progress in the operations
+  strip or the Queue window, no undo, and no refresh beyond F46.8 (Q268).
+- Running shell extensions in a separate process to protect the app from a crashing extension
+  (Q273).
+- Context menus on macOS and Linux (Q261).
 
 ## 2. Reference analysis
 
@@ -1696,6 +1727,85 @@ Not observed: the wording for several items or for directories, a permanent-dele
   directories", "Multiple archives", "Move to archive" and "Create self-extracting" options, its
   dialog layout and its wording are not imitated (Q256).
 
+### 2.39 Windows' shell context menu (F46). Source: the user's request only
+- **Nothing in SPEC.md or `reference/` covers it.** There is no screenshot, note or sample of a
+  context menu, from the reference app or anywhere else. The user asked for this out loud, in the
+  middle of the project. In short: right-clicking a file or folder row, or a panel's empty
+  background, should behave exactly like right-clicking the same item in Windows File Explorer.
+  It should show the real OS shell menu that third-party shell extensions add themselves to, not
+  a menu this app invents.
+- **Where "the same as Explorer" comes from.** Two sources only:
+  - Windows' own observable behaviour;
+  - Microsoft's public documentation of the shell interfaces that host such a menu
+    (`IShellFolder::GetUIObjectOf`, `IShellFolder::CreateViewObject`, `IContextMenu`,
+    `IContextMenu2`, `IContextMenu3`, `CMINVOKECOMMANDINFOEX`, `TrackPopupMenuEx`), plus
+    Microsoft's published guidance on hosting a shell context menu in an application.
+  - The reference app (Total Commander) is not looked at for this feature at all. Its menu, its
+    wording, its icons and its own extra entries are not imitated, and its binary is never
+    decompiled or disassembled (CLAUDE.md).
+  - The entries and their wording come from Windows and the user's installed extensions at run
+    time. The app ships no menu text of its own.
+- **Inputs and outputs.**
+  - Input: a right-click on a row or on the empty list area of a panel, plus whether Shift is
+    held. The click counts when the right button is released.
+  - Output: a native Win32 popup menu at the pointer. Picking an entry runs it inside the app's
+    process: the shell or the extension does the work. Esc or a click elsewhere closes the menu,
+    and nothing happens. After an entry runs, both panels are read again (F46.8).
+- **Explorer behaviour the design follows.** Anyone can check this on a Windows machine, so no
+  artifact is needed:
+  - the menu opens when the right button is released, at the pointer;
+  - right-clicking an item that is not selected gives that item's menu. Right-clicking an item
+    that is part of a multiple selection gives the menu for the whole selection;
+  - right-clicking empty space gives the folder's background menu: `New`, `Paste`, `Properties`,
+    and extension entries such as "Open in Terminal";
+  - Shift+right-click adds the "extended" entries, for example "Open PowerShell window here";
+  - Esc, a click outside the menu, or Alt closes the menu without doing anything;
+  - `Open` on a folder moves the Explorer window into that folder. It does not open a new window.
+- **Corrections of premises in the brief.** These are facts from Microsoft's documentation of the
+  shell, not from the reference app.
+  - *The app does not work out a multi-select intersection.* The brief describes Explorer's
+    multi-select menu as "only the subset of verbs common to every selected item". The app does
+    not compute that. It passes all the items, which are in one folder, to that folder's
+    `IShellFolder::GetUIObjectOf` in one call, and Windows' default context menu decides what to
+    show.
+    - Microsoft documents that this depends on each verb's registration (`MultiSelectModel`) and
+      mostly on the *first* item's file type. That is why Explorer passes the focused item first.
+    - The design does the same: the right-clicked row goes first (F46.3, Q264).
+  - *Forwarding window messages to `IContextMenu2`/`IContextMenu3` is required.*
+    - The shell fills the `Send to`, `Open with` and `New` submenus only when it receives
+      `WM_INITMENUPOPUP` through `IContextMenu2::HandleMenuMsg` or
+      `IContextMenu3::HandleMenuMsg2`.
+    - Without forwarding, those submenus show up empty, and the entries that extensions draw
+      themselves (often with icons) are blank.
+    - So forwarding is part of the base feature, not an extra (Q269).
+  - *The Windows 11 menu.*
+    - On Windows 11, a right-click in Explorer shows a new, compact menu. The classic menu is
+      behind "Show more options" (or Shift+F10).
+    - Explorer draws the compact menu itself, from packaged-app registrations, and no public API
+      lets another program show it.
+    - The public interfaces give the classic menu, which is what other file managers show. On
+      Windows 10 the two are the same (Q263).
+  - *A COM-interop crate is already in the build.*
+    - `Cargo.lock` already contains the `windows` crate 0.62.2. `trash` 5.2.9, `wgpu-hal`,
+      `accesskit_windows`, `gpu-allocator` and `pageant` pull it in.
+    - F39's Q198 turned down the `drag` crate partly because it "would pull in the large
+      `windows` crate". That crate is in fact compiled into the app today.
+    - A direct dependency on it adds no crate to the lock file, only feature modules (Q262).
+- **Under-documented, so assumed:**
+  - how a right-click maps onto this app's cursor and marks (Q264);
+  - `[..]` (Q265);
+  - panels whose rows have no shell items (Q266);
+  - `Open` on a folder (Q267);
+  - refreshing after an entry runs (Q268);
+  - the keyboard (Q271);
+  - errors (Q272);
+  - freezes and crash isolation (Q273);
+  - popups (Q274);
+  - the clipboard at exit (Q275).
+- **Platforms.** Windows only (Q81, Q261). Linux desktops have nothing equivalent. Nautilus and
+  Dolphin extensions are each that file manager's own plugin system, not a menu another program
+  can host.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1962,6 +2072,55 @@ both read from any `Read + Seek`, so a local path and a UNC path work the same w
   - Timestamps reuse `chrono` (local time, the inverse of Q217's reading rule).
   - The job reuses `jobs.rs` and `ops::scan::build_plan` unchanged. The dialog is plain egui:
     `TextEdit` plus `egui::ComboBox`, the same widget as the Settings theme combo.
+
+**F46 adds one direct dependency, but no new crate to the build (Q262).**
+
+| Crate | Purpose / reason |
+|---|---|
+| `windows` 0.62 *(Windows only)* | (F46) Typed bindings for the shell's COM interfaces (`IShellFolder`, `IContextMenu`, `IContextMenu2`, `IContextMenu3`) and the Win32 calls around them. It is Microsoft's own crate, generated from Windows' API metadata. So vtable layouts, GUIDs and signatures are right by construction, `cast()` does `QueryInterface`, and `Drop` releases every interface pointer. It is already in `Cargo.lock` at 0.62.2, through `trash`, `wgpu-hal`, `accesskit_windows`, `gpu-allocator` and `pageant`. |
+
+- **How it is added.**
+  - Under `[target.'cfg(windows)'.dependencies]`, with `version = "0.62"`, so Cargo unifies it
+    with the copy already in the lock file. A Linux build does not see it.
+  - Only these features are enabled:
+    - `Win32_Foundation`;
+    - `Win32_Graphics_Gdi`, for `ClientToScreen`;
+    - `Win32_System_Com`;
+    - `Win32_System_Ole`, for `OleFlushClipboard`;
+    - `Win32_UI_Shell`;
+    - `Win32_UI_Shell_Common`, for `ITEMIDLIST`;
+    - `Win32_UI_WindowsAndMessaging`, for `HMENU` and `TrackPopupMenuEx`;
+    - `Win32_UI_Input_KeyboardAndMouse`, for `GetKeyState`.
+  - Every name used here was checked in the 0.62.2 source in the local Cargo registry (a
+    dependency, not the reference app). `Win32/UI/Shell/mod.rs` declares `IContextMenu`,
+    `IContextMenu2`, `IContextMenu3`, `IShellFolder`, `CMINVOKECOMMANDINFOEX`,
+    `SHParseDisplayName`, `SHBindToParent`, `SHBindToObject`, `ILFree`, `SetWindowSubclass`,
+    `RemoveWindowSubclass` and `DefSubclassProc`, and `Cargo.toml` has each feature named above.
+  - T242 confirms the exact method signatures of 0.62.2 before it writes code against them.
+- **Why not write the bindings by hand, as every earlier Win32 call in this app is (Q83, Q119,
+  Q198, Q240).** F46 needs:
+  - three interfaces with eleven methods past `IUnknown`;
+  - `QueryInterface` for two optional interfaces;
+  - `IShellFolder` from two different routes;
+  - a window subclass procedure that calls back into COM while a system modal loop runs;
+  - two large `#[repr(C)]` structures, including `CMINVOKECOMMANDINFOEX` with both its ANSI and
+    its wide verb pointers.
+
+  Written by hand, that is several hundred lines of vtable-slot arithmetic. A wrong slot number
+  or a missed `Release` is undefined behaviour or a leak inside third-party extension code, and
+  nothing catches it at compile time. F39 was the opposite case: its only COM was one `Release`
+  call.
+- **`windows-sys` was also considered.** It has the functions and structures but no COM
+  interfaces, so the vtables would still be written by hand.
+- **Existing modules keep their own `extern "system"` blocks.** Moving `dnd/windows.rs`,
+  `icons/windows.rs` or any other module onto the crate is not part of F46.
+- **Nothing is shared with the icon code.**
+  - `icons/windows.rs` (F25, F26) asks `SHGetFileInfoW` about file *types*. It runs on a
+    background thread with its own COM apartment.
+  - A context menu must be built, shown and invoked on the UI thread, which owns the main window
+    (5.25).
+  - `dnd/windows.rs`'s `hresult_reason` and `wide_path` helpers are reused, so F46's error texts
+    read the same as F39.9's.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -8072,6 +8231,337 @@ answer):
     meta type, and `jobs.rs` stays generic (its module doc).
   - *Alternatives:* `Packing into <name>.zip` as the strip text; counting compressed bytes.
 
+### F46 - Windows' shell context menu on the panels (user request, not in SPEC.md)
+Source: the user's request (2.39). Nothing in `reference/` covers it, so every rule the user did
+not fix is our own choice (Q261-Q275). The mechanism is in 5.25. The tasks are T240-T244.
+
+A right-click on a panel row, or on the empty part of the list below the last row, opens Windows'
+own context menu for those items or for the panel's folder, at the pointer. Windows and the
+installed shell extensions build the menu, draw it, and carry out whatever is picked. The app adds
+no entries and draws nothing.
+
+Acceptance criteria:
+- F46.1 **Where a right-click opens a menu.**
+  - On a row of a panel's list, in any column, including the icon slot: an item menu (F46.3).
+  - On `[..]`: the background menu of the panel's folder (F46.4, Q265).
+  - On the empty part of the list below the last row, when the rows do not fill the list: the
+    background menu of the panel's folder (F46.4). The scroll bar does not count as empty area.
+    In a panel with no rows at all, the whole list area is empty area.
+  - Anywhere else, a right-click does nothing, as today. That covers the path header, the column
+    header, the status line, the drive selector, the operations strip, the command line and the
+    gaps between them.
+  - The menu opens when the right button is released over the row or area where it was pressed
+    (egui's `secondary_clicked`, so the pointer also moved less than egui's click distance). A
+    right-press that moves further, or that is released somewhere else, does nothing.
+    Right-button drags stay a non-goal (F39).
+- F46.2 **What happens first.** Exactly what a plain left click on the same spot does (F1.10):
+  - the panel becomes active, a Shift sweep ends, and a quick search closes;
+  - on a row, including `[..]`, the cursor moves to that row;
+  - on the empty area, the cursor does not move;
+  - marks never change, in either panel.
+  The menu appears two frames after the right-click, once that change has been painted. This is
+  F39's drag-out timing (Finding 65), and it means the cursor highlight is already on the right
+  row when the menu shows.
+- F46.3 **Which items an item menu is for.** This is F39.7's rule (Q264).
+  - If the clicked row is marked, the menu is for every marked row of that panel, in the panel's
+    shown order, except that the clicked row goes first.
+  - If the clicked row is not marked, the menu is for that row only, even when other rows are
+    marked. The other marks stay.
+  - The items are handed to Windows together, as one selection in one folder. Windows decides
+    which entries the menu has. For several items it is Windows' own multiple-selection menu, as
+    in Explorer. The app never filters, merges or reorders entries.
+  - Example: in `D:\a`, `x.txt` and `y.txt` are marked.
+    - Right-clicking `y.txt` opens the menu for `y.txt` and `x.txt`, in that order, and the
+      cursor moves to `y.txt`.
+    - Right-clicking the unmarked `z.txt` opens the menu for `z.txt` alone. `x.txt` and `y.txt`
+      stay marked.
+- F46.4 **The background menu.**
+  - It is the menu Windows gives for the folder itself, as a background. Typically that is
+    `New`, `Paste`, `Paste shortcut` and `Properties`, plus the entries of extensions registered
+    for folder backgrounds, for example "Open in Terminal" or "Git Bash Here".
+  - Explorer's own view entries (View, Sort by, Group by, Refresh, Undo) are not in it (2.39,
+    non-goals).
+  - `Paste` pastes into the panel's folder.
+  - A drive root (`C:\`) and a share root (`\\srv\share`) get their background menus like any
+    other folder.
+- F46.5 **The menu itself.**
+  - It is a native Windows popup menu, in Windows' own style, theme and language.
+  - Its top-left corner is at the point where the right button was released. Windows moves or
+    flips it to keep it on screen.
+  - The default entry is bold, as Windows sets it.
+  - `Send to`, `Open with` and `New` open their submenus with their usual contents. Entries that
+    extensions draw themselves, often with icons, are drawn (Q269).
+  - Holding Shift at the right-click adds Windows' extended entries, as Shift+right-click does in
+    Explorer (Q270).
+  - `Rename` is not offered (Q270).
+  - Either mouse button picks an entry. The keyboard works inside the menu as in any Windows
+    menu: the arrows, Enter, the underlined access keys and Esc.
+  - Esc, a click anywhere outside the menu, Alt, or switching to another program closes it
+    without doing anything (F46.7).
+  - While the menu is open, the app's windows do not repaint and do not react to input, because
+    Windows runs its own menu loop on the UI thread (Q273). A running job keeps working, and its
+    progress shows again once the menu closes.
+- F46.6 **Picking an entry.** Windows, or the extension that owns the entry, carries it out inside
+  the app's process, exactly as it would for Explorer. Any question, progress or error appears in
+  their own windows. For example:
+  - `Open`, or a program under `Open with`, opens the files in that program;
+  - `Delete` sends the items to the Recycle Bin, with Windows' own confirmation if the user's
+    Windows settings ask for one. Shift held while picking it deletes them for good, as Windows
+    decides. This is not F5: there is no F5 dialog and no job in the operations strip or the
+    Queue window;
+  - `Cut` and `Copy` put the items on the Windows clipboard, where Explorer can paste them.
+    `Paste` in a background menu pastes what Explorer, or this menu, copied into the panel's
+    folder, with Windows' own progress window;
+  - `Properties` opens Windows' properties window for the items;
+  - `Send to` > `Compressed (zipped) folder`, `Create shortcut`, `New` > `Folder` and extension
+    entries (for example 7-Zip's "Add to archive...") do their usual work;
+  - the one exception is `Open` on a single folder, which opens that folder in the panel (F46.9).
+- F46.7 **Closing without picking.**
+  - Nothing happens: no refresh and no message. The cursor and marks stay as F46.2 left them.
+  - The next click after the menu closes is an ordinary click. egui never treats a button as
+    still held (F39.8's rule).
+- F46.8 **After an entry has run** (Q268).
+  - As soon as the entry's call returns, both panels are read again. This is F1.16's re-read:
+    cursors are kept, and marks whose files are gone are dropped. Unlike after our own jobs, no
+    mark is cleared, because the app cannot know what the entry did.
+  - Many entries finish later, in their own windows: a Delete confirmation, a Paste progress
+    window, 7-Zip's dialog. So both panels are read once more the next time the main window
+    regains focus after the entry ran. This happens once per entry. Later focus changes do not
+    refresh.
+  - A panel in a share is read in the background, as every share refresh is (F23.9).
+  - Changes after that, by the entry or by another program, are not noticed until the next
+    navigation or operation (Q16 stands).
+- F46.9 **`Open` on a folder** (Q267).
+  - When all of these hold, the app does not hand the entry to Windows:
+    - the picked entry's verb is `open`;
+    - the menu is for exactly one item;
+    - that item is a folder (a `[name]` row).
+    Instead, the app opens the folder in the panel exactly as Enter on that row does (F1.10,
+    with F23 and F40 unchanged). The panel moves into the folder, and no Explorer window opens.
+  - Every other entry on a folder goes to Windows, including `Open in new window` and extension
+    entries.
+  - `Open` on a file always goes to Windows. That gives the same result as Enter (F38), except
+    for `.zip` and `.7z` files: from the menu, Windows' association opens them, as in Explorer.
+    F40's in-panel browsing stays on Enter and double-click.
+- F46.10 **Panels and states with no menu.** In these cases no menu and no message appear
+  (Q266, Q274):
+  - The panel is inside an archive (F40) or on a remote server (F41), or it shows a server's
+    share list (F23.14). F46.2 still happens.
+  - A modal dialog is open. Nothing happens at all, not even F46.2, as for every click (F1.10).
+  - The drive menu, the bookmark popup or the history popup is open, or the path field is in
+    edit mode. Nothing happens apart from what those already do on a click outside them
+    (F20.5, F24.8, F30, F23.2), which is unchanged.
+  - The panel moved to another folder, or a dialog opened, between the right-click and the
+    moment the menu would appear (F46.2's two frames). The request is dropped.
+  - The app runs on macOS or Linux. F46.2 happens, and nothing else (F46.13).
+  A panel whose navigation is still pending (F23.9) does get a menu, for the folder it still
+  shows, as F39.1 does for drops.
+- F46.11 **Errors.**
+  - The menu cannot be built. For example, a row's file was deleted or renamed outside the app
+    after the last refresh, or the share is no longer reachable. An Error dialog shows
+    `Cannot show the context menu for "<path>": <reason>`, and no menu appears.
+    - `<path>` is the first item that failed, or the folder for a background menu, in its shown
+      form (F23.6).
+    - `<reason>` is formatted as F39.9 formats it.
+  - The main window's handle is not available: the same dialog, with the reason
+    `the main window is not available` (F39's wording).
+  - An entry that fails, or that the user cancels, after it was picked shows nothing from the
+    app. The entry's owner reports its own errors (Q272). F46.8's refreshes still happen.
+- F46.12 **Network shares.**
+  - Rows and the background of a folder in an open share (F23) get their menus like local ones,
+    through their UNC paths.
+  - Building the menu for a slow or unreachable share takes as long as Windows takes, and the app
+    does not respond meanwhile (Q273). Explorer behaves the same.
+- F46.13 **Platforms.** Windows only in this pass (Q81, Q261). On macOS and Linux the app builds
+  and runs, a right-click does F46.2, and nothing else happens (`NoShellMenu`, 5.25).
+- F46.14 **Unchanged.**
+  - Left click, double-click, Ctrl+click and left-button drag (F1.10, F1.12, F38, F39). A left
+    click on the empty list area still does nothing.
+  - Every key, including F44's list, because no key is added.
+  - F5-F8 with their dialogs and jobs, the operations strip, and the Queue window.
+
+Judgment calls. The user's request leaves these open. Each is an assumption, not a confirmed
+answer:
+- **Q261 - Platform scope.** *Assumption:* Windows only. On macOS and Linux a right-click only
+  activates the panel and moves the cursor (F46.2), through `NoShellMenu`.
+  - This is Q81's "Windows first", and the shape F23 and F39 shipped with.
+  - The request is specifically "the real OS shell context menu that shell extensions add
+    themselves to". Linux has no such menu for another program to host. Nautilus and Dolphin
+    extensions are each that file manager's own plugin system, not a shared, hostable menu.
+    macOS's Finder has no hostable menu either.
+  - *Alternatives:*
+    - a small app-drawn fallback menu off Windows (Open, Copy path, Properties-like info). That
+      is a different feature, which the user did not ask for;
+    - no right-click handling at all off Windows, not even F46.2.
+  - *Decided by the user (Q261):* Windows only, with F46.2 (activate the panel, move the cursor)
+    still happening on macOS and Linux.
+- **Q262 - How to talk to COM.** *Assumption:* depend directly on Microsoft's `windows` crate,
+  0.62, Windows only, with the eight features listed in section 3, for the new
+  `shellmenu/windows.rs` only. Every other module keeps its own `extern "system"` blocks.
+  - The facts are in 2.39 and section 3. The crate is already compiled into the app (0.62.2 in
+    `Cargo.lock`, through five existing dependencies), so the extra cost is compile time for a
+    few feature modules, not a new supplier.
+  - The COM surface is about three times F39's. It also calls back into COM from a window
+    procedure inside a system modal loop, where hand-written vtable slots are hardest to get
+    right and hardest to test.
+  - Q83, Q119, Q198 and Q240 picked hand-written blocks for one to six plain functions each, and
+    those choices stand for their own modules.
+  - This is a real change of policy for one module, so the user should confirm it.
+  - *Alternatives:*
+    - hand-written vtables, about 400-600 lines of `unsafe`, matching the project's style;
+    - `windows-sys`, which gives the functions and structures but no interfaces;
+    - also moving `dnd/windows.rs` onto the crate in a later cleanup task.
+  - *Decided by the user (Q262):* depend directly on the `windows` crate 0.62, as this section
+    proposes, rather than hand-rolling the vtables.
+- **Q263 - The Windows 11 menu.** *Assumption:* the classic menu is shown on every Windows
+  version. On Windows 11 that is the menu Explorer shows under "Show more options".
+  - The compact Windows 11 menu is drawn by Explorer itself, and there is no public API for
+    another program to show it.
+  - Some entries that apps register only for the compact menu (through packaged
+    `IExplorerCommand` handlers) may be missing from the classic menu. That is the same in
+    Explorer's own "Show more options".
+  - *Alternatives:* none through public, documented interfaces. Imitating the compact menu with
+    our own drawing would break the "not invented by this app" rule.
+- **Q264 - Which rows, in which order, and multi-select.** *Assumption:* F39.7's rule.
+  - A marked row means all marked rows. An unmarked row means only that row. Marks never change,
+    and the cursor moves to the clicked row.
+  - The clicked row goes first, then the rest in shown order.
+  - Windows alone decides the menu's entries for several items. The app never computes an
+    intersection (2.39).
+  - In this app the marks and the cursor are separate, unlike Explorer's single selection. F39.7
+    already maps "right-clicking an item outside the selection" onto that model, and the context
+    menu should not differ from a drag. Putting the clicked item first matches Explorer, which
+    passes the focused item first, and Windows bases a multiple-selection menu mostly on the
+    first item.
+  - *Alternatives:*
+    - Explorer's literal behaviour: right-clicking an unmarked row clears all marks first;
+    - always F1.13's targets (the marks, otherwise the cursor row), whichever row was clicked;
+    - the shown order with no reordering.
+- **Q265 - `[..]`.** *Assumption:* the background menu of the panel's own folder. The cursor
+  moves to `[..]`.
+  - Explorer has no `..` item. Right-clicking `[..]` most plausibly means "this folder" in an
+    app where the list's own empty area is often scrolled out of sight.
+  - *Alternatives:* the item menu of the parent folder (what `[..]` points to); no menu.
+- **Q266 - Panels with no shell items.** *Assumption:* no menu and no message in an archive
+  panel (F40), a remote panel (F41) or a share list (F23.14). F46.2 still happens.
+  - An archive's members and remote files have no Windows path the shell can parse. Windows'
+    own "Compressed Folders" cannot open 7z, and F40's paths are not its paths.
+  - A share list's rows are shares, whose menu (map a drive, disconnect) is outside F23's scope
+    (Q91).
+  - A right-click that silently does nothing is common in Windows programs. An Error dialog on
+    every right-click would get in the way.
+  - *Alternatives:*
+    - an Error dialog explaining why;
+    - share menus in a share list;
+    - for `.zip` panels, the shell's own Compressed Folders items.
+- **Q267 - `Open` on a folder.** *Assumption:* a single folder with the verb `open` is opened in
+  the panel, as Enter does, and every other verb goes to Windows.
+  - In Explorer, `Open` on a folder moves the window in place. Handing it to Windows from here
+    would open a separate Explorer window, which is "the same menu" but not "the same
+    behaviour".
+  - Only the verb `open` is checked, through `IContextMenu::GetCommandString(GCS_VERBW)`, so
+    localized menus work too.
+  - *Alternatives:*
+    - never intercept, so `Open` on a folder opens an Explorer window;
+    - also intercept `Open` on `.zip`/`.7z` and browse them as F40 does;
+    - also intercept `Delete` and route it to F5's dialog and job.
+  - *Decided by the user (Q267):* only `Open` on a single folder is intercepted, as this section
+    proposes. `Delete` from the menu goes straight to Windows' Recycle Bin/confirmation, not
+    F5's dialog and job.
+- **Q268 - Refreshing after an entry runs.** *Assumption:* both panels are read once as soon as
+  the entry's call returns, and once more the next time the main window regains focus. Marks are
+  kept, apart from F1.16's pruning.
+  - Many entries finish after their call returns, in a window of their own (Delete's
+    confirmation, Paste's progress, 7-Zip). Coming back to the app is the natural moment their
+    result exists.
+  - The main window already detects regaining focus (`regained_focus` in `ui/mod.rs`, used by
+    F18.5), so this costs one flag.
+  - It needs no file-system watcher, which Q16 rules out.
+  - *Alternatives:*
+    - timed re-reads (for example at 1 s and 3 s);
+    - a watcher on the two panel folders while an entry is outstanding (reverses Q16 in part);
+    - only the immediate re-read;
+    - a refresh key (Ctrl+R), which Q16 left for a later request.
+- **Q269 - Forwarding menu messages, owner-drawn entries and help text.** *Assumption:*
+  - While the menu is open, `WM_INITMENUPOPUP`, `WM_MEASUREITEM`, `WM_DRAWITEM` and `WM_MENUCHAR`
+    are forwarded. They go to `IContextMenu3::HandleMenuMsg2` when Windows' menu object has it,
+    or else to `IContextMenu2::HandleMenuMsg` (which has no `WM_MENUCHAR`).
+  - They are caught through a window subclass installed on the main window only for the duration
+    of `TrackPopupMenuEx` (`SetWindowSubclass`/`RemoveWindowSubclass`).
+  - `WM_MENUSELECT` help text is not shown. The app has no status bar line meant for it, and
+    showing it would need repaints that cannot happen while the menu loop runs (F46.5).
+  - Forwarding is required for the `Send to`, `Open with` and `New` submenus to have any contents
+    (2.39), and for extensions' self-drawn entries with icons.
+  - A temporary subclass of the main window is the approach Microsoft's hosting guidance uses.
+    The messages must reach the window that owns the menu, which has to be the foreground
+    window, and that is the main window the user just clicked.
+  - *Alternatives:*
+    - a hidden helper window of our own as the menu's owner. That avoids touching winit's window,
+      but needs `SetForegroundWindow` on the helper, which takes focus from the main window and
+      makes its title bar flicker;
+    - no forwarding, which leaves the submenus empty (rejected);
+    - showing help text in the status line.
+- **Q270 - Rename and extended entries.** *Assumption:*
+  - `QueryContextMenu` gets `CMF_NORMAL`, plus `CMF_EXTENDEDVERBS` when Shift was held at the
+    right-click. Never `CMF_CANRENAME`, so Windows leaves `Rename` out.
+  - `Rename` on Windows' menu asks its host to start an in-place edit, and this app has no rename
+    (a non-goal since F1). Offering an entry that does nothing would be worse than leaving it
+    out.
+  - *Alternatives:* offer `Rename` and answer it with a new rename dialog of our own (a new
+    feature); never pass `CMF_EXTENDEDVERBS`.
+- **Q271 - Opening the menu from the keyboard.** *Assumption:* not in this pass. The user asked
+  for a right-click.
+  - egui 0.36.2's `Key` has no Menu (Apps) key (checked in its `data/key.rs`). Shift+F10 is free
+    in `map_key`, so a later pass could add a `Command::ContextMenu` on Shift+F10 that opens the
+    menu for F1.13's targets, at the cursor row's left edge.
+  - *Alternatives:* add Shift+F10 now (a `Command` variant, a `KEY_HELP` row, and a position
+    taken from the cursor row's rectangle); also catch the Menu key through a raw `WM_CONTEXTMENU`
+    in the subclass.
+- **Q272 - Errors.** *Assumption:*
+  - A failure to *build* the menu is an Error dialog with F46.11's text. That happens before
+    anything has run, so the user would otherwise see a right-click that silently does nothing.
+  - A failure from `InvokeCommand` is silent. Handlers show their own errors, and a user
+    cancelling a handler's own dialog comes back as an error code (`ERROR_CANCELLED`, `E_ABORT`)
+    that must not become an app error. Explorer also shows nothing of its own in that case.
+  - *Alternatives:* show every `InvokeCommand` failure except the two cancel codes; build
+    failures silent too.
+- **Q273 - Freezes, the UI thread, and crashing extensions.** *Assumption:* accepted, as in Q200.
+  - The menu is built, shown and run on the UI thread. That is required: the owner window, its
+    menu loop and the shell's apartment (`OleInitialize`, done by winit) all belong to that
+    thread.
+  - So the app does not repaint while:
+    - Windows and the extensions build the menu (slow on an unreachable share, or with a slow
+      extension);
+    - the menu is open;
+    - a picked entry runs synchronously.
+  - winit buffers events meanwhile, which was checked for F39 (Q200).
+  - Third-party extensions run inside the app's process, as they do inside Explorer. A faulty one
+    can crash the app. That is a native fault, not a Rust panic, so T231's panic log does not
+    record it.
+  - *Alternatives:* host the menu in a separate helper process (far more code, and the menu
+    could no longer be owned by the main window); a timeout (impossible inside an in-process COM
+    call).
+- **Q274 - Popups, the path field and dialogs.** *Assumption:* while a modal dialog is open, a
+  right-click does nothing. While the drive menu, the bookmark popup or the history popup is
+  open, or the path field is in edit mode, no menu opens. Their own click-outside rules decide,
+  unchanged, whether they close.
+  - Each of those already owns the keyboard and has its own rules for clicks outside it. A
+    native menu opening over them would leave two popups on screen at once.
+  - *Alternatives:* close the popup, as a left click outside it does, and open the menu in the
+    same gesture.
+- **Q275 - The clipboard after the app exits (needs a hand check).** *Assumption:* the app calls
+  `OleFlushClipboard` once when it exits, and ignores the result.
+  - `Cut` and `Copy` from Windows' menu put a data object on the clipboard that lives inside our
+    process. Microsoft documents that such data stops being available when the process that put
+    it there ends, unless it was flushed.
+  - So without the flush, copying a file from our menu and then closing the app would leave
+    nothing to paste in Explorer.
+  - `OleFlushClipboard` acts only when the clipboard holds a data object from this process. T242
+    must confirm in Microsoft's current documentation that it is harmless otherwise, and T244
+    checks it by hand.
+  - *Alternatives:* no flush, accepting the loss; flush only if a `copy`/`cut` verb ran this
+    session.
+
 ## 5. Architecture
 
 ```
@@ -14120,6 +14610,279 @@ Rules:
   N bytes. Access denied when creating the file is tested with a target folder deleted after the
   dialog. A locked old target is tested by opening it with `OpenOptionsExt::share_mode(0)` so
   the rename fails. Real removable media and real permission ACLs are checked by hand only.
+
+### 5.25 Additions and rules for F46 (Windows' shell context menu)
+
+New and changed files:
+
+```
+Cargo.toml           # [target.'cfg(windows)'.dependencies] windows = { version = "0.62",
+                     #   features = [the eight in section 3] } (Q262)
+src/
+  lib.rs             # pub mod shellmenu;
+  shellmenu/
+    mod.rs           # (new, egui-free) ContextTarget, MenuRequest, menu_items(), MenuOutcome,
+                     #   ShellMenuError, ShellMenu trait, NoShellMenu; its tests
+    windows.rs       # (new) #[cfg(windows)] ShellContextMenu: prepare(), track(),
+                     #   menu_subclass_proc, flush_clipboard(); Windows-only tests of prepare()
+  dnd/windows.rs     # hresult_reason() and wide_path() become pub(crate); no behaviour change
+  app.rs             # AppState::context_click, context_menu_finished, context_menu_failed,
+                     #   main_window_focus_regained; fields pending_context_menu, refresh_on_focus
+  ui/
+    panel_view.rs    # ContextClick, PanelOutput::context_click; secondary click on rows and
+                     #   on the empty list area
+    mod.rs           # ContextMenuStage; CommanderApp::shell_menu; the call; the synthetic
+                     #   releases; the focus-regained hook; on_exit's clipboard flush
+  main.rs            # installs ShellContextMenu on Windows
+tests/
+  app.rs             # context_click / context_menu_finished / main_window_focus_regained cases
+```
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// shellmenu/mod.rs (egui-free, unit-testable; `thiserror` not needed - plain data)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextTarget { Row(usize), Background }
+
+/// Everything the menu needs, fixed at the right-click (as `DragOut` is for F39).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuRequest {
+    pub side: Side,
+    pub folder: PathBuf,        // the panel's real `path` at the click
+    pub folder_shown: String,   // display_path (F23.6), for F46.11's texts
+    pub names: Vec<String>,     // F46.3's order, clicked row first; empty = background menu
+    pub single_dir: bool,       // exactly one name, and it is an EntryKind::Dir (F46.9)
+    pub extended: bool,         // Shift held at the right-click (F46.5, Q270)
+    pub client_pos: (f32, f32), // release point, main window client area, physical pixels
+}
+
+/// F46.1, F46.3, Q264, Q265. Pure; never touches the file system.
+/// Row(r) on a File/Dir: (names, single_dir) by F46.3. Row(r) on `[..]` and Background:
+/// (vec![], false). None for an out-of-range Row.
+pub fn menu_items(panel: &PanelState, target: ContextTarget) -> Option<(Vec<String>, bool)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuOutcome {
+    Dismissed,   // F46.7: TrackPopupMenuEx returned 0
+    Invoked,     // F46.6/F46.8: an entry was handed to InvokeCommand (whatever it returned, Q272)
+    OpenFolder,  // F46.9: `open` on a single_dir request; nothing was invoked
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellMenuError { pub path: String /* shown form */, pub reason: String }
+
+pub trait ShellMenu {
+    /// Builds, shows and (unless OpenFolder) invokes the menu. Blocks the UI thread while the
+    /// menu is built, while it is open and while a synchronous entry runs (Q273).
+    /// `hwnd` is the main window's raw HWND (CommanderApp::main_hwnd, as for DragSource).
+    fn show(&mut self, hwnd: Option<isize>, req: &MenuRequest)
+        -> Result<MenuOutcome, ShellMenuError>;
+    /// Q275: called once from CommanderApp::on_exit. Default: nothing.
+    fn flush_clipboard(&mut self) {}
+}
+pub struct NoShellMenu;        // show() -> Ok(Dismissed), touches nothing (non-Windows, tests)
+
+// shellmenu/windows.rs (#[cfg(windows)])
+pub struct ShellContextMenu;
+impl ShellContextMenu {
+    /// No UI: PIDLs, IShellFolder, IContextMenu, a filled HMENU. Tests call this directly.
+    pub(crate) fn prepare(&self, hwnd: Option<isize>, req: &MenuRequest)
+        -> Result<PreparedMenu, ShellMenuError>;
+}
+pub(crate) struct PreparedMenu { /* IContextMenu, Option<IContextMenu2>, Option<IContextMenu3>,
+                                    HMENU (DestroyMenu on Drop) */ }
+impl PreparedMenu {
+    /// Test helper too: the canonical verb of every command in the menu, submenus included,
+    /// via GetMenuItemCount/GetMenuItemInfoW + GetCommandString(GCS_VERBW). None where it fails.
+    pub(crate) fn verbs(&self) -> Vec<Option<String>>;
+}
+impl ShellMenu for ShellContextMenu { /* prepare, then track */ }
+
+// app.rs (additions)
+impl AppState {
+    /// F46.2, F46.10: activation/cursor exactly as a click, then pending_context_menu.
+    pub fn context_click(&mut self, side: Side, target: ContextTarget, extended: bool,
+                         client_pos: (f32, f32));
+    /// F46.7-F46.9.
+    pub fn context_menu_finished(&mut self, req: &MenuRequest, outcome: MenuOutcome);
+    /// F46.11: "Cannot show the context menu for \"<path>\": <reason>".
+    pub fn context_menu_failed(&mut self, e: ShellMenuError);
+    /// F46.8's second re-read; ui/mod.rs calls it on every focus-regained frame.
+    pub fn main_window_focus_regained(&mut self);
+}
+// AppState fields: pub pending_context_menu: Option<MenuRequest> (set by context_click, taken by
+// ui/mod.rs two frames later, the pending_drag_out convention); refresh_on_focus: bool (private).
+
+// ui/panel_view.rs
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextClick { pub target: ContextTarget, pub pos: egui::Pos2 /* points */,
+                          pub shift: bool }
+// PanelOutput gains: pub context_click: Option<ContextClick>
+// CommanderApp gains: shell_menu: Box<dyn ShellMenu> (NoShellMenu by default, as drag_source),
+// context_menu_stage: ContextMenuStage (Idle / Armed / Shown, DragOutStage's shape).
+```
+
+Rules:
+- **Where the native menu sits in the UI state (why it is not a `Dialog`).**
+  - A `Dialog` is drawn by egui every frame and takes the keyboard through `map_dialog_key`. The
+    shell menu is a Win32 `HMENU` that `TrackPopupMenuEx` shows and runs in its own modal loop,
+    inside a single call. No egui frame runs while it is open, so there is nothing to draw and no
+    input to route.
+  - So it is modelled like F39's drag out, the other "OS modal loop inside a frame" in this app:
+    1. a request field on `AppState` (`pending_context_menu`, egui-free);
+    2. a staging state machine on `CommanderApp` (`ContextMenuStage`);
+    3. one blocking trait call (`ShellMenu::show`);
+    4. a result method back on `AppState`.
+  - It never sets `AppState::dialog`, so `dispatch`'s "a dialog is open" guards never see it.
+  - Whatever F46.11 opens is an ordinary `Dialog::Error`, after the call has returned.
+- **`AppState::context_click`, in this order.**
+  1. A modal dialog is open: return (F46.10).
+  2. `drive_menu`, `bookmark_menu` or `history_menu` is `Some`, or `path_edit` is `Some`: return
+     (Q274). Their own click-outside handling in `ui/` is untouched.
+  3. `Row(r)`: `self.click_row(side, r)`. `Background`: `self.activate_panel(side)` (F46.2).
+  4. The panel's `archive` or `remote` is set, or `share_list_server(side)` is `Some`: return
+     (F46.10).
+  5. `menu_items(panel, target)` is `None`: return.
+  6. `pending_context_menu = Some(MenuRequest { .. })`, with `folder = panel.path.clone()`,
+     `folder_shown = self.display_path(&folder)` and the rest from the arguments.
+- **`AppState::context_menu_finished`.**
+  - `Dismissed`: nothing.
+  - `Invoked`: `let _ = self.refresh_side(Side::Left, None); let _ = self.refresh_side(Side::Right,
+    None);` (the `on_job_events` pattern). Then `refresh_on_focus = true`. No marks are cleared.
+  - `OpenFolder`: only when `side_panel(req.side).path == req.folder`. Find `req.names[0]` in
+    that panel's entries by exact name. If it is found, `double_click_row(req.side, idx)`,
+    which is Enter's path with all of F23, F38 and F40 unchanged. If it is not found, nothing.
+- **`AppState::main_window_focus_regained`.** If `refresh_on_focus` is set: clear it, then re-read
+  both panels as `Invoked` does. Otherwise nothing.
+- **`ui/panel_view.rs`.**
+  - Rows: the row response already senses `Sense::CLICK | Sense::DRAG`. When
+    `resp.secondary_clicked()`, set `context_click = Some(ContextClick { target: Row(idx), pos:
+    <the pointer's interact position>, shift: <ui.input modifiers.shift> })`. `click_outcome` is
+    unchanged, because `clicked()` and `double_clicked()` are primary-only in egui.
+  - The empty area:
+    - After the table body, when the last drawn row's bottom is above the list's bottom, call
+      `ui.interact(rect, id.with("context_empty_area"), Sense::CLICK)`.
+    - `rect` runs from the last row's bottom to the list's bottom, and spans the rows' own
+      x-range, so the scroll bar is not part of it.
+    - With no rows at all, it is the whole list body.
+    - Use `Sense::CLICK`, never `Sense::click()`. The latter adds `FOCUSABLE`, and table widgets
+      must not take focus (the 5.19 note on rows).
+    - Only `secondary_clicked()` is read on it, which gives `ContextTarget::Background`. A primary
+      click there must stay a no-op, and a test proves it.
+  - The panel never decides whether a menu is allowed. `AppState::context_click` does (F46.10),
+    so `panel_view.rs` stays free of panel-kind logic.
+- **`ui/mod.rs`, per frame.**
+  1. For each side's `PanelOutput::context_click`, call `state.context_click(side, c.target,
+     c.shift, (c.pos.x * ppp, c.pos.y * ppp))`, where `ppp = ctx.pixels_per_point()`. This goes
+     next to `apply_click`/`apply_drag_start`.
+  2. The staging is `DragOutStage`'s timing (5.19, Finding 65), with its own
+     `ContextMenuStage`:
+     - the frame `pending_context_menu` becomes `Some` goes `Idle` -> `Armed`;
+     - the next frame goes `Armed` -> `Shown`;
+     - on the `Shown` frame, take the request. Drop it with no OS call if a dialog is now open,
+       or if `side_panel(req.side).path != req.folder` (F46.10). Otherwise call
+       `self.shell_menu.show(self.main_hwnd, &req)`;
+     - `Ok(o)` goes to `state.context_menu_finished(&req, o)`, and `Err(e)` goes to
+       `state.context_menu_failed(e)`;
+     - then go back to `Idle` and call `ctx.request_repaint()`.
+  3. After `show` returns, record which pointer buttons egui still reports as down. The next
+     frame's `raw_input_hook` inserts a release for each of them at the *front* of the events.
+     This is F39's `release_pending`, extended to the secondary button, and it follows F39's
+     front-insertion rule. The menu loop may swallow a button-up (F46.7).
+  4. Where `regained_focus` is computed (the F18.5 drive-list code), call
+     `state.main_window_focus_regained()` whenever it is true, in both drive-selector modes.
+  5. `on_exit`: call `self.shell_menu.flush_clipboard()` after the F33 save (Q275).
+- **`ShellContextMenu::prepare` (Windows).** Everything runs on the UI thread. That thread's
+  apartment is already initialised by winit's `OleInitialize` (5.19 "OLE and winit"), so F46
+  never calls `CoInitializeEx` and never runs on another thread.
+  - Item menu (`names` not empty):
+    1. `SHParseDisplayName(folder.join(name))` for each name, giving absolute PIDLs.
+    2. `SHBindToParent::<IShellFolder>(pidls[0], &mut child0)` gives the folder's
+       `IShellFolder`.
+    3. The child IDs are `ILFindLastID` of each absolute PIDL. All the names come from one
+       panel, so they share that parent.
+    4. `IShellFolder::GetUIObjectOf(hwnd, children, IContextMenu)`.
+  - Background menu (`names` empty):
+    1. `SHParseDisplayName(folder)`.
+    2. `SHBindToObject::<IShellFolder>(None, pidl, None)`. A null parent means the desktop, so
+       this works for drive and share roots too.
+    3. `IShellFolder::CreateViewObject(hwnd, IContextMenu)`.
+  - Then:
+    - `CreatePopupMenu()`;
+    - `QueryContextMenu(hmenu, 0, ID_FIRST = 1, ID_LAST = 0x7FFF, flags)`, where `flags` is
+      `CMF_NORMAL`, plus `CMF_EXTENDEDVERBS` when `req.extended`. Never `CMF_CANRENAME`,
+      `CMF_DEFAULTONLY`, `CMF_NODEFAULT` or `CMF_EXPLORE` (Q270);
+    - `cast::<IContextMenu3>()`, then `cast::<IContextMenu2>()`, keeping whichever succeed.
+  - Failures:
+    - Any failing call gives `ShellMenuError`. `path` is `folder_shown` joined with the name
+      being parsed (or `folder_shown` alone for the background), and `reason` is
+      `hresult_reason(err.code().0)`.
+    - `hwnd == None` gives the reason `the main window is not available` before anything is
+      parsed.
+  - Clean-up: a guard `ILFree`s every PIDL on every path. `PreparedMenu`'s `Drop` destroys the
+    `HMENU`. The crate's own `Drop` releases the interfaces, and the last release happens only
+    after `InvokeCommand` has returned.
+- **`ShellContextMenu` tracking (Windows), after `prepare`.**
+  1. `POINT` = `req.client_pos` rounded, then `ClientToScreen(hwnd, &mut pt)`.
+  2. `SetWindowSubclass(hwnd, menu_subclass_proc, SUBCLASS_ID, &forward as *const _ as usize)`.
+     `forward` is a stack value holding the optional `IContextMenu2`/`IContextMenu3`. A guard
+     calls `RemoveWindowSubclass` on every path, right after step 3, while `forward` is still
+     alive.
+  3. `TrackPopupMenuEx(hmenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, None)`.
+     - `0` means `Dismissed`.
+     - The main window is already the foreground window (the user just clicked it), so there is
+       no `SetForegroundWindow` and no `WM_NULL` trick. Those are for notification-area icons.
+  4. `offset = cmd - ID_FIRST`. The verb is `GetCommandString(offset, GCS_VERBW, buf[256])`,
+     and a failure means "no verb". If the verb equals `open` (ASCII case-insensitive) and
+     `req.single_dir`, return `OpenFolder` without invoking anything (F46.9).
+  5. Otherwise call `InvokeCommand` with a zeroed `CMINVOKECOMMANDINFOEX`:
+     - `cbSize`;
+     - `fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE`, plus `CMIC_MASK_SHIFT_DOWN` /
+       `CMIC_MASK_CONTROL_DOWN` when `GetKeyState(VK_SHIFT)` / `GetKeyState(VK_CONTROL)` is
+       negative at this moment;
+     - `hwnd`;
+     - `lpVerb = offset` as `MAKEINTRESOURCEA` and `lpVerbW = offset` as `MAKEINTRESOURCEW`;
+     - `lpDirectoryW` = the folder (wide, NUL-terminated, kept alive for the call);
+     - `nShow = SW_SHOWNORMAL`;
+     - `ptInvoke = pt`.
+     No `CMIC_MASK_ASYNCOK` and no `CMIC_MASK_NOASYNC`, so each handler runs as it does under
+     Explorer. The `HRESULT` is ignored (Q272), and the result is `Invoked`.
+- **`menu_subclass_proc`** (`unsafe extern "system"`, never panics: no `unwrap`, no indexing that
+  can fail).
+  - `WM_INITMENUPOPUP`, `WM_MEASUREITEM` and `WM_DRAWITEM` (both only with `wParam == 0`, which
+    means "from a menu") and `WM_MENUCHAR`:
+    - with `IContextMenu3`: `HandleMenuMsg2(msg, wparam, lparam, &mut lresult)`. On success,
+      return `lresult`;
+    - otherwise, with `IContextMenu2`, and not for `WM_MENUCHAR`: `HandleMenuMsg`. On success,
+      return `0` for `WM_INITMENUPOPUP` and `1` (TRUE) for `WM_MEASUREITEM`/`WM_DRAWITEM`.
+  - Everything else, and anything the menu object did not handle, goes to `DefSubclassProc`,
+    which passes it to winit unchanged.
+  - The procedure is installed only for the duration of step 3 (Q269). egui/winit have no
+    owner-drawn controls, so `wParam == 0` messages cannot belong to anything else.
+- **Clipboard (Q275).** `ShellContextMenu::flush_clipboard` calls `OleFlushClipboard()` and drops
+  the result.
+- **Threading and safety.**
+  - The only blocking is the calls Windows itself makes inside `prepare`, `TrackPopupMenuEx` and
+    `InvokeCommand`, on the UI thread, by necessity (Q273).
+  - winit buffers events meanwhile and defers `WM_PAINT` (checked for F39, Q200), so re-entering
+    the app from inside the menu loop is not possible.
+  - Every `unsafe` block has a `// SAFETY:` comment.
+- **Spacing invariant (F19.7).** Nothing is drawn by egui for F46, and no layout changes. The
+  empty-area `interact` allocates no space.
+- **Testing (headless, CLAUDE.md).**
+  - `menu_items` and every `AppState` method are tested without Windows, through `NoShellMenu`
+    or a fake `ShellMenu` that records its `MenuRequest` and returns a chosen result.
+  - UI tests feed synthetic `egui::Event::PointerButton { button: Secondary, .. }` press/release
+    pairs through `CommanderApp::frame` (`ctx.run` with a synthetic `RawInput`, no real window).
+  - `ShellContextMenu::prepare` and `PreparedMenu::verbs` get Windows-only unit tests on tempdir
+    files. They load the machine's real shell extensions through `QueryContextMenu`, which is
+    documented as building a menu only.
+  - **No test may call `TrackPopupMenuEx`** (it takes the real mouse and keyboard),
+    **`InvokeCommand`** (it would really delete, copy to the real clipboard or open programs),
+    **or `OleFlushClipboard`**.
+  - The real menu is a manual check (T244), and it needs the user's explicit permission first,
+    each time.
 
 ## 6. Tasks
 
@@ -20486,6 +21249,146 @@ designed in 2.38/5.24. No deferred follow-ups remain unassigned for this feature
   and are T73's own job, per its task entry's explicit anticipation of marking such tests
   `#[cfg(windows)]` as part of building the real Unix platform layer.)*
 
+### Tasks for F46 (Windows' shell context menu) (T240-T244)
+
+A user request, not in SPEC.md. F46 adds the `windows` crate as a direct, Windows-only dependency
+(T242). The crate is already in `Cargo.lock` (Q262). T243 touches `src/ui/**`, so it also needs the
+ux-reviewer's APPROVE alongside the code review (CLAUDE.md). T240-T242 are egui-free. Q261, Q262
+and Q267 (platform scope, the COM dependency, `Open`/`Delete` semantics) were put to the user and
+are confirmed (section 25); the rest of Q263-Q275 stand as the designer's judgment calls. T240-T243
+may proceed. **T244 (the hand check of the real menu) additionally needs the user's explicit
+permission, asked up front, before it starts (CLAUDE.md) - that is separate from this gate.**
+
+- [x] T240 (F46): `shellmenu/mod.rs`, the egui-free core (F46.1, F46.3, F46.13).
+  - `pub mod shellmenu;` in `lib.rs`. Every `shellmenu/mod.rs` item of 5.25: `ContextTarget`,
+    `MenuRequest`, `menu_items`, `MenuOutcome`, `ShellMenuError`, the `ShellMenu` trait (with
+    its default `flush_clipboard`), and `NoShellMenu`.
+  - Unit tests:
+    - `menu_items` with `x.txt` and `y.txt` marked:
+      - `Row(y)` gives `["y.txt", "x.txt"]`;
+      - `Row(z)` (unmarked) gives `["z.txt"]`;
+      - `Row` on a marked folder alone gives `single_dir == true`;
+      - a marked folder plus a file gives `single_dir == false`;
+    - `Row` on `[..]` and `Background` give `(vec![], false)`;
+    - an out-of-range `Row` gives `None`;
+    - an empty panel with `Background` gives `(vec![], false)`;
+    - `NoShellMenu::show` gives `Ok(Dismissed)`.
+  - No `src/ui/**` changes, and no new dependency.
+  Deps: none.
+  - **Done.** `shellmenu/mod.rs` built egui-free, every 5.25 item present. `menu_items` reads
+    marks only through `PanelState::is_marked` and matches `dnd::drag_out_items`'s own row
+    selection (F39.7) except for putting the clicked row first (Q264), confirmed by direct
+    comparison in review. `[..]` is excluded before any mark check and cannot be marked at all
+    (`toggle_mark_at`/`set_mark_at` both guard `EntryKind::Parent`); the tester added a
+    regression test pinning that invariant at this call site too, plus a 4-row marked-set test
+    (the original pair couldn't distinguish "clicked row moved to front" from a narrower,
+    pair-only reordering bug). Verified clean (build/test/clippy/fmt) on both Windows and the
+    project's real Linux VM, confirming the module is genuinely platform-agnostic, not just by
+    inspection.
+- [ ] T241 (F46): The `AppState` side (F46.2, F46.3, F46.7-F46.11, F46.13).
+  - `app.rs`, as 5.25 describes: `context_click`, `context_menu_finished`,
+    `context_menu_failed`, `main_window_focus_regained`, and the `pending_context_menu` and
+    `refresh_on_focus` fields.
+  - Tests (`tests/app.rs`, plus `tests/remote.rs` through the real `rig()`/`connected()` seam for
+    the remote case, as T235's review required):
+    - `context_click(Row)` on an unmarked row: the panel is active, the cursor is on the row, the
+      marks are unchanged, a quick search is closed, a Shift sweep is ended, and the request has
+      F46.3's names, `folder`, `folder_shown`, `extended` and `client_pos`;
+    - on a marked row, the request has F46.3's order;
+    - `Background`: the cursor is unchanged, and `names` is empty;
+    - `[..]` moves the cursor and gives a background request;
+    - with a dialog open, nothing changes at all;
+    - with each popup, or the path field, open: no request, and no cursor move;
+    - in an archive panel, a remote panel or a share list: F46.2 happens and no request is made;
+    - `context_menu_finished(Invoked)`: a file created in the folder beforehand now appears in
+      both panels when both show it, the marks are kept, and `main_window_focus_regained` then
+      re-reads exactly once (a second file appears after the first call, and a third one does
+      not appear after a second call);
+    - `Dismissed`: a newly created file does *not* appear;
+    - `OpenFolder`: the panel is inside the folder;
+    - `OpenFolder` after the folder was renamed away, or after the panel navigated elsewhere:
+      nothing happens;
+    - `context_menu_failed`: F46.11's exact Error text.
+  - No `src/ui/**` changes.
+  Deps: T240.
+- [ ] T242 (F46): `shellmenu/windows.rs`, `ShellContextMenu` (F46.4-F46.6, F46.9, F46.11,
+  F46.12; Q262, Q269, Q270, Q275).
+  - `Cargo.toml`: the Windows-only `windows` 0.62 dependency with exactly section 3's eight
+    features. Run `cargo tree -i windows` before and after, and report it: the lock file must
+    still hold a single `windows` 0.62.2 and no new crate.
+  - Before writing code, check the exact 0.62.2 signatures of `GetUIObjectOf`,
+    `CreateViewObject`, `QueryContextMenu`, `GetCommandString`, `InvokeCommand`,
+    `HandleMenuMsg`/`HandleMenuMsg2`, `SHBindToParent` and `SetWindowSubclass` in the local
+    registry source. Also check Microsoft's current documentation for Q275's `OleFlushClipboard`
+    behaviour when another process owns the clipboard. Report both.
+  - `prepare`, `PreparedMenu` (with `verbs`), the tracking steps, `menu_subclass_proc` and
+    `flush_clipboard`, all as 5.25 describes.
+  - `dnd/windows.rs`: `hresult_reason` and `wide_path` become `pub(crate)`, with no behaviour
+    change.
+  - Windows-only unit tests on tempdir files. They call `prepare` and `verbs` only. **Never**
+    `TrackPopupMenuEx`, `InvokeCommand` or `OleFlushClipboard` (5.25 "Testing"):
+    - an item menu for one file has verbs containing `properties` and `delete`, and no `rename`;
+    - an item menu for two files, and for one folder, builds;
+    - a background menu for the tempdir builds and contains `properties`;
+    - a background menu for the drive root of the tempdir (for example `C:\`) builds;
+    - a file deleted after it was listed gives `ShellMenuError` with that path and a non-empty
+      reason;
+    - `hwnd == None` gives `the main window is not available`.
+    If the machine's verb names differ from these, report that. Do not weaken the assertions.
+  - No `src/ui/**` changes.
+  Deps: T240.
+- [ ] T243 (F46): The right-click and the menu call in the UI (F46.1, F46.2, F46.5, F46.7,
+  F46.8, F46.10, F46.13).
+  - `ui/panel_view.rs`: `ContextClick`, `PanelOutput::context_click`, row secondary clicks, and
+    the empty-area `interact` (5.25).
+  - `ui/mod.rs`: applying `context_click` with `pixels_per_point`, `ContextMenuStage`, the
+    `shell_menu` field (default `NoShellMenu`), the call and its two result paths, the extended
+    synthetic releases, `main_window_focus_regained` on `regained_focus`, and the `on_exit`
+    flush.
+  - `main.rs`: install `ShellContextMenu` on Windows, next to `ShellDragSource`.
+  - Headless tests through `CommanderApp::frame`, with a fake `ShellMenu` that records requests
+    and returns a scripted outcome (synthetic `RawInput`, no real window):
+    - a right-click on a row reaches the fake exactly on the second frame after the click, not
+      before, and the first of those frames already paints the cursor on that row;
+    - a right-click on the empty area gives a `Background` request, and the cursor is unchanged;
+    - a *left* click on the empty area changes nothing (F46.14);
+    - a right-press moved more than the click distance before release gives no request;
+    - a right-click on the path header, the column header and the status line gives no request;
+    - Shift+right-click gives `extended == true`;
+    - `client_pos` equals the release point times `pixels_per_point` at 1.0 and 1.5 scale;
+    - the fake returns `Invoked`: both panels are re-read, and a synthetic focus loss and regain
+      re-reads once more;
+    - a dialog opened between the click and the `Shown` frame drops the request with no call;
+    - the panel navigated in between: likewise;
+    - after the fake returns, egui reports no button as down in the next frame;
+    - the fake returns `Err`: the Error dialog shows F46.11's text;
+    - with the bookmark popup open, a right-click on a row behind it makes no request;
+    - `on_exit` calls the fake's `flush_clipboard` once.
+  - Needs ux-reviewer APPROVE. The reviewer covers the gesture, the timing of the cursor paint
+    before the menu, and that no layout or spacing changed. The native menu itself cannot be
+    rendered headlessly, and is covered by T244.
+  Deps: T241, T242.
+- [ ] T244 (F46): Hand check of the real menu (F46.4-F46.9, F46.12; Q263, Q268, Q269, Q275).
+  - **Only with the user's explicit permission, asked up front for this check (CLAUDE.md).** It
+    launches the real app and uses the real mouse. Use a scratch folder only. No test code; the
+    orchestrator or the user records the results here, as Q196's check was recorded.
+  - Check:
+    - a file's menu matches Explorer's "Show more options" menu for the same file, including at
+      least one third-party entry if one is installed;
+    - `Send to`, `Open with` and `New` have their contents, and self-drawn entries show their
+      icons;
+    - two marked files give Explorer's two-file menu;
+    - the background menu has `New` and `Paste`;
+    - `New` > `Folder` appears in the panel after F46.8's re-read;
+    - `Delete` from the menu, confirmed, removes the row after F46.8;
+    - `Open` on a folder moves the panel into it, with no Explorer window;
+    - Esc, a click outside the menu and Alt each close it with nothing done, and the next click
+      is ordinary;
+    - `Copy` from the menu, then quitting the app, then pasting in Explorer still pastes (Q275);
+    - a folder on an SMB share gets its menu.
+  - If any check fails, file a follow-up task rather than marking T244 done.
+  Deps: T243.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -22153,3 +23056,46 @@ The user's fixed decisions (2.38) are not reopened here.
   file. Marks follow F1.16.
 - **Q260** - `OpKind::Pack` as a fourth job kind (`Packing`/`Pack`). The bytes are uncompressed
   bytes read, and `To:` is the zip file's full path.
+
+## 25. Open questions - F46
+These are recorded in full, with their assumptions and alternatives, under F46 in section 4, as
+F45's are. The user's request (2.39) is not reopened here. Q261, Q262 and Q267 - platform scope,
+the COM dependency, and `Open`/`Delete` semantics - were put to the user directly and are
+confirmed (see each one's own "Decided by the user" note in section 4). The rest stand as the
+designer's judgment calls, unchanged.
+- **Q261** - Windows only. On macOS and Linux a right-click only activates the panel and moves the
+  cursor, and no menu appears (there is no hostable shell menu there). *Decided by the user.*
+- **Q262** - add Microsoft's `windows` crate 0.62 as a direct, Windows-only dependency, for the new
+  `shellmenu/windows.rs` only. It is already compiled into the app through five dependencies, so no
+  crate is added to `Cargo.lock`. This is instead of hand-written COM vtables. It is a deliberate
+  exception to Q83/Q119/Q198/Q240's hand-written `extern` blocks, which stay everywhere else.
+  *Decided by the user.*
+- **Q263** - the classic menu on every Windows version. On Windows 11 that is Explorer's "Show
+  more options" menu, because the compact Windows 11 menu has no public API.
+- **Q264** - F39.7's rule. A marked row means all marked rows, with the clicked one first, and an
+  unmarked row means only that row. Marks never change, and the cursor moves to the clicked row.
+  Windows alone decides the multi-select menu's entries.
+- **Q265** - `[..]` gives the background menu of the panel's own folder.
+- **Q266** - no menu and no message in archive panels, remote panels and share lists.
+- **Q267** - `Open` on a single folder opens it in the panel, as Enter does. Every other entry goes
+  to Windows, including `Delete` (Windows' Recycle Bin and confirmation, not F5's dialog and job).
+  *Decided by the user.*
+- **Q268** - both panels are re-read as soon as the entry's call returns, and once more the next
+  time the main window regains focus. Marks are kept. There is no watcher and no timed re-read.
+- **Q269** - forward `WM_INITMENUPOPUP`, `WM_MEASUREITEM`, `WM_DRAWITEM` and `WM_MENUCHAR` to
+  `IContextMenu3::HandleMenuMsg2`, or else `IContextMenu2::HandleMenuMsg`, through a window
+  subclass installed only while the menu is open. Without this, `Send to`/`Open with`/`New` are
+  empty. Help text from `WM_MENUSELECT` is not shown.
+- **Q270** - no `Rename` entry (never `CMF_CANRENAME`, since the app has no rename).
+  Shift+right-click adds the extended entries (`CMF_EXTENDEDVERBS`).
+- **Q271** - no keyboard way to open the menu in this pass. Shift+F10 is free for a later
+  `Command::ContextMenu`, and egui 0.36.2 has no Menu-key code.
+- **Q272** - a failure to build the menu is an Error dialog. A failure or cancel from the picked
+  entry is silent, because its owner reports its own errors.
+- **Q273** - the app freezes while Windows builds the menu, while the menu is open, and while a
+  synchronous entry runs, all on the UI thread, as F39's drag out does. A crashing third-party
+  extension can take the app down, as it can Explorer.
+- **Q274** - while a dialog, a popup or the path field is open, a right-click opens no menu. The
+  popups' own click-outside rules are unchanged.
+- **Q275** - `OleFlushClipboard` when the app exits, so `Cut`/`Copy` from the menu can still be
+  pasted after the app closes. This needs a hand check (T244).

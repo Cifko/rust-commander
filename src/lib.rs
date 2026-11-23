@@ -27,6 +27,7 @@ pub mod panel;
 pub mod remote;
 pub mod search;
 pub mod settings;
+pub mod shellmenu;
 pub mod theme;
 pub mod ui;
 pub mod viewer;
