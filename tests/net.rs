@@ -7,6 +7,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use commander::net::linux::{
+    classify_gio_error, classify_mount_failure, gio_answers, gio_uri, parse_gio_local_path,
+};
 use commander::net::windows::{classify_windows_error, share_name_from_remote};
 use commander::net::{
     join_server, looks_like_unc, net_error_message, no_shares_message, parse_unc, parse_unc_target,
@@ -841,6 +844,148 @@ fn classify_windows_error_unrecognised_code_is_none() {
     for code in [0, 1, 2, 3, 32] {
         assert_eq!(classify_windows_error(code), None, "code {code}");
     }
+}
+
+// ---- F23.11: gio_uri, gio_answers, parse_gio_local_path, classify_gio_error
+// (pure, net/linux.rs, T75) -----------------------------------------------
+
+#[test]
+fn gio_uri_encodes_spaces_but_not_dollar_signs() {
+    assert_eq!(gio_uri(&share("srv", "share")), "smb://srv/share/");
+    assert_eq!(
+        gio_uri(&share("my server", "my share")),
+        "smb://my%20server/my%20share/"
+    );
+    assert_eq!(gio_uri(&share("srv", "data$")), "smb://srv/data$/");
+    assert_eq!(gio_uri(&share("srv", "C$")), "smb://srv/C$/");
+}
+
+#[test]
+fn gio_answers_orders_user_domain_and_password() {
+    let creds = |user: &str| Credentials {
+        user: user.to_string(),
+        password: "pw".to_string(),
+    };
+    assert_eq!(gio_answers(&creds("bob")), "bob\n\npw\n");
+    assert_eq!(gio_answers(&creds(r"CORP\bob")), "bob\nCORP\npw\n");
+    assert_eq!(
+        gio_answers(&creds("bob@corp.example")),
+        "bob@corp.example\n\npw\n"
+    );
+}
+
+#[test]
+fn parse_gio_local_path_with_and_without_the_line() {
+    let output = "uri: smb://srv/share/\n\
+local path: /run/user/1000/gvfs/smb-share:server=srv,share=share\n\
+type: smb\n";
+    assert_eq!(
+        parse_gio_local_path(output),
+        Some(PathBuf::from(
+            "/run/user/1000/gvfs/smb-share:server=srv,share=share"
+        ))
+    );
+    assert_eq!(
+        parse_gio_local_path("uri: smb://srv/share/\ntype: smb\n"),
+        None
+    );
+    assert_eq!(parse_gio_local_path(""), None);
+}
+
+// The fixture strings below are real `gio` stderr text, captured against a
+// real Samba server by GVfs 2.88 / Samba 4.23 on Ubuntu 26.04 (Q92), not
+// invented placeholders - see T75's manual check.
+
+#[test]
+fn classify_gio_error_access_denied_real_text() {
+    // `gio mount -a` against a share that requires real auth.
+    let text = "gio: smb://127.0.0.1/secure/: Anonymous access denied";
+    assert_eq!(
+        classify_gio_error(text),
+        NetError::AccessDenied(text.to_string())
+    );
+}
+
+#[test]
+fn classify_gio_error_unreachable_real_text() {
+    // An address that actively refused the connection.
+    let text =
+        "gio: smb://10.255.255.1/nosuchshare/: Failed to mount Windows share: Connection refused";
+    assert_eq!(
+        classify_gio_error(text),
+        NetError::Unreachable(text.to_string())
+    );
+}
+
+#[test]
+fn classify_gio_error_no_share_real_text() {
+    // `gio mount -a` against a share that does not exist.
+    let text = "gio: smb://127.0.0.1/doesnotexist/: Failed to mount Windows share: \
+No such file or directory";
+    assert_eq!(classify_gio_error(text), NetError::NoShare);
+}
+
+#[test]
+fn classify_gio_error_anything_else_is_other_with_trimmed_stderr() {
+    assert_eq!(
+        classify_gio_error("  something else entirely  \n"),
+        NetError::Other("something else entirely".to_string())
+    );
+}
+
+#[test]
+fn classify_mount_failure_credentials_and_empty_stderr_is_access_denied() {
+    // Real-system finding (Q92): a wrong password never reaches stderr,
+    // since `gio` re-prompts on stdout for a second round of credentials
+    // and only one round of answers is ever piped.
+    assert_eq!(
+        classify_mount_failure("", true),
+        NetError::AccessDenied(String::new())
+    );
+    assert_eq!(
+        classify_mount_failure("   \n", true),
+        NetError::AccessDenied(String::new())
+    );
+}
+
+#[test]
+fn classify_mount_failure_credentials_and_real_stderr_keeps_its_own_classification() {
+    // The empty-stderr fallback must not override a real, classifiable
+    // message even when credentials were supplied.
+    let text = "gio: smb://127.0.0.1/secure/: Anonymous access denied";
+    assert_eq!(
+        classify_mount_failure(text, true),
+        NetError::AccessDenied(text.to_string())
+    );
+}
+
+#[test]
+fn classify_mount_failure_credentials_and_unreachable_stderr_is_not_swallowed_by_the_heuristic() {
+    // Closes a gap the previous test left open: that one happens to use a
+    // fixture that classifies as `AccessDenied` either way (through the
+    // heuristic or through `classify_gio_error` itself), so on its own it
+    // cannot prove the heuristic actually defers to a real classification
+    // rather than always winning when credentials were supplied. A
+    // `Connection refused` fixture classifies as `Unreachable`, a different
+    // variant than the heuristic's own `AccessDenied("")`, so this proves
+    // the non-empty, non-`AccessDenied` real text is what wins.
+    let text =
+        "gio: smb://10.255.255.1/nosuchshare/: Failed to mount Windows share: Connection refused";
+    assert_eq!(
+        classify_mount_failure(text, true),
+        NetError::Unreachable(text.to_string())
+    );
+}
+
+#[test]
+fn classify_mount_failure_without_credentials_falls_through_on_empty_stderr() {
+    // The heuristic is gated on credentials having been supplied; with no
+    // credentials, empty stderr still falls through to `classify_gio_error`
+    // itself, which gives `Other("")`.
+    assert_eq!(
+        classify_mount_failure("", false),
+        NetError::Other(String::new())
+    );
 }
 
 #[test]

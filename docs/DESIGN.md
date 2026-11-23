@@ -15177,7 +15177,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
     - copy, move, delete, F3 and F4 in the share;
     - `ps` during the mount, recording what it shows (Q84).
   - Deps: T72, T73.
-- [ ] T75 (F23) (later, not in this pass; Q81): The Linux backend.
+- [x] T75 (F23): The Linux backend.
   - `net/linux.rs`: `gio_uri`, `gio_answers`, `parse_gio_local_path`, `classify_gio_error` and
     the `#[cfg(target_os = "linux")]` `SystemNetBackend` (5.9 "Backends", Linux).
   - `main.rs` sets it on Linux.
@@ -15195,6 +15195,79 @@ pass, except the T42 UNC-error case, which T68 replaces.
     - on a system without `gio`, the F23.8 message appears;
     - copy, move, delete, F3 and F4 in the share.
   - Deps: T72, T73.
+  - **Done.** Implemented, reviewed (3 rounds) and tested on a real Ubuntu 26.04 VM
+    (GVfs 2.88, Samba 4.23), reachable only by SSH, with no attached display (a real
+    interactive click-through was not possible; see T73's own note on this). `net/linux.rs`
+    has the four pure helpers plus a fifth, `classify_mount_failure` (below), all built on
+    every OS; only `SystemNetBackend` and its private `gio` submodule (the actual process
+    orchestration) are `#[cfg(target_os = "linux")]`. `connect`'s three steps, the `LC_ALL=C`
+    env, the null/piped stdin and stdout rules, and the 50ms `try_wait` poll up to
+    `NET_TIMEOUT` match 5.9 "Backends" exactly; `disconnect` runs `gio mount -u <uri>`
+    best-effort, only when `owned`.
+    - Review round 1 (CHANGES_REQUESTED, both fixed): a `run_gio` doc comment whose first
+      line started with `- ` would have tripped `clippy::doc_lazy_continuation` on an actual
+      Linux build (never caught on this Windows checkout, since the whole module is
+      `#[cfg(target_os = "linux")]`) - reworded; `net/mod.rs`'s module doc was stale, only
+      naming the Windows backend - updated to name both. Round 2: APPROVE.
+    - **Manual testing found a real bug beyond anything review could catch from reading the
+      code**, because it depends on how the real `gio`/GVfs/Samba stack actually behaves, not
+      on anything visible in the source: the no-credentials `connect` path used plain
+      `gio mount <uri>` with null stdin, on the assumption (5.9's own wording) that a failure
+      would show up as classifiable text on stderr. On a real system, `gio mount`'s SMB auth
+      negotiation only ever talks over stdout (an interactive "Authentication Required"
+      prompt), never stderr; with no credentials to answer that prompt, null stdin hits
+      immediate EOF and the process exits with **completely empty stderr** - even for a
+      share with `guest ok = yes` that should connect anonymously without issue. The
+      no-credentials path could not open a single real share, guest or not. Fixed by passing
+      `gio mount`'s own `-a`/`--anonymous` flag for the no-credentials case (and only that
+      case - the with-credentials branch is unchanged). Verified against a real local Samba
+      server (a throw-away `[public]` guest share and a `[secure]` password share, set up
+      only for this check, torn down afterward): guest share now connects cleanly; a
+      real-auth-only share correctly gives `AccessDenied("gio: ...: Anonymous access
+      denied")`; a nonexistent share correctly gives `NoShare` from
+      `"...Failed to mount Windows share: No such file or directory"`. Both real texts match
+      5.9's existing keyword tables with no changes needed there.
+    - A second, related gap the same real testing turned up: a **wrong password**, even with
+      real credentials piped through `gio_answers`, also produces empty stderr - GVfs
+      re-prompts interactively on stdout for another round of credentials instead of
+      reporting the failure, and the second prompt then hits EOF the same way. Every other
+      real failure mode checked (connection refused, anonymous access denied, no such share,
+      a malformed empty-password attempt) always produced real, non-empty stderr text, so
+      empty stderr *with credentials supplied* is a reliable, real-system-verified signal for
+      a rejected credential. Added `classify_mount_failure(stderr, has_credentials)`, pure and
+      tested on every OS: credentials + empty/whitespace-only stderr -> `AccessDenied("")`;
+      otherwise delegates to `classify_gio_error` unchanged. `connect` calls this instead of
+      `classify_gio_error` directly. Review round 3 (of this follow-up): APPROVE, one optional
+      minor (a test's "real text wins over the heuristic" case used a fixture that would have
+      passed even with a broken heuristic) closed by the tester with a second case using the
+      `Unreachable`/"Connection refused" fixture instead, proving the heuristic really does
+      defer to a real classification rather than overriding it.
+    - `classify_gio_error`'s own tests were updated from invented placeholder stderr text to
+      the real strings captured above (Q92), per 5.9's own instruction to record the manual
+      check's texts into the tests.
+    - Further manual verification, all via a throwaway example binary calling
+      `SystemNetBackend::connect`/`disconnect` directly (built, run, then deleted, never
+      committed - CLAUDE.md's headless-testing rule rules out a real GUI window, and the SSH
+      session has no display anyway): the corrected password share connects with the right
+      password; `gio` itself missing (a cleared `PATH`) gives `ToolMissing` with the real
+      spawn-error text embedded; real `std::fs` write/read/rename(move)/delete calls through
+      the mounted guest share's `local_root` all worked with no special-casing, confirming
+      5.9's "no change to the copy, move or delete executors" claim.
+    - Setting up the local Samba server needed `sudo`; the sandbox's own auto-mode classifier
+      initially refused that, so the user was asked and explicitly granted it for this one,
+      scoped, reversible, test-only action on their own disposable VM.
+    - **Two items from the manual-check list were not independently verified**, an accepted
+      gap (the same treatment as T74's no-Mac-hardware gap): "a share the file manager already
+      mounted is reused and kept at exit" and "no new keyring entry" are exit/session-lifetime
+      behaviours of the already-reviewed, OS-shared `Mounts`/`disconnect_all` machinery, not
+      anything specific to this backend, and were not separately re-checked on Linux; "with
+      `gvfs-fuse` removed, the F23.8 message appears" was not tested, since doing so would mean
+      uninstalling a package on the VM, a larger and less-reversible action than the Samba
+      setup the user approved - the code path (`no_local_folder_message`) is reviewed and its
+      text matches 5.9 verbatim, but not exercised against a real `gvfsd-fuse`-less system.
+    - `list_shares` is intentionally not implemented for Linux (T75's own task text never
+      mentions it); the `NetBackend` trait's refusing default applies, same as every other
+      backend that doesn't implement it.
 
 ### Tasks for F24 (T76-T78)
 

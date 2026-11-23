@@ -5,8 +5,10 @@
 //! in-memory credentials (F23.5), the error texts (F23.8), the mount registry
 //! that maps a share to the local folder it is reached through (F23.4, F23.6)
 //! and the `NetBackend` seam. It touches no OS API and no window itself; the
-//! real backend is `windows::SystemNetBackend` (T72).
+//! real backends are `windows::SystemNetBackend` (T72) and
+//! `linux::SystemNetBackend` (T75).
 
+pub mod linux;
 pub mod windows;
 pub mod worker;
 

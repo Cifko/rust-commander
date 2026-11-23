@@ -365,13 +365,20 @@ fn main() -> anyhow::Result<()> {
             state.launcher = Box::new(commander::launch::SystemLauncher);
             // F23.11 (5.9 "Backends"): the only place that installs the real
             // network backend. `AppState`'s default is a refusing
-            // `NoNetBackend`, so no test can touch a real share. This pass
-            // builds the Windows backend only (T72, Q81); off Windows the
-            // default `NoNetBackend` stays, so a UNC path gives F23.12's
-            // error until the macOS/Linux backends land (T74, T75).
+            // `NoNetBackend`, so no test can touch a real share. Windows
+            // (T72, Q81) and Linux (T75) are built; macOS stays on the
+            // default `NoNetBackend` until T74 lands, so a UNC path there
+            // still gives F23.12's error.
             #[cfg(windows)]
             {
                 state.net_backend = Arc::new(commander::net::windows::SystemNetBackend);
+            }
+            // The Linux sibling of the Windows block just above - GVfs's
+            // `gio` command, not a Win32 API, so it needs no icon or
+            // secret-store wiring of its own.
+            #[cfg(target_os = "linux")]
+            {
+                state.net_backend = Arc::new(commander::net::linux::SystemNetBackend);
             }
             // F41 (5.21 "The real connector", T206): the only place that
             // installs the real remote connector. `AppState`'s default is a
