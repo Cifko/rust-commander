@@ -8,6 +8,9 @@
 //! `windows.rs` (T242's `ShellContextMenu`) is the only place that calls a
 //! real Windows API.
 
+#[cfg(windows)]
+pub mod windows;
+
 use std::path::PathBuf;
 
 use crate::app::Side;

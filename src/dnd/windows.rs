@@ -170,7 +170,7 @@ extern "system" {
 /// `path`, NUL-terminated and widened, for a Win32 wide-string argument -
 /// the same `OsStrExt::encode_wide` pattern `icons::windows`'s own `to_wide`
 /// uses for a `str`.
-fn wide_path(path: &Path) -> Vec<u16> {
+pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -188,7 +188,7 @@ fn wide_path(path: &Path) -> Vec<u16> {
 /// *network* errors elsewhere in this codebase, not the one F1.11's own
 /// "Cannot ..." dialogs use. Anything outside the `0x8007xxxx` range is
 /// shown as `error 0x<8 hex digits>`.
-fn hresult_reason(hr: i32) -> String {
+pub(crate) fn hresult_reason(hr: i32) -> String {
     let bits = hr as u32;
     if bits & 0xFFFF_0000 == 0x8007_0000 {
         let win32_code = (bits & 0xFFFF) as i32;

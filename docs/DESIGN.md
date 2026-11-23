@@ -21330,7 +21330,7 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     Windows path syntax, on the project's real Linux VM too; the Linux-only failures elsewhere in
     `tests/app.rs`/`tests/remote.rs` were confirmed, by `git stash`, to be identical with or
     without this diff - a pre-existing, unrelated gap, not something T241 introduced.
-- [ ] T242 (F46): `shellmenu/windows.rs`, `ShellContextMenu` (F46.4-F46.6, F46.9, F46.11,
+- [x] T242 (F46): `shellmenu/windows.rs`, `ShellContextMenu` (F46.4-F46.6, F46.9, F46.11,
   F46.12; Q262, Q269, Q270, Q275).
   - `Cargo.toml`: the Windows-only `windows` 0.62 dependency with exactly section 3's eight
     features. Run `cargo tree -i windows` before and after, and report it: the lock file must
@@ -21356,6 +21356,59 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     If the machine's verb names differ from these, report that. Do not weaken the assertions.
   - No `src/ui/**` changes.
   Deps: T240.
+  - **Done.** `cargo tree -i windows` confirmed a single `windows v0.62.2` before and after, no
+    new crate (already pulled in transitively via `trash`, `wgpu-hal`, `accesskit_windows`,
+    `gpu-allocator`, `pageant`); confirmed again not present at all in the Linux dependency tree,
+    since the whole file is `#[cfg(windows)]`. `GetUIObjectOf`/`CreateViewObject`/
+    `SHBindToParent` are generic `unsafe fn`s over the requested interface; `QueryContextMenu`
+    returns a raw `HRESULT`, not `Result`, since success legitimately encodes data in its low
+    word; `GetCommandString`'s buffer is typed `PSTR` even for `GCS_VERBW`, by the documented
+    convention of casting a wide buffer's pointer and counting `cchMax` in `u16`s, confirmed
+    correct by review; `SetWindowSubclass`/`RemoveWindowSubclass`/`DefSubclassProc` live under
+    `Win32_UI_Shell` in this crate version, not a separate module, so no extra feature was
+    needed. `OleFlushClipboard` only has an effect when this process currently owns an OLE data
+    object on the clipboard; otherwise it is a documented no-op, matching the design's choice to
+    ignore its result unconditionally.
+    - **Security review round 1 found a real MAJOR**, the kind no amount of design review of
+      the *approach* could have caught, only a line-by-line read of the actual values: a
+      hand-declared `CMIC_MASK_UNICODE` constant held `0x0400_0000` (`CMIC_MASK_FLAG_LOG_USAGE`'s
+      real value), not the real `CMIC_MASK_UNICODE` (`0x4000`). Every real invocation would have
+      run as ANSI - silently, since verb dispatch still worked via `MAKEINTRESOURCEA` and no test
+      calls the real `InvokeCommand` - with `lpVerbW`/`lpDirectoryW` ignored (so commands would
+      run with no working directory) and every invocation mis-flagged for usage logging. Fixed
+      by reusing the `windows` crate's own correctly-generated `SEE_MASK_UNICODE` constant
+      instead of a hand-written literal, plus a regression test pinning the two constants equal.
+      Round 1 also found 2 MINORs, both fixed: 4 of the `prepare()` tests ran with no COM
+      apartment initialized on the thread, unlike production (winit's `OleInitialize`) - now
+      wrapped in the existing `with_com` helper; an unreachable null-PIDL edge case reported a
+      meaningless `error 0x00000000` - now uses `E_FAIL`'s code. Round 2: APPROVE, with the
+      reviewer separately re-verifying `SEE_MASK_UNICODE`'s real value, `with_com`'s
+      ref-counting safety across parallel test threads, and the `E_FAIL` cast's correctness by
+      hand.
+    - Besides the flag bug, the round-1 review's line-by-line audit of every other unsafe-code
+      risk area came back sound: PIDL lifetime and freeing (every absolute PIDL freed exactly
+      once on every path via a scope-bound guard; the child-ID pointer, which points *into* an
+      absolute PIDL's own allocation, is never separately freed); the
+      `CMINVOKECOMMANDINFOEX`-as-`CMINVOKECOMMANDINFO` pointer cast (`cbSize` set to the EX
+      struct's size, both genuinely `#[repr(C)]` with identical leading fields, the directory
+      buffer kept alive for the whole call); `menu_subclass_proc`'s panic-safety (no `unwrap`/
+      indexing that can fail) and that `RemoveWindowSubclass` runs, via a guard, before the
+      referenced stack data it points at goes out of scope; and that the `HMENU`/COM interfaces
+      are never dropped before both `TrackPopupMenuEx` and `InvokeCommand` have returned.
+    - The tester independently re-verified build/test/clippy/fmt on both Windows and the real
+      Linux VM (confirming the `windows` crate is genuinely absent from the Linux dependency
+      graph, not just assumed), and closed 3 real, verb-naming-blind test-coverage gaps by
+      probing the real machine first rather than guessing: every existing test used the same
+      `req.extended` value, so nothing would have caught `QueryContextMenu`'s flags ignoring
+      `req.extended` entirely - closed by a test proving a real folder's extended menu has
+      strictly more verbs than its non-extended one; `verbs()`'s doc comment claims it walks
+      submenus, but nothing proved it actually does - closed by a test proving the real count is
+      higher than a deliberately-separate, non-recursive top-level-only count computed inline in
+      the test (not reusing the production helper, so the test can't share a bug with the code
+      it checks); and no test mixed a file and a folder in one selection - closed by one that
+      does, confirming `GetUIObjectOf` itself doesn't error on a heterogeneous selection (the
+      `single_dir` computation for a mixed selection was already covered at the `shellmenu/mod.rs`
+      layer by T240's own tests).
 - [ ] T243 (F46): The right-click and the menu call in the UI (F46.1, F46.2, F46.5, F46.7,
   F46.8, F46.10, F46.13).
   - `ui/panel_view.rs`: `ContextClick`, `PanelOutput::context_click`, row secondary clicks, and
