@@ -510,6 +510,11 @@ fn main() -> anyhow::Result<()> {
                 // non-Windows build's drag-start gesture touches nothing
                 // real (F39.12).
                 app.set_drag_source(Box::new(commander::dnd::windows::ShellDragSource));
+                // F46.1-F46.11/T243 (5.25): the only place that installs the
+                // real shell context menu. `CommanderApp::new` defaults to
+                // `NoShellMenu`, so every test and every non-Windows build's
+                // right-click gesture touches nothing real (F46.13).
+                app.set_shell_menu(Box::new(commander::shellmenu::windows::ShellContextMenu));
             }
             Ok(Box::new(app))
         }),

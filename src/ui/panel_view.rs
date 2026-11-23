@@ -29,6 +29,7 @@ use crate::net::server_of_path;
 use crate::panel::PanelState;
 use crate::remote::{ServerKey, SkipKind};
 use crate::settings::{bookmark_password_key, DriveSelector, MatchMode};
+use crate::shellmenu::ContextTarget;
 use crate::ui::icons::{IconCache, ICON_SIZE};
 use crate::ui::palette::{
     blend_towards, set_list_selection, set_text_field_selection, Palette, CONTAINER_RADIUS,
@@ -109,6 +110,26 @@ pub enum PanelClick {
     Open(usize),
 }
 
+/// F46.1/F46.5 (5.25, T243): a right-click release on this panel this frame -
+/// a row (including `[..]`) or the empty area below the last row. `pos` is
+/// egui's own `PointerState::interact_pos()` at the release, in points (the
+/// same per-panel value [`drag_start_row`]'s own gesture detection already
+/// reads for `press_origin`/`interact_pos`, reused here rather than asking
+/// each row's own `Response::interact_pointer_pos()` - it is one global
+/// pointer position regardless of which row the hit-test lands on); `ui/
+/// mod.rs` converts it to the main window's client-area physical pixels
+/// (`* ctx.pixels_per_point()`) before calling `AppState::context_click`.
+/// `shift` is whether Shift was held at the release (F46.5, Q270). Reported
+/// the same way as `click`/`drag_start` rather than applied directly (see the
+/// module doc comment): `AppState::context_click` (T241) decides whether a
+/// menu is actually allowed (F46.10), this module stays free of that logic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextClick {
+    pub target: ContextTarget,
+    pub pos: egui::Pos2,
+    pub shift: bool,
+}
+
 /// The result of one [`show`] call: the page size implied by the height
 /// actually available for rows this frame (used to keep
 /// `AppState::page_rows` in sync with the real window size for
@@ -162,6 +183,12 @@ pub struct PanelOutput {
     /// applied directly (see the module doc comment); `ui/mod.rs` turns a
     /// `Some` into `AppState::start_drag_out(side, row)`.
     pub drag_start: Option<usize>,
+    /// F46.1/F46.5/T243 (5.25): the right-click release this frame, if any -
+    /// on a row (`Sense::CLICK`'s own `secondary_clicked()`, alongside the
+    /// existing primary-only `click_outcome`) or on the empty area below the
+    /// last row ([`ContextClick`]'s own doc comment). `ui/mod.rs` turns a
+    /// `Some` into `AppState::context_click(side, c.target, c.shift, ..)`.
+    pub context_click: Option<ContextClick>,
 }
 
 /// [`show`]'s per-frame rendering context beyond the panel's own state,
@@ -379,7 +406,15 @@ pub fn show(
     let status_h = status_line_height(ui);
 
     let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+    // F46.5/Q270/T243: read once, here, alongside `ctrl_held` above, rather
+    // than inside the row/empty-area closures below (which would need their
+    // own `ui.input` access to a `Ui` that, by then, belongs to
+    // `egui_extras`' table machinery, not this one) - the same "read the raw
+    // pointer/modifier state once per panel" pattern `press_origin`/
+    // `interact_pos` just below already uses for the drag-out gesture.
+    let shift_held = ui.input(|i| i.modifiers.shift);
     let mut click = None;
+    let mut context_click: Option<ContextClick> = None;
     let mut page_rows = 1;
 
     // F39.6/Q199/T177 (5.19 "Drag out"): the raw pointer state this frame -
@@ -423,6 +458,13 @@ pub fn show(
         .unwrap_or(None);
     let already_fired = press_origin.is_some() && fired_for_press == press_origin;
     let mut drag_start: Option<usize> = None;
+    // ux review round 3 (MINOR 1/2, T243): the real bottom of the last row
+    // `body.rows` actually painted, tracked here (rather than computed from
+    // `row_height`/`row_spacing` pitch arithmetic) for the empty area's own
+    // top edge below - see that block's own doc comment for why. `None`
+    // until the row loop below sets it at least once; stays `None` with no
+    // rows at all.
+    let mut last_row_bottom: Option<f32> = None;
     // F24.2/T78: the table area's rect, set inside the strip cell below (the
     // only place it is computed) and read again once the whole `StripBuilder`
     // has returned, so the bookmark popup below can anchor to its top-left
@@ -858,10 +900,48 @@ pub fn show(
                         });
 
                         let resp = row.response();
+                        // ux review round 3 (MINOR 1, T243): the empty
+                        // area's own top edge, below, needs this row's real
+                        // bottom - rows are painted in increasing `idx`
+                        // order, so the last one's is always the largest,
+                        // but `max` keeps that true even if that ever
+                        // changed.
+                        last_row_bottom = Some(
+                            last_row_bottom
+                                .map_or(resp.rect.bottom(), |b| b.max(resp.rect.bottom())),
+                        );
                         if let Some(outcome) =
                             click_outcome(idx, resp.double_clicked(), resp.clicked(), ctrl_held)
                         {
                             click = Some(outcome);
+                        }
+
+                        // F46.1/F46.5/T243 (5.25 "`ui/panel_view.rs`"):
+                        // `secondary_clicked()` is egui's own right-button
+                        // release-over-press-origin detection (the same
+                        // "released less than the click distance from where
+                        // it was pressed" rule `clicked()` uses for the
+                        // primary button, 5.25/F46.1) - this leaves
+                        // `click_outcome` above completely unchanged, since
+                        // `clicked()`/`double_clicked()` only ever answer for
+                        // the primary button in egui, never the secondary
+                        // one. `interact_pos` (read once per panel above,
+                        // alongside `press_origin`/`drag_distance`) is the
+                        // release point: it is the one global pointer
+                        // position for this frame's click/drag, the same
+                        // value every row's own `Response::
+                        // interact_pointer_pos()` would answer for the row
+                        // actually hit, so there is no need to ask `resp`
+                        // itself for it. The `unwrap_or` fallback can only
+                        // matter if egui ever reports `secondary_clicked()`
+                        // true with no interact position at all, which this
+                        // version of egui never does for a real click.
+                        if resp.secondary_clicked() {
+                            context_click = Some(ContextClick {
+                                target: ContextTarget::Row(idx),
+                                pos: interact_pos.unwrap_or(resp.rect.center()),
+                                shift: shift_held,
+                            });
                         }
 
                         // F39.6/Q199/T177 (5.19 "Drag out"):
@@ -902,6 +982,105 @@ pub fn show(
                 // second time for this press.
                 if drag_start.is_some() {
                     ui.data_mut(|d| d.insert_temp(drag_fired_key, press_origin));
+                }
+
+                // F46.1/F46.4/T243 (5.25 "`ui/panel_view.rs`", "The empty
+                // area"): after the table body above, the empty part of the
+                // list below the last drawn row, when the rows don't fill
+                // the list - a right-click there is the folder's background
+                // menu (F46.4). `rows_bottom` is derived from
+                // `last_row_bottom` (set inside the row loop above, from
+                // each row's own real `resp.rect`), not from
+                // `compute_page_rows`/`needs_vscroll`'s own row-pitch
+                // arithmetic ("`n` rows need `n * (row_height +
+                // row_spacing) - row_spacing`") this used to use instead.
+                //
+                // ux review round 3 (MINOR 2, T243): the real gap this is
+                // closing is not the pitch arithmetic disagreeing with the
+                // real row bottom - the two were already within ~0.03pt of
+                // each other even before round 1's fix. It is that
+                // `egui_extras` widens each row's selection/cursor *fill*
+                // (its `gapless_rect`) by half the row spacing past
+                // `resp.rect.bottom()` on the way to the next row, so the
+                // fill's real bottom is `resp.rect.bottom() + 0.5 *
+                // row_spacing`. Between two interior rows this never
+                // matters: row `i`'s own (unexpanded) `resp.rect` ends at
+                // some `Y`, row `i + 1`'s starts a full `row_spacing` later
+                // at `Y + row_spacing` (ordinary widget layout - `egui_
+                // extras::layout::StripLayout::add` advances its cursor by
+                // the *full* `item_spacing.y`, only the *fill* is expanded
+                // by half of it on each side), so egui's nearest-widget hit
+                // test - which, absent a direct hit, gives the point to
+                // whichever widget's own `rect` is geometrically closer -
+                // splits that gap at its midpoint, `Y + 0.5 * row_spacing`,
+                // which is exactly where the two rows' fills meet. The
+                // *last* row has nothing below it except the empty area, so
+                // to get that same midpoint "for free" the empty area's own
+                // top edge has to start a full `row_spacing` below the last
+                // row's `resp.rect.bottom()` too - *not* just half of it,
+                // which would put the empty area's own edge closer to that
+                // midpoint than the row is and so still win the tie. Short
+                // of that, a right-click (or even a left-click) anywhere in
+                // the last row's own lower half-gap of highlighted fill hit
+                // the empty area's interact instead of the row's - the
+                // folder's background menu instead of that file's item
+                // menu, and a left click there failing to move the cursor
+                // at all (a real F46.14 regression). With no rows at all,
+                // `last_row_bottom` is `None` (the row loop above never
+                // ran), so this falls back to `body_top`, making the empty
+                // area the whole list body, as F46.1 asks for.
+                let body_top = list_rect.top() + HEADER_HEIGHT + row_spacing;
+                let rows_bottom = last_row_bottom.map_or(body_top, |b| b + row_spacing);
+                // ux review round 3 (MAJOR 1, T243): only build the empty
+                // area at all when the rows don't already fill (or exceed)
+                // the list - i.e. `!needs_scroll`, the same flag computed
+                // above for the table's own scrollbar. When the rows do fill
+                // the list (`needs_scroll` is `true` and the table got its
+                // own scrollbar), rounding in `last_row_bottom` can still
+                // land a point or two *above* `list_rect.bottom()` - e.g. 61
+                // entries, ppp 1.0, window height 653.3 painted a last row
+                // bottom of 621.1 against a list bottom of 621.3 - which
+                // used to build a sliver-thin empty area spanning the full
+                // row width, *including the scrollbar column*, that
+                // F46.1 says must never count as empty area. Gating on
+                // `!needs_scroll` restores the guarantee explicitly (the old,
+                // pre-round-1 pitch-arithmetic formula had it implicitly,
+                // because `needs_vscroll`'s own `n` counted every entry, so
+                // its `rows_bottom` was always far past `list_rect.bottom()`
+                // whenever `needs_scroll` was `true`) instead of relying on
+                // rounding to keep `rows_bottom` short of
+                // `list_rect.bottom()`.
+                if !needs_scroll && rows_bottom < list_rect.bottom() {
+                    let empty_rect = egui::Rect::from_min_max(
+                        egui::pos2(list_rect.left(), rows_bottom.max(body_top)),
+                        egui::pos2(list_rect.right(), list_rect.bottom()),
+                    );
+                    // `Sense::CLICK`, never `Sense::click()` - the latter
+                    // adds `FOCUSABLE`, and table widgets must not become
+                    // focus-traversal targets (the same 5.19 "Drag out" note
+                    // the table's own `Sense::CLICK | Sense::DRAG` above
+                    // follows). Only `secondary_clicked()` is read below, so
+                    // a primary click here stays the no-op it already is
+                    // (F46.14): nothing reads this response for anything
+                    // else.
+                    // `ui.id()` alone would be the same `Id` for both panels
+                    // here (`show`'s own doc comment: "structurally
+                    // identical code in the same order" for both sides, the
+                    // same reason the table itself needs its own `id_salt`
+                    // a few lines above) - salted on `side` too, so the two
+                    // panels' empty-area interactions never clash.
+                    let empty_id = ui.id().with(match side {
+                        Side::Left => "panel_left_context_empty_area",
+                        Side::Right => "panel_right_context_empty_area",
+                    });
+                    let empty_resp = ui.interact(empty_rect, empty_id, egui::Sense::CLICK);
+                    if empty_resp.secondary_clicked() {
+                        context_click = Some(ContextClick {
+                            target: ContextTarget::Background,
+                            pos: interact_pos.unwrap_or(empty_rect.center()),
+                            shift: shift_held,
+                        });
+                    }
                 }
 
                 // F19.5/5.6 "Panel table area" (T51): egui does not clip
@@ -1028,6 +1207,7 @@ pub fn show(
         path_clicked: header.path_clicked,
         panel_rect,
         drag_start,
+        context_click,
     }
 }
 
@@ -5571,6 +5751,421 @@ mod tests {
                  fill the entire height it was given: consumed \
                  {consumed_height} of {given_height}"
             );
+        }
+    }
+
+    /// ux review round 3 (MINOR 2, T243): F46.1/F46.4's own item menu, not
+    /// the background one, must still fire for a right-click that lands
+    /// within the last row's own highlighted *fill* - not just its
+    /// narrower `resp.rect`. `egui_extras` paints each row's selection/
+    /// cursor fill half a `row_spacing` wider than `resp.rect` on every
+    /// side (`flags.selected`'s own `gapless_rect`, in `egui_extras::
+    /// layout::StripLayout::add` - "make sure we don't have a gap in the
+    /// stripe/frame/selection background"), so adjacent rows' fills touch
+    /// with no visible seam; `fill_bottom` below (measured via the same
+    /// cursor-row-fill technique `ui/mod.rs::context_menu_tests` uses) is
+    /// exactly `resp.rect.bottom() + 0.5 * row_spacing`. Between two
+    /// interior rows this half-gap costs nothing - row `i + 1` starts a
+    /// full `row_spacing` below row `i`'s own `resp.rect.bottom()`
+    /// (ordinary widget layout), so egui's nearest-widget hit-testing (which,
+    /// absent a direct hit, gives the point to whichever widget's `rect` is
+    /// geometrically closer) splits that full gap at its midpoint, which
+    /// lands exactly where the two rows' fills meet - but the *last* row
+    /// has nothing painted below it except the empty area, so without
+    /// giving the empty area's own top edge that same full `row_spacing`
+    /// margin below `resp.rect.bottom()` (not just half of it, which would
+    /// leave the empty area's edge closer to that midpoint than the row
+    /// is), the last row would lose its lower half-gap of fill to the empty
+    /// area's interact instead. This probes exactly that band: just inside
+    /// `fill_bottom` must still hit the row; comfortably past it must still
+    /// give the background menu (F46.1), unchanged.
+    ///
+    /// (An earlier version of this test, and the round-1 fix it was
+    /// checking, blamed a different root cause - the row-pitch arithmetic
+    /// `n * (row_height + row_spacing) - row_spacing` disagreeing with the
+    /// real row bottom by about 1.4pt. That arithmetic was already
+    /// accurate to within about 0.03pt of the row's real
+    /// `resp.rect.bottom()`; the real ~1.5pt gap was always this
+    /// fill-widening, which that earlier version of the test probed too
+    /// close to `resp.rect.bottom()` itself to ever catch.)
+    #[test]
+    fn right_click_just_inside_the_last_rows_fill_hits_that_row_not_the_empty_area() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let last_idx = panel.entries.len() - 1;
+        assert_eq!(
+            panel.entries[last_idx].name, "c.txt",
+            "sanity: c.txt should sort last"
+        );
+        // So the cursor-row fill below paints on the last row specifically.
+        panel.cursor = last_idx;
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let shown_path = panel.path.display().to_string();
+        let saved_password_keys = HashSet::new();
+
+        let chrome = || PanelChrome {
+            search: None,
+            mode: MatchMode::Prefix,
+            drive_selector: DriveSelector::Combo,
+            drives: &[],
+            drive_menu: None,
+            bookmark_menu: None,
+            bookmarks: &[],
+            saved_password_keys: &saved_password_keys,
+            pending: None,
+            shown_path: &shown_path,
+            path_edit: None,
+            palette: &palette,
+            icons: None,
+            drop_target: false,
+        };
+
+        fn secondary_click_input(pos: egui::Pos2) -> egui::RawInput {
+            let mut input = windowed_input();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        }
+
+        // Pass 0: a throwaway warm-up call, so the baseline measurement
+        // below and the real click-test calls further down are *both*
+        // reading `show`'s settled, post-first-pass geometry (column
+        // auto-sizing/wrapping can still be settling on the very first
+        // call) rather than comparing a measurement from an unsettled
+        // first pass against a click made on a later, settled one.
+        let mut warm_up = ctx.run_ui(windowed_input(), |ui| {
+            let _ = show(ui, &panel, Side::Left, true, false, chrome());
+        });
+        warm_up.textures_delta.clear();
+        // Pass 1: no click, just to measure the last row's own highlighted
+        // *fill* bottom - the cursor row's own fill, same technique
+        // `ui/mod.rs::context_menu_tests` uses. `fill_bottom` here is
+        // exactly `resp.rect.bottom() + 0.5 * row_spacing` (see this test's
+        // own doc comment).
+        let mut baseline = ctx.run_ui(windowed_input(), |ui| {
+            let _ = show(ui, &panel, Side::Left, true, false, chrome());
+        });
+        let cursor_fills = rects_filled_with(&baseline.shapes, palette.cursor_background);
+        assert!(
+            !cursor_fills.is_empty(),
+            "the last row's own cursor fill should have been painted"
+        );
+        let fill_bottom = cursor_fills
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::MIN, f32::max);
+        let fill_center_x = cursor_fills
+            .iter()
+            .map(|r| r.center().x)
+            .fold(0.0, |a, b| a + b)
+            / cursor_fills.len() as f32;
+        baseline.textures_delta.clear();
+
+        // Just inside the last row's own highlighted fill - F46.1/F46.4's
+        // own item menu, not the background one, is what a right-click
+        // here must give.
+        let inside = egui::pos2(fill_center_x, fill_bottom - 0.5);
+        let mut right_click_out = None;
+        let mut right_click_output = ctx.run_ui(secondary_click_input(inside), |ui| {
+            right_click_out = Some(show(ui, &panel, Side::Left, true, false, chrome()));
+        });
+        right_click_output.textures_delta.clear();
+        match right_click_out.expect("show should have run").context_click {
+            Some(ContextClick {
+                target: ContextTarget::Row(idx),
+                ..
+            }) => assert_eq!(
+                idx, last_idx,
+                "the item menu must be for the last row, not some other one"
+            ),
+            other => panic!(
+                "just inside the last row's own fill, a right-click must \
+                 give that row's own item menu (`ContextTarget::Row`), not \
+                 the background one: got {other:?}"
+            ),
+        }
+
+        // Comfortably past the last row's own fill must give the
+        // background menu (F46.1).
+        let outside = egui::pos2(fill_center_x, fill_bottom + 1.0);
+        let mut bg_click_out = None;
+        let mut bg_click_output = ctx.run_ui(secondary_click_input(outside), |ui| {
+            bg_click_out = Some(show(ui, &panel, Side::Left, true, false, chrome()));
+        });
+        bg_click_output.textures_delta.clear();
+        assert_eq!(
+            bg_click_out.expect("show should have run").context_click,
+            Some(ContextClick {
+                target: ContextTarget::Background,
+                pos: outside,
+                shift: false,
+            }),
+            "comfortably past the last row's own fill, a right-click must \
+             still give the background menu, unchanged"
+        );
+    }
+
+    /// ux review round 3 (MINOR 2, T243): F46.14's own "left click on the
+    /// empty area stays a no-op" rule, checked from the opposite direction:
+    /// a left click *just inside the last row's own highlighted fill* (the
+    /// same `fill_bottom` boundary
+    /// `right_click_just_inside_the_last_rows_fill_hits_that_row_not_the_
+    /// empty_area` measures and probes - see that test's own doc comment
+    /// for why the fill, not the narrower `resp.rect`, is the real
+    /// boundary) must still move the cursor there, not land on the empty
+    /// area's own interact (which only ever reads `secondary_clicked()`
+    /// and leaves a left click a no-op).
+    #[test]
+    fn left_click_just_inside_the_last_rows_fill_still_moves_the_cursor_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let last_idx = panel.entries.len() - 1;
+        assert_eq!(
+            panel.entries[last_idx].name, "c.txt",
+            "sanity: c.txt should sort last"
+        );
+        // Measuring the fill boundary needs the cursor already on the last
+        // row (see the sibling right-click test's own doc comment) - put
+        // it back on the first row afterward, so the probe click below is
+        // a real, meaningful move rather than a no-op.
+        panel.cursor = last_idx;
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let shown_path = panel.path.display().to_string();
+        let saved_password_keys = HashSet::new();
+
+        let chrome = || PanelChrome {
+            search: None,
+            mode: MatchMode::Prefix,
+            drive_selector: DriveSelector::Combo,
+            drives: &[],
+            drive_menu: None,
+            bookmark_menu: None,
+            bookmarks: &[],
+            saved_password_keys: &saved_password_keys,
+            pending: None,
+            shown_path: &shown_path,
+            path_edit: None,
+            palette: &palette,
+            icons: None,
+            drop_target: false,
+        };
+
+        fn primary_click_input(pos: egui::Pos2) -> egui::RawInput {
+            let mut input = windowed_input();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        }
+
+        // Pass 0: a throwaway warm-up call, so the baseline measurement
+        // below and the real click-test call further down are *both*
+        // reading `show`'s settled, post-first-pass geometry (column
+        // auto-sizing/wrapping can still be settling on the very first
+        // call) rather than comparing a measurement from an unsettled
+        // first pass against a click made on a later, settled one - see
+        // the sibling right-click test's own doc comment for how this was
+        // confirmed necessary.
+        let mut warm_up = ctx.run_ui(windowed_input(), |ui| {
+            let _ = show(ui, &panel, Side::Left, true, false, chrome());
+        });
+        warm_up.textures_delta.clear();
+        let mut baseline = ctx.run_ui(windowed_input(), |ui| {
+            let _ = show(ui, &panel, Side::Left, true, false, chrome());
+        });
+        let cursor_fills = rects_filled_with(&baseline.shapes, palette.cursor_background);
+        assert!(
+            !cursor_fills.is_empty(),
+            "the last row's own cursor fill should have been painted"
+        );
+        let fill_bottom = cursor_fills
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::MIN, f32::max);
+        let fill_center_x = cursor_fills
+            .iter()
+            .map(|r| r.center().x)
+            .fold(0.0, |a, b| a + b)
+            / cursor_fills.len() as f32;
+        baseline.textures_delta.clear();
+        let inside = egui::pos2(fill_center_x, fill_bottom - 0.5);
+
+        panel.cursor = 0;
+        let mut click_out = None;
+        let mut click_output = ctx.run_ui(primary_click_input(inside), |ui| {
+            click_out = Some(show(ui, &panel, Side::Left, true, false, chrome()));
+        });
+        click_output.textures_delta.clear();
+        assert_eq!(
+            click_out.expect("show should have run").click,
+            Some(PanelClick::Cursor(last_idx)),
+            "F1.10/F46.14: a left click just inside the last row's own \
+             fill must still move the cursor there, not do nothing"
+        );
+    }
+
+    /// ux review round 3 (MAJOR 1, T243): the empty area below the last row
+    /// must never be built at all once the rows already fill (or overflow)
+    /// the list - i.e. whenever `needs_scroll` is `true` - so no right-click
+    /// anywhere at the very bottom of `list_rect` (over a row column or over
+    /// the scrollbar column alike) may ever report `ContextTarget::
+    /// Background` (F46.1: the scrollbar must never count as empty area).
+    ///
+    /// Before this fix, rounding in `last_row_bottom` could still land it a
+    /// point or two *above* `list_rect.bottom()` even while scrolled all the
+    /// way to the end of a long list - the ux-reviewer's own repro: 61
+    /// entries, `pixels_per_point` 1.0, window height 653.3, where
+    /// `last_row_bottom` (621.1) landed short of `list_rect.bottom()`
+    /// (621.3) - opening a spurious sliver of "empty area" spanning the full
+    /// row width, including the scrollbar column. This sweeps a few
+    /// `pixels_per_point`/height combinations, including that repro, and
+    /// right-clicks `list_rect.bottom() - 0.1` (measured via the scrollbar
+    /// track's own bottom edge, which sits flush with `list_rect.bottom()`)
+    /// over both columns at each one.
+    #[test]
+    fn right_click_at_the_very_bottom_of_a_full_list_never_hits_the_background() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..60 {
+            std::fs::write(dir.path().join(format!("f{i:02}.txt")), b"x").expect("write");
+        }
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let last_idx = panel.entries.len() - 1;
+        panel.cursor = last_idx;
+        let palette = test_palette();
+        let width = 500.0;
+
+        fn secondary_click_input(pos: egui::Pos2) -> egui::RawInput {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        }
+
+        // A few (pixels_per_point, height) combinations, including the
+        // ux-reviewer's own repro - deliberately heights that don't evenly
+        // divide the row pitch, which is what exposed the rounding bug.
+        let shown_path = panel.path.display().to_string();
+        let saved_password_keys = HashSet::new();
+        for (ppp, height) in [
+            (1.0_f32, 653.3_f32),
+            (1.0, 400.0),
+            (1.25, 500.0),
+            (1.5, 337.7),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+
+            let chrome = || PanelChrome {
+                search: None,
+                mode: MatchMode::Prefix,
+                drive_selector: DriveSelector::Combo,
+                drives: &[],
+                drive_menu: None,
+                bookmark_menu: None,
+                bookmarks: &[],
+                saved_password_keys: &saved_password_keys,
+                pending: None,
+                shown_path: &shown_path,
+                path_edit: None,
+                palette: &palette,
+                icons: None,
+                drop_target: false,
+            };
+
+            // Settle `scroll_to_row`'s animated scroll (see
+            // `show_until_scroll_settles`'s own doc comment for why this
+            // many passes), measuring the scrollbar track's own bottom edge
+            // (which sits flush with `list_rect.bottom()`, since the table's
+            // `ScrollArea` fills `list_rect` below the header) and left edge
+            // (so a probe "over the scrollbar column" lands inside it) along
+            // the way - both settle to their final values once the scroll
+            // animation itself has.
+            let mut list_bottom = None;
+            let mut scrollbar_left = None;
+            for _ in 0..40 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.allocate_ui(egui::vec2(width, height), |ui| {
+                        let _ = show(ui, &panel, Side::Left, true, true, chrome());
+                    });
+                });
+                if let Some(track) = scrollbar_track_rects(&output.shapes, &palette).first() {
+                    list_bottom = Some(track.bottom());
+                    scrollbar_left = Some(track.left());
+                }
+                output.textures_delta.clear();
+            }
+            let list_bottom = list_bottom.unwrap_or_else(|| {
+                panic!(
+                    "ppp {ppp}/height {height}: expected a scrollbar track to \
+                     be painted (needs_scroll should be true with {} entries)",
+                    panel.entries.len()
+                )
+            });
+            let scrollbar_left = scrollbar_left.expect("set alongside list_bottom");
+            let row_x = scrollbar_left - 20.0;
+            let scrollbar_x = scrollbar_left + 2.0;
+
+            for (label, x) in [
+                ("a row column", row_x),
+                ("the scrollbar column", scrollbar_x),
+            ] {
+                let pos = egui::pos2(x, list_bottom - 0.1);
+                let mut out = None;
+                let mut output = ctx.run_ui(secondary_click_input(pos), |ui| {
+                    ui.allocate_ui(egui::vec2(width, height), |ui| {
+                        out = Some(show(ui, &panel, Side::Left, true, true, chrome()));
+                    });
+                });
+                output.textures_delta.clear();
+                let context_click = out.expect("show should have run").context_click;
+                assert_ne!(
+                    context_click.map(|c| c.target),
+                    Some(ContextTarget::Background),
+                    "ppp {ppp}/height {height}: a right-click at \
+                     list_rect.bottom() - 0.1, over {label}, must never hit \
+                     the background menu while the list is full (last row \
+                     is index {last_idx}), got {context_click:?}"
+                );
+            }
         }
     }
 

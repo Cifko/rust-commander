@@ -21409,7 +21409,7 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
       does, confirming `GetUIObjectOf` itself doesn't error on a heterogeneous selection (the
       `single_dir` computation for a mixed selection was already covered at the `shellmenu/mod.rs`
       layer by T240's own tests).
-- [ ] T243 (F46): The right-click and the menu call in the UI (F46.1, F46.2, F46.5, F46.7,
+- [x] T243 (F46): The right-click and the menu call in the UI (F46.1, F46.2, F46.5, F46.7,
   F46.8, F46.10, F46.13).
   - `ui/panel_view.rs`: `ContextClick`, `PanelOutput::context_click`, row secondary clicks, and
     the empty-area `interact` (5.25).
@@ -21440,6 +21440,73 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     before the menu, and that no layout or spacing changed. The native menu itself cannot be
     rendered headlessly, and is covered by T244.
   Deps: T241, T242.
+  - **Done.** Implemented as designed: `ContextClick`/`PanelOutput::context_click` and the
+    empty-area `interact` in `ui/panel_view.rs`; `ContextMenuStage`, `shell_menu`
+    (default `NoShellMenu`), `main_window_focus_regained` and the `on_exit` flush in `ui/mod.rs`;
+    `ShellContextMenu` wired up in `main.rs` on Windows next to `ShellDragSource`.
+    Went through 3 rounds of code review + ux-reviewer review (required, since the diff touches
+    `src/ui/**`) before both signed off:
+    - Round 1 MAJOR (code review): a right-click outside an open drive-menu/bookmark-popup/
+      history-popup closed it and armed a context menu in the *same* gesture, because
+      `apply_drive_menu_outcome`/`apply_bookmark_menu_outcome`/the history-popup and path-edit
+      closing checks all ran before `apply_context_click` on the release frame, so by the time
+      the Q274/F46.10 guard ran, the popup state was already cleared. Fixed with
+      `context_menu_blocked_by_open_popup: bool`, snapshotted at the moment a Secondary press is
+      first seen (before any same-frame popup-closing logic runs) and used to gate
+      `apply_context_click`. The history popup genuinely shares the race (egui's
+      `SurrenderFocusOn::Clicks`); path-edit mode does not, for a structural reason
+      (`cancel_path_edit` decides against `has_focus` as it stood *entering* the frame, one frame
+      behind the actual surrender) - the guard covers it anyway, harmlessly.
+    - Round 1 MINORs (code review): the Secondary-button synthetic-release path (F39's mechanism,
+      extended to the right button) was untested - writing the test surfaced a *real* bug, where
+      a stray Secondary press landing at the same position as a synthetic release with near-zero
+      elapsed time satisfied egui's click heuristics and silently re-armed a second menu; fixed
+      by bracketing every synthetic release with an out-and-back `PointerMoved` teleport.
+      `buttons_still_down` could double-push a button already in `release_pending`; fixed with a
+      dedup filter (round-3 testing added the missing direct regression test for this one).
+    - Round 1/2 MINORs (ux-reviewer): the empty-area hit-rect's top edge was computed from
+      row-pitch arithmetic rather than the real last row's own painted bounds; the
+      `ContextMenuStage` transitions relied on egui's implicit "two free repaints after input"
+      rather than calling `ctx.request_repaint()` explicitly (now called on both transitions).
+      The pitch-arithmetic fix alone was incomplete and caused a regression, caught by a second
+      ux-review round:
+      - MAJOR: scrolled to the end of a long list, the last *painted* row's bottom can land
+        fractionally above `list_rect.bottom()`, creating a spurious empty-area sliver -
+        including over the scrollbar column, which F46.1 says must never count as empty area.
+        Fixed by only building the empty area at all when `!needs_scroll`.
+      - MINOR: the true root cause of the original hit-rect gap was never pitch-arithmetic drift
+        (already accurate to ~0.03pt) - it was `egui_extras`'s `gapless_rect` widening each row's
+        painted fill by `0.5 * row_spacing` past its `interact_rect`, which every *interior* row
+        pair gets back for free from egui's nearest-widget hit-test midpoint, but the last row
+        loses (nothing below it but the empty area). Fixed by starting the empty area a *full*
+        `row_spacing` below the last row's bottom, not the initially-proposed half - verified
+        against egui/egui_extras's own hit-test and layout source: the interior-row midpoint sits
+        at `+0.5*row_spacing` only because the *next row's rect* is a full `row_spacing` away, so
+        reproducing that for the empty area (a virtual "next widget") needs its own near edge a
+        full `row_spacing` below, not half. Both reviewers independently re-derived and confirmed
+        this from source before signing off.
+      Also closed: the first two regression tests for the hit-rect gap probed a point that was
+      inside the row's rect under old code, new code, or anything else, so they could not
+      actually fail pre-fix; replaced with tests that probe the real fill boundary and a
+      dedicated scrolled-to-end sweep (multiple pixels-per-point/height combinations, including
+      the reviewer's own measured repro), confirmed to fail against the pre-fix code and pass
+      against the fix.
+    - Accepted, not fixed: an intermittent `STATUS_ACCESS_VIOLATION` crash (not a test failure)
+      seen in roughly 1 in 10-20 full parallel `cargo test --lib` runs (2428 tests), not
+      reproducible in the T243-specific test subset alone and not attributable to this task's
+      (ordinary, `unsafe`-free) code by either reviewer or the tester across dozens of combined
+      repro attempts, including serial and under-load runs. Most likely a pre-existing
+      COM/threading flake in `shellmenu::windows`'s tests (real `SHParseDisplayName`/
+      `IShellFolder` calls on parallel threads), in the same family as the already-known
+      `0ad534e` `SHGetFileInfoW` serialization issue - tracked as a candidate follow-up
+      (serialize `shellmenu::windows` tests behind a shared mutex, or capture a WER dump if it
+      recurs) rather than blocking this task.
+    - Accepted, not fixed (ux-reviewer, informational, not a regression): when the list's rows
+      fill the viewport with less than one `row_spacing` of slack, no empty area is built at all,
+      so a sub-2pt strip right-clicks as the last row's item menu instead of `Background` - no
+      worse than egui's ordinary nearest-widget slop elsewhere.
+    Reviewer: APPROVE (round 3, both code and ux-reviewer). Tester: PASS (added the missing
+    `buttons_still_down` dedup regression test as part of closing that gap).
 - [ ] T244 (F46): Hand check of the real menu (F46.4-F46.9, F46.12; Q263, Q268, Q269, Q275).
   - **Only with the user's explicit permission, asked up front for this check (CLAUDE.md).** It
     launches the real app and uses the real mouse. Use a scratch folder only. No test code; the

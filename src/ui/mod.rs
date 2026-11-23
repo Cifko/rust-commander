@@ -28,6 +28,7 @@ use crate::command::Command;
 use crate::fs::SortOrder;
 use crate::icons::{IconProvider, IconProviderFactory};
 use crate::ops::pack::MAX_PACK_LEVEL;
+use crate::shellmenu::{NoShellMenu, ShellMenu};
 use crate::window_geometry;
 use icons::IconCache;
 
@@ -312,18 +313,95 @@ pub struct CommanderApp {
     /// installs the real `dnd::windows::ShellDragSource` (Windows only,
     /// T177).
     drag_source: Box<dyn crate::dnd::DragSource>,
-    /// F39.6-F39.9/T177 (5.19 "Drag out", Q200): set to `true` right after a
-    /// `drag_source.run` call returns (`Ok` or `Err` alike), cleared by
-    /// `raw_input_hook` the very next frame, after it has added the
-    /// synthetic primary-button-release event the real OS drag loop's own
-    /// modal message loop swallowed. `false` in `new`.
-    release_pending: bool,
+    /// F39.6-F39.9/T177 (5.19 "Drag out", Q200) and F46.5/F46.7/T243 (5.25
+    /// "`ui/mod.rs`, per frame" step 3): which pointer buttons still need a
+    /// synthetic release, recorded right after a `drag_source.run` or
+    /// `shell_menu.show` call returns (`Ok` or `Err` alike), and drained by
+    /// `raw_input_hook` the very next frame, once it has inserted a release
+    /// for each - the real OS modal loop (the drag loop's own message loop,
+    /// or `TrackPopupMenuEx`'s) swallows the real button-up event for
+    /// whichever button(s) started the gesture (always just `Primary` for a
+    /// drag; F46.5/F46.7 says the menu "may swallow a button-up" too, for
+    /// `Secondary`, so this records whatever `ctx.input(|i| i.pointer...)`
+    /// still reports down right after the call, rather than assuming one
+    /// fixed button). Empty in `new`.
+    release_pending: Vec<egui::PointerButton>,
     /// UX review Finding 65/T189 (5.19 "Drag out"): how long `state.
     /// pending_drag_out` has been sitting there, waiting for one whole shown
     /// frame to pass before `frame` is allowed to call `drag_source.run` -
     /// see [`DragOutStage`]'s own doc comment for the full state machine.
     /// `Idle` in `new`.
     drag_out_stage: DragOutStage,
+    /// F46.1-F46.11/T243 (5.25): runs the real native context menu once
+    /// `panel_view::show`'s gesture detection has set `state.
+    /// pending_context_menu` and `context_menu_stage` (below) says that
+    /// click has now had one whole frame to actually paint the cursor-move/
+    /// activation change `AppState::context_click` made (F46.2), the exact
+    /// same `DragOutStage` timing `drag_source` above follows (Finding
+    /// 65/T189). `NoShellMenu` (always `Dismissed`, touches nothing) in
+    /// `new`, so every test and every non-Windows build's right-click
+    /// gesture touches nothing real (F46.13); `main.rs` installs the real
+    /// `shellmenu::windows::ShellContextMenu` (Windows only, T242).
+    shell_menu: Box<dyn ShellMenu>,
+    /// F46.1-F46.11/T243 (5.25, Finding 65/T189): how long `state.
+    /// pending_context_menu` has been sitting there, waiting for one whole
+    /// shown frame to pass before `frame` is allowed to call
+    /// `shell_menu.show` - [`DragOutStage`]'s own shape and timing, just for
+    /// the context-menu request instead of the drag-out one. `Idle` in
+    /// `new`.
+    context_menu_stage: ContextMenuStage,
+    /// F46.10/Q274 MAJOR fix (code review round 3, T243): whether `state.
+    /// drive_menu`, `state.bookmark_menu`, `state.history_menu` or `state.
+    /// path_edit` was `Some` at the exact moment the secondary press
+    /// currently in progress started - set at the very top of `frame`,
+    /// before anything else that frame does, the frame `ctx.input(|i| i.
+    /// pointer.button_pressed(Secondary))` is first seen `true` for it, and
+    /// read instead of re-checking those same fields later the same frame
+    /// (or a later one, if the matching release lands on a different
+    /// `frame` call) to gate whether `apply_context_click` is even called.
+    /// Q274/F46.10 says a right-click while any of those is open opens no
+    /// menu, "[t]heir own click-outside handling... unchanged" - but
+    /// `clicked_elsewhere()` (the drive/bookmark popups' own) and the
+    /// history popup's own focus-loss check are both ultimately driven by
+    /// `any_click()` - egui's default `SurrenderFocusOn::Clicks` surrenders
+    /// a focused field's focus at a click's *release*, not its press - so
+    /// that click-outside handling and the row's own `secondary_clicked()`
+    /// are decided from the very same release event, in the very same
+    /// `frame` call: `apply_drive_menu_outcome`/`apply_bookmark_menu_
+    /// outcome`/the history popup's own check all run earlier in that
+    /// frame than `apply_context_click` does, so by the time it runs,
+    /// `state.context_click`'s own Q274 guard would already find nothing
+    /// open and let the click arm a menu in the very same gesture that
+    /// just closed the popup - the "close the popup and open the menu in
+    /// the same gesture" alternative Q274 explicitly rejects. (`path_edit`
+    /// turns out not to share this exact race, see `path_edit_mode_does_
+    /// not_arm_a_right_click_on_a_row_elsewhere`'s own doc comment for why,
+    /// but is still covered here, harmlessly, for the same reason.) This
+    /// field is read where `apply_context_click` would otherwise be
+    /// called, instead of (not in addition to) leaning on `AppState::
+    /// context_click`'s own guard for this specific case, and cleared once
+    /// the matching release (`button_released(Secondary)`) has been seen,
+    /// so a later, unrelated secondary click is never blocked by a stale
+    /// `true`. `false` in `new`.
+    context_menu_blocked_by_open_popup: bool,
+}
+
+/// [`DragOutStage`]'s own shape, for F46's context menu instead of F39's drag
+/// out (5.25, Finding 65/T189) - the OS modal loop `ShellMenu::show` runs
+/// (`TrackPopupMenuEx`'s own message loop, F46.5) is exactly the same kind of
+/// "blocks the UI thread, no frame renders while it's open" call
+/// `DragSource::run` is, so it needs the exact same two-frame delay between
+/// the click that arms a request and the frame allowed to actually make the
+/// blocking call, for the exact same reason: the cursor-move/activation
+/// `AppState::context_click` made (F46.2) must have already been painted for
+/// one whole frame before the menu, built at the release point, covers it -
+/// see [`DragOutStage`]'s own doc comment for the full two-frame reasoning,
+/// which applies here unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextMenuStage {
+    Idle,
+    Armed,
+    Shown,
 }
 
 /// UX review Finding 65/T189 (5.19 "Drag out"): `CommanderApp::frame` calling
@@ -1423,8 +1501,11 @@ impl CommanderApp {
             panel_rects: [None, None],
             drop_hover: None,
             drag_source: Box::new(crate::dnd::NoDragSource),
-            release_pending: false,
+            release_pending: Vec::new(),
             drag_out_stage: DragOutStage::Idle,
+            shell_menu: Box::new(NoShellMenu),
+            context_menu_stage: ContextMenuStage::Idle,
+            context_menu_blocked_by_open_popup: false,
         }
     }
 
@@ -1450,6 +1531,14 @@ impl CommanderApp {
     /// nothing real (F39.12).
     pub fn set_drag_source(&mut self, source: Box<dyn crate::dnd::DragSource>) {
         self.drag_source = source;
+    }
+
+    /// F46.1-F46.11/T243: installs the real shell context menu (`main.rs`,
+    /// Windows only, `shellmenu::windows::ShellContextMenu`). `NoShellMenu`
+    /// in `new`, so every test and every non-Windows build's right-click
+    /// gesture touches nothing real (F46.13).
+    pub fn set_shell_menu(&mut self, shell_menu: Box<dyn ShellMenu>) {
+        self.shell_menu = shell_menu;
     }
 
     /// F33/T110 (5.18 "Window geometry"): installs a [`window_geometry::
@@ -1573,6 +1662,15 @@ impl CommanderApp {
         }
         self.drive_buttons_was_active = drive_buttons_active;
         self.viewport_was_focused = viewport_focused;
+        // F46.8/T243 (5.25): the same `regained_focus` this frame computed
+        // above for F18.5's drive-list refresh, in both drive-selector modes
+        // (it is computed unconditionally, not inside the `drive_buttons_
+        // active` check just above) - a no-op unless `context_menu_finished
+        // (Invoked)` set `AppState::refresh_on_focus` (F46.8's "once per
+        // entry").
+        if regained_focus {
+            self.state.main_window_focus_regained();
+        }
 
         // DESIGN.md 5.4 "Close handling" step 1 (F17.1-F17.4, F17.8): a
         // request to close the main window (its close button, Alt+F4, or
@@ -1670,6 +1768,29 @@ impl CommanderApp {
         // outcome below (whose `Dialog::ConfirmExit` Yes - by Enter or by a
         // real click - is what step 5 is actually about).
         let exit_approved_before = self.state.exit_approved;
+
+        // F46.10/Q274 MAJOR fix (code review round 3, T243): the exact
+        // instant a secondary press starts, snapshot whether any of the
+        // popups/field Q274 blocks the context menu for is open right now -
+        // before `handle_keyboard` just below (which can cancel `path_edit`
+        // on this very call, F23.2), the dialog-closes-the-popups blocks,
+        // or (later this frame, once the command line/panels are built) the
+        // history popup's own focus-loss closing or the drive/bookmark
+        // popups' own `clicked_elsewhere` closing ever get a chance to run -
+        // see `context_menu_blocked_by_open_popup`'s own doc comment for why
+        // reading those fields fresh, later, would be too late. Guarded to
+        // pass 0 for the same reason `handle_keyboard` guards itself: a
+        // discard-and-repeat pass carries no new `RawInput`, so `button_
+        // pressed` would otherwise read `true` a second time for the very
+        // same press.
+        if ctx.current_pass_index() == 0
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+        {
+            self.context_menu_blocked_by_open_popup = self.state.drive_menu.is_some()
+                || self.state.bookmark_menu.is_some()
+                || self.state.history_menu.is_some()
+                || self.state.path_edit.is_some();
+        }
 
         handle_keyboard(&ctx, &mut self.state);
 
@@ -2461,6 +2582,33 @@ impl CommanderApp {
         );
         apply_click(&mut self.state, Side::Left, left_out.click);
         apply_click(&mut self.state, Side::Right, right_out.click);
+        // F46.1/F46.2/T243 (5.25 "`ui/mod.rs`, per frame" step 1): the
+        // right-click gesture `panel_view::show` detected this frame (if
+        // any), right next to `apply_click` above - `AppState::
+        // context_click` does F46.2 (activation/cursor, exactly as
+        // `apply_click` itself) and then, unless F46.10 says otherwise,
+        // sets `pending_context_menu` for the real menu call, two `frame`
+        // calls from now (`ContextMenuStage`, below).
+        let ppp = ctx.pixels_per_point();
+        // F46.10/Q274 MAJOR fix (code review round 3, T243): dropped
+        // entirely - no call to `state.context_click` for either side at
+        // all - when a popup/field Q274 blocks the menu for was open at the
+        // moment the secondary press now completing started (`context_menu_
+        // blocked_by_open_popup`'s own doc comment), regardless of whether
+        // `drive_menu`/`bookmark_menu`/`history_menu`/`path_edit` already
+        // read as closed/`None` by now, from this same frame's own
+        // click-outside handling above. Read into a local and the field
+        // itself cleared below (once the matching release has been seen)
+        // rather than inline, so a later, unrelated secondary click this
+        // same call wouldn't still see a stale `true`.
+        let context_menu_blocked = self.context_menu_blocked_by_open_popup;
+        if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Secondary)) {
+            self.context_menu_blocked_by_open_popup = false;
+        }
+        if !context_menu_blocked {
+            apply_context_click(&mut self.state, Side::Left, left_out.context_click, ppp);
+            apply_context_click(&mut self.state, Side::Right, right_out.context_click, ppp);
+        }
         if let Some(drive) = left_out.drive_selected {
             self.state.select_drive(Side::Left, drive);
         }
@@ -2538,12 +2686,91 @@ impl CommanderApp {
                         // swallows the real button-up event (Q200) -
                         // `raw_input_hook` adds a synthetic one the very
                         // next frame, once this one's `request_repaint`
-                        // below actually gets it painted.
-                        self.release_pending = true;
+                        // below actually gets it painted. Always exactly
+                        // `Primary` here - a drag can only ever start from
+                        // the primary button down (`ctx.input(..).
+                        // primary_down()` just above is this branch's own
+                        // guard), unlike F46's context menu below, which
+                        // reads whatever is actually still down instead of
+                        // assuming one fixed button.
+                        self.release_pending.push(egui::PointerButton::Primary);
                         ctx.request_repaint();
                     }
                 }
                 DragOutStage::Idle
+            }
+        };
+
+        // F46.1-F46.11/T243 (5.25 "`ui/mod.rs`, per frame" steps 2-3):
+        // [`ContextMenuStage`]'s own doc comment explains why this follows
+        // `DragOutStage`'s exact shape and timing just above, one step per
+        // `frame` call, firing `shell_menu.show` only once it reaches
+        // `Shown`.
+        self.context_menu_stage = match self.context_menu_stage {
+            ContextMenuStage::Idle => {
+                if self.state.pending_context_menu.is_some() {
+                    // ux review round 3 (MINOR 2, T243): this whole
+                    // two-frame delay otherwise depends entirely on egui
+                    // 0.36.2 happening to grant exactly two zero-delay
+                    // repaints after a frame that had input, rather than on
+                    // anything this code asks for itself - fragile (this
+                    // project's own T125 had an incident with exactly this
+                    // kind of implicit egui repaint-bookkeeping assumption).
+                    // Requesting it here instead makes the timing this
+                    // code's own, with no visible behavior change: the
+                    // repaint was already happening.
+                    ctx.request_repaint();
+                    ContextMenuStage::Armed
+                } else {
+                    ContextMenuStage::Idle
+                }
+            }
+            ContextMenuStage::Armed => {
+                // ux review round 3 (MINOR 2, T243): same reasoning as the
+                // `Idle -> Armed` transition just above.
+                ctx.request_repaint();
+                ContextMenuStage::Shown
+            }
+            ContextMenuStage::Shown => {
+                if let Some(req) = self.state.pending_context_menu.take() {
+                    // F46.10: dropped with no OS call if a dialog opened in
+                    // the meantime, or if the target panel navigated
+                    // elsewhere between the click and this frame - in
+                    // either case nothing needs releasing either, since no
+                    // blocking call is ever made for it.
+                    let current_path = match req.side {
+                        Side::Left => &self.state.left.path,
+                        Side::Right => &self.state.right.path,
+                    };
+                    let stale = *current_path != req.folder;
+                    if self.state.dialog.is_none() && !stale {
+                        match self.shell_menu.show(self.main_hwnd, &req) {
+                            Ok(outcome) => self.state.context_menu_finished(&req, outcome),
+                            Err(e) => self.state.context_menu_failed(e),
+                        }
+                        // The native menu loop's own modal loop may swallow
+                        // the real button-up event for whichever button(s)
+                        // are still down (F46.5/F46.7, almost always just
+                        // `Secondary`, the button that opened the menu) -
+                        // `raw_input_hook` adds a synthetic release for each
+                        // the very next frame, once this one's
+                        // `request_repaint` below actually gets it painted.
+                        // Code review MINOR (T243): filtered against what
+                        // `release_pending` already holds, so "one release
+                        // per swallowed button" stays a real invariant even
+                        // in the drag-out/context-menu overlap case (a
+                        // button `apply_drag_start`'s own branch, above,
+                        // already queued a release for) rather than one
+                        // that merely happens to hold today.
+                        let newly_down: Vec<_> = buttons_still_down(&ctx)
+                            .into_iter()
+                            .filter(|b| !self.release_pending.contains(b))
+                            .collect();
+                        self.release_pending.extend(newly_down);
+                        ctx.request_repaint();
+                    }
+                }
+                ContextMenuStage::Idle
             }
         };
 
@@ -3202,32 +3429,89 @@ impl eframe::App for CommanderApp {
     /// directly, immediately before `run_ui`, to exercise exactly the same
     /// sequence a real run gets.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        // F39.6-F39.9/T177 (5.19 "Drag out", Q200): the synthetic primary-
-        // button release the real OS drag loop's own modal message loop
-        // swallows - `frame` set `release_pending` right after its
-        // `drag_source.run` call returned, last frame. Inserted at index 0
-        // of this frame's events, not appended at the end - a code review
-        // found that appending risks this synthetic release landing *after*
-        // a real new press in the same input batch (egui delivers more than
-        // one input event per frame when several arrive between frames), in
-        // which case egui would see [press(new), release(synthetic)] in
-        // that order and immediately release the new press. This is about
-        // event order within the list only, not about which hook function
-        // runs first - it still goes before the existing F32 hook logic
-        // below, which never looks at pointer events at all (5.19's own
-        // ordering), so inserting it first here costs nothing either way.
-        if self.release_pending {
+        // F39.6-F39.9/T177 (5.19 "Drag out", Q200) and F46.5/F46.7/T243
+        // (5.25 "`ui/mod.rs`, per frame" step 3): the synthetic release(s)
+        // for whichever button(s) the real OS modal loop (the drag loop's
+        // own message loop, or the context menu's `TrackPopupMenuEx`)
+        // swallowed - `frame` filled `release_pending` right after its
+        // `drag_source.run`/`shell_menu.show` call returned, last frame.
+        // Spliced in at the *front* of this frame's events, not appended at
+        // the end - a code review found (for F39's own single release) that
+        // appending risks a synthetic release landing *after* a real new
+        // press in the same input batch (egui delivers more than one input
+        // event per frame when several arrive between frames), in which case
+        // egui would see [press(new), release(synthetic)] in that order and
+        // immediately release the new press. That reasoning is about event
+        // order relative to new real input, not among the synthetic releases
+        // themselves - `splice` keeps `release_pending`'s own order among
+        // those (there is normally only one, but F46.5/F46.7 leaves room for
+        // more than one button to need releasing) while still placing every
+        // one of them ahead of anything new this frame brought with it. This
+        // is about event order within the list only, not about which hook
+        // function runs first - it still goes before the existing F32 hook
+        // logic below, which never looks at pointer events at all (5.19's
+        // own ordering), so inserting these first here costs nothing either
+        // way.
+        if !self.release_pending.is_empty() {
             let pos = ctx.pointer_latest_pos().unwrap_or(egui::Pos2::ZERO);
-            raw_input.events.insert(
-                0,
+            // Code review MINOR (secondary-button release-safety
+            // investigation, T243): egui only ever disqualifies a
+            // press/release pair from forming a `click` by *distance*
+            // (`has_moved_too_much_for_a_click`, compared against
+            // `press_origin` and updated solely by `PointerMoved` events)
+            // or by *duration* (`press_start_time` vs. `max_click_
+            // duration`) - a synthetic release landing back at `pos` on
+            // its own, with no accompanying movement, satisfies neither,
+            // so it can form a brand-new `click` out of nothing but this
+            // cleanup if some *other*, still-down press happens to share
+            // (or be close enough to) `pos` and a short enough age. F39's
+            // own lone primary release is never at risk of this: a drag
+            // only ever starts once the pointer has already moved past
+            // egui's own click distance, so the swallowed press's own
+            // `press_origin` is already far from `pos` by the drag
+            // gesture's own definition - nothing here needs to protect
+            // F39 specifically. F46's secondary release has no such
+            // built-in guarantee (a right-click arms with no movement at
+            // all), so a stray secondary press still down at/near `pos`
+            // could otherwise have this very cleanup re-arm a second
+            // native menu with no further user action (confirmed live by
+            // `context_menu_tests::a_stray_secondary_press_across_the_
+            // shown_frame_does_not_re_arm_a_second_menu`'s own fix-
+            // disabled run). A synthetic teleport out to `far` and
+            // immediately back to `pos` - both as plain `PointerMoved`
+            // events bracketing the release(s) below, never seen by any
+            // widget (all three are processed inside `begin_pass`, before
+            // this pass ever builds one) - forces `has_moved_too_much_
+            // for_a_click` true for whatever press (if any) was already
+            // in progress, unconditionally disqualifying every synthetic
+            // release below from forming a click, regardless of where
+            // that other press actually was or how recently it started.
+            // The final `PointerMoved(pos)` leaves `latest_pos`/
+            // `interact_pos` exactly as they already were going into this
+            // hook, so this frame's own hover/painting sees no change at
+            // all; `pos_history`/`velocity`/`delta` are likewise
+            // unaffected, since those are all computed once per pass from
+            // the *final* settled position, never from an intermediate
+            // one two more events happen to pass through first. `far`
+            // only needs to clear egui's own 6-point click-distance
+            // threshold by a comfortable margin, not an astronomical one -
+            // a few thousand points is already far beyond any real
+            // window, while staying well short of a magnitude that could
+            // stress some unrelated downstream velocity/distance
+            // calculation (`pos_history`'s own, say) with values it was
+            // never designed to see even transiently.
+            let far = pos + egui::Vec2::splat(2000.0);
+            let mut events = vec![egui::Event::PointerMoved(far)];
+            events.extend(self.release_pending.drain(..).map(|button| {
                 egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
+                    pos: far,
+                    button,
                     pressed: false,
                     modifiers: egui::Modifiers::default(),
-                },
-            );
-            self.release_pending = false;
+                }
+            }));
+            events.push(egui::Event::PointerMoved(pos));
+            raw_input.events.splice(0..0, events);
         }
         apply_deferred_post_enter_replay(&mut self.state, raw_input);
         apply_dialog_focus_move_hook(ctx, &mut self.state, raw_input);
@@ -3237,11 +3521,15 @@ impl eframe::App for CommanderApp {
     /// whichever way the app is exiting (the close button, Alt+F4, Close
     /// from the taskbar, or the F17 confirmation). With a tracker installed,
     /// saves its `current()` placement; with none (every test by default,
-    /// and every non-Windows build), this does nothing at all.
+    /// and every non-Windows build), this does nothing at all. Q275/T243:
+    /// `shell_menu.flush_clipboard()` always runs after that, regardless -
+    /// `NoShellMenu`'s own default does nothing, so every test and every
+    /// non-Windows build's exit is otherwise unchanged.
     fn on_exit(&mut self) {
         if let Some(tracker) = &self.window_tracker {
             self.state.save_window_settings(tracker.current());
         }
+        self.shell_menu.flush_clipboard();
     }
 }
 
@@ -4494,6 +4782,44 @@ fn apply_drag_start(state: &mut AppState, side: Side, row: Option<usize>) {
     if let Some(row) = row {
         state.start_drag_out(side, row);
     }
+}
+
+/// Applies a panel's right-click gesture (if any) to `state` (F46.1/F46.2,
+/// 5.25 "`ui/mod.rs`, per frame" step 1): converts `c.pos` from egui's own
+/// points to the main window's client-area physical pixels (`* ppp`, `ppp =
+/// ctx.pixels_per_point()`), the same "report, don't touch `AppState`
+/// directly inside `panel_view.rs`" split [`apply_click`]/[`apply_drag_start`]
+/// above already follow for `PanelOutput::click`/`drag_start`.
+fn apply_context_click(
+    state: &mut AppState,
+    side: Side,
+    c: Option<panel_view::ContextClick>,
+    ppp: f32,
+) {
+    if let Some(c) = c {
+        state.context_click(side, c.target, c.shift, (c.pos.x * ppp, c.pos.y * ppp));
+    }
+}
+
+/// F46.5/F46.7/T243 (5.25 "`ui/mod.rs`, per frame" step 3): every pointer
+/// button `ctx` currently reports down, in a fixed, stable order. Read fresh
+/// right after `shell_menu.show` returns, rather than assuming one fixed
+/// button - unlike a drag (which can only ever start from the primary button
+/// down), the menu loop "may swallow a button-up" for whichever button(s)
+/// opened it (F46.5/F46.7), almost always just `Secondary`.
+fn buttons_still_down(ctx: &egui::Context) -> Vec<egui::PointerButton> {
+    ctx.input(|i| {
+        [
+            egui::PointerButton::Primary,
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ]
+        .into_iter()
+        .filter(|&b| i.pointer.button_down(b))
+        .collect()
+    })
 }
 
 /// T168 (F12, UX review Finding 56): `CommanderApp::raw_input_hook`'s own
@@ -39337,6 +39663,1324 @@ mod drag_out_tests {
             "a drag gesture on a non-draggable row must not scroll the \
              table back up either"
         );
+    }
+}
+
+/// F46.1-F46.11/T243 (5.25): the right-click gesture and the native menu
+/// call, with a fake [`ShellMenu`] - `drag_out_tests` above is the parallel
+/// module for F39's own "OS modal loop inside a frame" mechanism, which this
+/// one mirrors timing-wise (`ContextMenuStage` is `DragOutStage`'s own
+/// shape), but kept separate since the two gestures share almost no test
+/// infrastructure of their own (a right-click arms on the *release*, not a
+/// held, moving press).
+#[cfg(test)]
+mod context_menu_tests {
+    use super::*;
+    use crate::panel::PanelState;
+    use crate::shellmenu::{MenuOutcome, MenuRequest, ShellMenu, ShellMenuError};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn input_with(events: Vec<egui::Event>) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events = events;
+        input
+    }
+
+    fn press_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn secondary_press_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn secondary_release_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn move_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    /// One whole frame, through `CommanderApp::raw_input_hook` first - the
+    /// `eframe::App` step a real run always takes (`drag_out_tests::
+    /// run_frame`'s own doc comment has the full explanation), so every test
+    /// here also exercises the real synthetic-release mechanism (5.25 "`ui/
+    /// mod.rs`, per frame" step 3), not a shortcut around it.
+    fn run_frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+        app.raw_input_hook(ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// The two extra, otherwise uneventful `run_frame` calls every right-
+    /// click now needs between the frame that releases the button (which
+    /// only *arms* the pending request - `ContextMenuStage`'s own doc
+    /// comment, mirroring `DragOutStage`'s, for why two whole frames, not
+    /// one) and the frame that actually calls `shell_menu.show`.
+    fn settle_pending_context_menu(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+    ) -> egui::FullOutput {
+        run_frame(ctx, app, windowed_input());
+        run_frame(ctx, app, windowed_input())
+    }
+
+    /// Tempdir with `names` files, two panels both open on it, a fresh
+    /// `CommanderApp` - this module's own version of `drag_out_tests::
+    /// app_rig_with_files` (each test module in this file keeps its own
+    /// copy, per the project's existing convention).
+    fn app_rig_with_files(names: &[&str]) -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting) - this module's own copy
+    /// of the same small helper every other test module in this file keeps
+    /// (e.g. `drag_out_tests`'s own `text_rect`).
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Every `Shape::Rect` filled with exactly `fill` (walking into
+    /// `Shape::Vec` nesting) - this module's own copy of the same small
+    /// helper every other test module in this file keeps (e.g.
+    /// `drag_out_tests`'s own `rects_filled_with`).
+    fn rects_filled_with(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == fill => {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut out);
+        }
+        out
+    }
+
+    /// `side`'s own table area rect: among the `list_background` fills, the
+    /// one with the table area's own `CONTAINER_RADIUS` (not
+    /// `CONTROL_RADIUS`, the scrollbar track's own corner radius painted in
+    /// the same colour) - this module's own copy of `drag_in_tests`'s/
+    /// `sort_shortcut_keyboard_tests`'s own `table_area_rect`.
+    fn table_area_rect(shapes: &[egui::epaint::ClippedShape], side: Side) -> egui::Rect {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.fill == fill
+                        && rect_shape.corner_radius
+                            == egui::CornerRadius::same(palette::CONTAINER_RADIUS) =>
+                {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let fill = test_palette().list_background;
+        let mut rects = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut rects);
+        }
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            rects.len(),
+            2,
+            "both panels' table areas should be painted, got {rects:?}"
+        );
+        match side {
+            Side::Left => rects[0],
+            Side::Right => rects[1],
+        }
+    }
+
+    /// A fake [`ShellMenu`] recording every [`MenuRequest`] it was asked to
+    /// show, and returning a scripted result - `Rc<RefCell<..>>` so a test
+    /// can keep a handle to read the calls after `show` has already been
+    /// boxed into `CommanderApp::shell_menu` (the same shape `drag_out_
+    /// tests::FakeDragSource` already uses for its own fake).
+    #[derive(Clone)]
+    struct FakeShellMenu {
+        calls: Rc<RefCell<Vec<MenuRequest>>>,
+        result: Rc<RefCell<Result<MenuOutcome, ShellMenuError>>>,
+        flush_calls: Rc<RefCell<usize>>,
+    }
+
+    impl FakeShellMenu {
+        fn new(result: Result<MenuOutcome, ShellMenuError>) -> Self {
+            Self {
+                calls: Rc::new(RefCell::new(Vec::new())),
+                result: Rc::new(RefCell::new(result)),
+                flush_calls: Rc::new(RefCell::new(0)),
+            }
+        }
+
+        fn calls(&self) -> Vec<MenuRequest> {
+            self.calls.borrow().clone()
+        }
+
+        fn flush_count(&self) -> usize {
+            *self.flush_calls.borrow()
+        }
+    }
+
+    impl ShellMenu for FakeShellMenu {
+        fn show(
+            &mut self,
+            _hwnd: Option<isize>,
+            req: &MenuRequest,
+        ) -> Result<MenuOutcome, ShellMenuError> {
+            self.calls.borrow_mut().push(req.clone());
+            self.result.borrow().clone()
+        }
+
+        fn flush_clipboard(&mut self) {
+            *self.flush_calls.borrow_mut() += 1;
+        }
+    }
+
+    /// F46.1/F46.2/F46.5 (5.25, Finding 65/T189): a right-click on a row
+    /// only reaches the fake on the *second* `frame` call after the one that
+    /// released the button (`ContextMenuStage::Idle` -> `Armed` happens on
+    /// that very release frame, `Armed` -> `Shown` is the next, uneventful
+    /// frame, and `Shown` is the one that actually calls `show`) - and the
+    /// frame right before the call already paints the cursor on the clicked
+    /// row, the same "activation painted before the OS call" guarantee
+    /// `drag_out_tests::the_activation_paints_before_the_os_call_happens`
+    /// proves for F39's own drag-out call.
+    #[test]
+    fn right_click_on_a_row_reaches_the_fake_on_the_second_frame_after_the_click() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt", "c.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+        let b_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt is listed");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        // The release: `Idle` -> `Armed` happens inside this very frame
+        // (`AppState::context_click` sets `pending_context_menu` after this
+        // frame's own panels were already built with the old, pre-click
+        // state).
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "sanity: not fired on the click frame itself"
+        );
+        assert_eq!(
+            app.state.left.cursor, b_idx,
+            "F46.2: the cursor moves at the click"
+        );
+
+        // `Armed` -> `Shown`: not fired yet, but this frame's own paint must
+        // already show the cursor on `b`'s row.
+        let shown = run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            fake.calls().is_empty(),
+            "sanity: still not fired on the Armed -> Shown frame"
+        );
+        let cursor_fills = rects_filled_with(&shown.shapes, palette.cursor_background);
+        assert!(
+            cursor_fills
+                .iter()
+                .any(|r| (r.center().y - row_rect.center().y).abs() <= 3.0),
+            "the clicked row should already be painted with the cursor \
+             colour by the frame before the menu call, not after"
+        );
+
+        // `Shown` -> calls `shell_menu.show` this frame.
+        run_frame(&ctx, &mut app, windowed_input());
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the menu call happens the very next frame after the one that \
+             showed the activation - the second frame after the click"
+        );
+        assert_eq!(fake.calls()[0].names, vec!["b.txt".to_string()]);
+    }
+
+    /// F46.1/F46.4: the empty part of the list below the last row gives a
+    /// `Background` request (empty `names`, [`crate::shellmenu::menu_items`]'s
+    /// own contract), and F46.2's cursor rule for the empty area ("the
+    /// cursor does not move") still holds.
+    #[test]
+    fn right_click_on_the_empty_area_gives_a_background_request_with_the_cursor_unchanged() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+        let cursor_before = app.state.left.cursor;
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(empty_pos)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(empty_pos)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert_eq!(fake.calls().len(), 1);
+        assert!(
+            fake.calls()[0].names.is_empty(),
+            "the empty area gives the background menu (empty names)"
+        );
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "F46.2: the cursor does not move on the empty area"
+        );
+    }
+
+    /// F46.14: a *left* click on the empty area still does nothing, exactly
+    /// as before F46 - no regression from the new secondary-click wiring
+    /// sharing the same `ui.interact` response.
+    #[test]
+    fn left_click_on_the_empty_area_changes_nothing() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+        let cursor_before = app.state.left.cursor;
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(empty_pos)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![egui::Event::PointerButton {
+                pos: empty_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(fake.calls().is_empty());
+        assert!(app.state.pending_context_menu.is_none());
+        assert_eq!(app.state.left.cursor, cursor_before);
+        assert!(app.state.dialog.is_none());
+    }
+
+    /// F46.1: "A right-press that moves further, or that is released
+    /// somewhere else, does nothing" - `secondary_clicked()` requires the
+    /// release to land within egui's own click distance of the press.
+    #[test]
+    fn right_press_moved_past_click_distance_gives_no_request() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+        let moved = origin + egui::vec2(60.0, 0.0);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(&ctx, &mut app, input_with(vec![move_event(moved)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(moved)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(fake.calls().is_empty());
+        assert!(app.state.pending_context_menu.is_none());
+    }
+
+    /// F46.1: "Anywhere else, a right-click does nothing ... the path
+    /// header, the column header, the status line". `panel_view.rs` never
+    /// wires `context_click` up for any of them at all, so this should
+    /// already hold - pinned here with a real headless frame rather than
+    /// only by code inspection.
+    #[test]
+    fn right_click_on_the_path_header_column_header_and_status_line_gives_no_request() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let shown_path = app.state.display_path(&app.state.left.path);
+        let path_rect =
+            text_rect(&out0.shapes, &shown_path).expect("the path header should be painted");
+        let name_rect = text_rect(&out0.shapes, "Name").expect("the column header should paint");
+        let status_text = crate::format::format_status(&app.state.left.summary());
+        let status_rect =
+            text_rect(&out0.shapes, &status_text).expect("the status line should paint");
+
+        for pos in [path_rect.center(), name_rect.center(), status_rect.center()] {
+            run_frame(&ctx, &mut app, input_with(vec![secondary_press_event(pos)]));
+            run_frame(
+                &ctx,
+                &mut app,
+                input_with(vec![secondary_release_event(pos)]),
+            );
+            settle_pending_context_menu(&ctx, &mut app);
+        }
+
+        assert!(fake.calls().is_empty());
+        assert!(app.state.pending_context_menu.is_none());
+    }
+
+    /// F46.5/Q270: Shift held at the right-click sets `extended` on the
+    /// recorded request.
+    #[test]
+    fn shift_right_click_gives_extended_true() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        let shift_input = |event: egui::Event| {
+            let mut input = windowed_input();
+            input
+                .events
+                .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+            input.events.push(event);
+            input
+        };
+
+        run_frame(&ctx, &mut app, shift_input(secondary_press_event(origin)));
+        run_frame(&ctx, &mut app, shift_input(secondary_release_event(origin)));
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert_eq!(fake.calls().len(), 1);
+        assert!(fake.calls()[0].extended, "Shift should set extended");
+    }
+
+    /// 5.25's `MenuRequest::client_pos`: "the release point, main window
+    /// client area, physical pixels" - `ui/mod.rs` multiplies the release
+    /// point (egui points) by `ctx.pixels_per_point()`.
+    fn client_pos_matches_release_point_at(ppp: f32) {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        // `set_pixels_per_point` only "becomes active at the start of the
+        // next pass" (egui's own doc comment) - spend one throwaway pass
+        // first, the same pattern `icon_image_rect_is_snapped_to_the_pixel_
+        // grid_at_a_fractional_dpi_scale` uses.
+        ctx.set_pixels_per_point(ppp);
+        let mut warmup = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        warmup.textures_delta.clear();
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        let (x, y) = calls[0].client_pos;
+        assert!(
+            (x - origin.x * ppp).abs() < 0.5,
+            "client_pos.x should be the release point times pixels_per_point \
+             at ppp={ppp}: got {x}, expected {}",
+            origin.x * ppp
+        );
+        assert!(
+            (y - origin.y * ppp).abs() < 0.5,
+            "client_pos.y should be the release point times pixels_per_point \
+             at ppp={ppp}: got {y}, expected {}",
+            origin.y * ppp
+        );
+    }
+
+    #[test]
+    fn client_pos_matches_release_point_at_scale_1_0() {
+        client_pos_matches_release_point_at(1.0);
+    }
+
+    #[test]
+    fn client_pos_matches_release_point_at_scale_1_5() {
+        client_pos_matches_release_point_at(1.5);
+    }
+
+    /// F46.8: `Invoked` re-reads both panels at once, then once more on the
+    /// next main-window focus regain (`AppState::refresh_on_focus`, "once
+    /// per entry").
+    #[test]
+    fn invoked_rereads_both_panels_and_once_more_on_focus_regain() {
+        let (dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Invoked));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        run_frame(&ctx, &mut app, windowed_input()); // Armed -> Shown
+
+        // The entry's own effect, happening while the blocking call runs.
+        std::fs::write(dir.path().join("new1.txt"), b"x").unwrap();
+        run_frame(&ctx, &mut app, windowed_input()); // Shown -> fires, Invoked
+        assert_eq!(fake.calls().len(), 1);
+        assert!(
+            app.state.left.entries.iter().any(|e| e.name == "new1.txt"),
+            "F46.8: both panels are read again as soon as the call returns"
+        );
+
+        std::fs::write(dir.path().join("new2.txt"), b"x").unwrap();
+        assert!(
+            !app.state.left.entries.iter().any(|e| e.name == "new2.txt"),
+            "sanity: not visible before the focus-regain re-read"
+        );
+
+        let mut lost = windowed_input();
+        lost.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                focused: Some(false),
+                ..Default::default()
+            },
+        );
+        run_frame(&ctx, &mut app, lost);
+        let mut regained = windowed_input();
+        regained.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        run_frame(&ctx, &mut app, regained);
+
+        assert!(
+            app.state.left.entries.iter().any(|e| e.name == "new2.txt"),
+            "F46.8: focus regain re-reads once more"
+        );
+    }
+
+    /// F46.10: the request is dropped with no call to the fake when a
+    /// dialog opened between the click and the `Shown` frame.
+    #[test]
+    fn dialog_open_at_the_shown_frame_drops_the_request_with_no_call() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        run_frame(&ctx, &mut app, windowed_input()); // Armed -> Shown
+
+        app.state.dialog = Some(Dialog::Error {
+            message: "unrelated".to_string(),
+        });
+
+        run_frame(&ctx, &mut app, windowed_input()); // Shown: would fire, but a dialog is open
+        assert!(
+            fake.calls().is_empty(),
+            "F46.10: no OS call while a dialog is open"
+        );
+        assert!(app.state.pending_context_menu.is_none());
+    }
+
+    /// F46.10: the request is dropped with no call to the fake when the
+    /// target panel navigated to another folder between the click and the
+    /// `Shown` frame.
+    #[test]
+    fn panel_navigated_elsewhere_before_the_shown_frame_drops_the_request() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        run_frame(&ctx, &mut app, windowed_input()); // Armed -> Shown
+
+        let other_dir = tempfile::tempdir().unwrap();
+        app.state.left = PanelState::open(other_dir.path().to_path_buf()).unwrap();
+
+        run_frame(&ctx, &mut app, windowed_input()); // Shown: would fire, but stale
+        assert!(
+            fake.calls().is_empty(),
+            "F46.10: no OS call once the panel has navigated elsewhere"
+        );
+        assert!(app.state.pending_context_menu.is_none());
+    }
+
+    /// F46.7: after the fake returns, egui must report no pointer button as
+    /// still down on the next frame - F39's own precedent
+    /// (`drag_out_tests::the_frame_after_a_drag_reports_the_button_
+    /// released_and_the_next_click_is_ordinary`) for the primary button,
+    /// generalised here: a stray primary press left down across the `Shown`
+    /// frame (simulating whatever the menu loop "may swallow a button-up"
+    /// for, F46.5/F46.7) is released by the very same mechanism, and the
+    /// secondary button (released for real back at the click itself) stays
+    /// released throughout.
+    #[test]
+    fn the_frame_after_the_menu_reports_every_pointer_button_released() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        // Armed -> Shown, with a stray new press landing while the request
+        // is staged.
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        assert!(fake.calls().is_empty(), "sanity: not fired yet");
+        assert!(
+            ctx.input(|i| i.pointer.primary_down()),
+            "sanity: the stray press is down going into the call"
+        );
+
+        run_frame(&ctx, &mut app, windowed_input()); // Shown -> fires
+        assert_eq!(fake.calls().len(), 1, "sanity: the call should have fired");
+
+        run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            !ctx.input(|i| i.pointer.primary_down()),
+            "the frame after the menu must report the primary button released"
+        );
+        assert!(
+            !ctx.input(|i| i.pointer.secondary_down()),
+            "...and the secondary button released too"
+        );
+    }
+
+    /// Code review MINOR (T243): the secondary-button variant of the
+    /// primary-button test just above - a stray *secondary* press is just
+    /// as easy to inject between the click and the `Shown` frame as the
+    /// primary one is, and isn't blocked by the "a real right-click's
+    /// Secondary button is always already released by the time `Shown`
+    /// fires" limitation the primary variant's own doc comment notes
+    /// (there is nothing stopping a *second* right-click, however
+    /// unlikely, landing in that same window). Investigated: injecting it
+    /// surfaced a real subtlety this test also checks for directly - since
+    /// headless test time never advances on its own, the synthetic
+    /// secondary release `raw_input_hook` inserts to clean up the stray
+    /// press landed at the very same position, with ~zero elapsed time,
+    /// which (before this same round's fix to the release-insertion code
+    /// itself, right below where `release_pending` is drained) was enough
+    /// to satisfy egui's own click-distance/click-duration heuristics on
+    /// its own and silently re-arm a *second* `pending_context_menu` - a
+    /// synthetic cleanup event popping a second native menu with no
+    /// further user action at all. Fixed by bracketing every synthetic
+    /// release with a teleport out and back (`raw_input_hook`'s own doc
+    /// comment has the full reasoning for why that's safe); this test
+    /// asserts that fix's own externally-visible effect, not just that
+    /// nothing panics.
+    #[test]
+    fn a_stray_secondary_press_across_the_shown_frame_does_not_re_arm_a_second_menu() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        // Armed -> Shown, with a stray new *secondary* press landing while
+        // the request is staged - the same shape as the primary variant
+        // above, but with the button this task is actually about.
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        assert!(fake.calls().is_empty(), "sanity: not fired yet");
+        assert!(
+            ctx.input(|i| i.pointer.secondary_down()),
+            "sanity: the stray press is down going into the call"
+        );
+
+        run_frame(&ctx, &mut app, windowed_input()); // Shown -> fires
+        assert_eq!(fake.calls().len(), 1, "sanity: the call should have fired");
+
+        run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            !ctx.input(|i| i.pointer.secondary_down()),
+            "the frame after the menu must report the secondary button released"
+        );
+        assert!(
+            app.state.pending_context_menu.is_none(),
+            "the synthetic cleanup release must never itself arm a second menu"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "and a second, later frame must not call the fake either"
+        );
+        run_frame(&ctx, &mut app, windowed_input());
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "still exactly one call after another uneventful frame"
+        );
+    }
+
+    /// Tester (T243 final pass): `release_pending`'s own doc comment (just
+    /// above its declaration) and the code review MINOR fix comment right
+    /// above the `buttons_still_down(&ctx).into_iter().filter(|b| !self.
+    /// release_pending.contains(b))` line both call out "the drag-out/
+    /// context-menu overlap case" by name, but no existing test actually
+    /// drives both `DragOutStage` and `ContextMenuStage` to `Shown` in the
+    /// same pair of frames to exercise it. This does: a primary-button drag
+    /// past `DRAG_START_DISTANCE` on row `a`, held down throughout, overlaps
+    /// a complete secondary press+release on row `b` in that very same
+    /// frame, so `pending_drag_out` and `pending_context_menu` both become
+    /// `Some` on the same frame and both state machines reach `Shown`
+    /// together two frames later. `DragOutStage::Shown` runs first (textual
+    /// order in `frame`) and pushes `Primary` into `release_pending` since
+    /// the button is still down; `ContextMenuStage::Shown` then calls the
+    /// fake and must *not* push `Primary` a second time, since `buttons_
+    /// still_down` sees it still down too (nothing released it in
+    /// between). Without the `filter`, `release_pending` would hold
+    /// `Primary` twice.
+    ///
+    /// Driven through direct `AppState`/`CommanderApp` field injection
+    /// (`pending_drag_out`, `pending_context_menu`, both stage enums), not
+    /// through a real combined mouse gesture: egui's own `PointerState`
+    /// tracks a single, global `press_origin`/latest position shared by
+    /// every button, not one per button, so any attempt to arm a drag on one
+    /// row *and* a secondary click elsewhere within the same frame's events
+    /// ends up corrupting the drag's own distance calculation (confirmed by
+    /// instrumenting both stage fields and both pending flags with
+    /// `eprintln!` across each frame: `pending_drag_out` never armed at all
+    /// that way, let alone on the same frame as `pending_context_menu`).
+    /// Injecting the two pending requests and stages directly is what this
+    /// specific white-box invariant - "two branches of the very same
+    /// `frame()` call must not each push the same still-down button" - is
+    /// actually about, and it still exercises the real `frame()` code every
+    /// other test in this module runs through, including the real
+    /// `raw_input_hook` released-button bookkeeping afterward.
+    #[test]
+    fn drag_out_and_context_menu_overlap_does_not_double_push_release_pending() {
+        let (dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let origin = text_rect(&out0.shapes, "a")
+            .expect("a's row should be painted")
+            .center();
+
+        // A real primary press, held down throughout (never released during
+        // this test) - so `ctx.input(|i| i.pointer.primary_down())`, which
+        // `DragOutStage::Shown`'s own branch gates on, and `buttons_still_
+        // down`, which the context-menu branch reads, both genuinely see it
+        // down, exactly as a real in-progress drag would leave it.
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+
+        // Arm both pending requests directly, on this same call, rather
+        // than through two colliding real gestures (see this test's own doc
+        // comment). `folder`/`side` match the left panel's real state, so
+        // `ContextMenuStage::Shown`'s own staleness check (F46.10) does not
+        // drop the request.
+        app.state.pending_drag_out = Some(crate::dnd::DragOut {
+            folder: dir.path().to_path_buf(),
+            names: vec!["a.txt".to_string()],
+        });
+        app.state.pending_context_menu = Some(MenuRequest {
+            side: Side::Left,
+            folder: dir.path().to_path_buf(),
+            folder_shown: dir.path().display().to_string(),
+            names: vec!["a.txt".to_string()],
+            single_dir: false,
+            extended: false,
+            client_pos: (origin.x, origin.y),
+        });
+        app.drag_out_stage = DragOutStage::Armed;
+        app.context_menu_stage = ContextMenuStage::Armed;
+
+        // Armed -> Shown for both, uneventfully, in lockstep (both advance
+        // exactly one step per `frame` call, regardless of new events).
+        run_frame(&ctx, &mut app, windowed_input());
+        assert!(fake.calls().is_empty(), "sanity: not fired yet");
+        assert!(
+            ctx.input(|i| i.pointer.primary_down()),
+            "sanity: the drag's primary press is still down going into the \
+             Shown frame"
+        );
+
+        // Shown -> both fire in this one frame: the drag-out branch first
+        // (pushing `Primary`), then the context-menu branch (which must not
+        // push it again).
+        run_frame(&ctx, &mut app, windowed_input());
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the context menu call should have fired alongside the drag-out \
+             call"
+        );
+        assert_eq!(
+            app.release_pending,
+            vec![egui::PointerButton::Primary],
+            "release_pending must hold exactly one Primary entry, not a \
+             duplicate, even though both the drag-out branch and the \
+             context-menu branch each saw Primary still down this frame"
+        );
+
+        // And the cleanup itself still works: the next frame reports the
+        // button released, from draining that one entry - not two.
+        run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            !ctx.input(|i| i.pointer.primary_down()),
+            "the frame after must report the primary button released"
+        );
+        assert!(
+            app.release_pending.is_empty(),
+            "release_pending should be empty again after being drained"
+        );
+    }
+
+    /// F46.11: the exact Error dialog text when the menu could not be built.
+    #[test]
+    fn shell_menu_err_shows_the_exact_error_dialog() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let err = ShellMenuError {
+            path: r"C:\gone".to_string(),
+            reason: "the system cannot find the path specified. (os error 3)".to_string(),
+        };
+        let fake = FakeShellMenu::new(Err(err.clone()));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert_eq!(
+            app.state.dialog,
+            Some(Dialog::Error {
+                message: format!(
+                    "Cannot show the context menu for \"{}\": {}",
+                    err.path, err.reason
+                ),
+            })
+        );
+    }
+
+    /// Q274: `AppState::context_click`'s own popup guard, reached through
+    /// the real UI wiring (not just unit-tested in isolation at the
+    /// `AppState` layer) - with the bookmark popup open, a right-click on a
+    /// row makes no request.
+    #[test]
+    fn bookmark_popup_open_blocks_a_right_click_on_a_row_behind_it() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        app.state.dispatch(Command::BookmarkMenu);
+        assert!(
+            app.state.bookmark_menu.is_some(),
+            "sanity: the popup is open"
+        );
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(fake.calls().is_empty());
+        assert!(app.state.pending_context_menu.is_none());
+    }
+
+    /// Code review round 3 (MAJOR, T243): `app_rig_with_files`'s own version
+    /// with two *different* directories/file names, one per side, rather
+    /// than one directory both panels share - so a row's own painted text
+    /// unambiguously identifies which panel it belongs to (`text_rect`
+    /// matches by exact text, and both panels would otherwise show the same
+    /// names for the same dir). Every test below that needs "a row the
+    /// popup/field does not cover" opens its popup/field on the left panel
+    /// and clicks the right panel's own row. The right panel gets *two*
+    /// files (`right_file_1`/`right_file_2`), not one, so a cursor-unchanged
+    /// assertion against `right_file_2`'s own row is actually meaningful:
+    /// the cursor starts on `right_file_1` (index 0), so F46.2 incorrectly
+    /// running would move it, where a single-file panel's cursor could only
+    /// ever "move" to the same index it already was at.
+    fn app_rig_with_distinct_dirs() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::write(left_dir.path().join("left_file.txt"), b"x").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::write(right_dir.path().join("right_file_1.txt"), b"x").unwrap();
+        std::fs::write(right_dir.path().join("right_file_2.txt"), b"x").unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// Code review round 3 (MAJOR, T243): the actual bug - `drive_menu`
+    /// closes itself on `clicked_elsewhere()` (`apply_drive_menu_outcome`,
+    /// applied *before* `apply_context_click` in `CommanderApp::frame`), so
+    /// on the very frame a click's release lands outside it, `AppState::
+    /// context_click`'s own Q274 guard would already see `drive_menu` as
+    /// `None` and let the click arm a menu - "close the popup and open the
+    /// menu in the same gesture", the alternative Q274 explicitly rejects.
+    /// A row the menu does not even visually cover (the *other* panel's own
+    /// row, not just a row behind the popup - see `bookmark_popup_open_
+    /// blocks_a_right_click_on_a_row_behind_it`'s own doc comment for that
+    /// separate, already-covered case) makes this unambiguous: nothing
+    /// about the click itself ever touches the menu's own area.
+    /// `context_menu_blocked_by_open_popup`'s own doc comment has the full
+    /// race.
+    #[test]
+    fn drive_menu_open_does_not_arm_a_right_click_on_a_row_it_does_not_cover() {
+        let (_left_dir, _right_dir, mut app) = app_rig_with_distinct_dirs();
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect =
+            text_rect(&out0.shapes, "right_file_2").expect("right_file_2 row should be painted");
+        let origin = row_rect.center();
+        let cursor_before = app.state.right.cursor;
+
+        app.state.dispatch(Command::DriveMenu(Side::Left));
+        assert!(app.state.drive_menu.is_some(), "sanity: the menu is open");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "Q274: no menu may arm in the same gesture that closes the drive menu"
+        );
+        assert!(app.state.pending_context_menu.is_none());
+        assert_eq!(
+            app.state.right.cursor, cursor_before,
+            "the cursor must not move either - F46.2 never ran"
+        );
+        assert!(
+            app.state.drive_menu.is_none(),
+            "the drive menu still closes on an outside click, exactly as before (F20.5)"
+        );
+    }
+
+    /// Code review round 3 (MAJOR, T243): `bookmark_popup_open_blocks_a_
+    /// right_click_on_a_row_behind_it`'s own gap - that test's row sits
+    /// *under* the popup, so the click never geometrically reaches the row
+    /// at all (egui's own layered hit test already gives it to the popup's
+    /// layer) and would have passed even before this fix. This one clicks
+    /// the *other* panel's row instead, which the popup never covers, so it
+    /// only passes once `apply_context_click` is actually gated by the
+    /// press-time snapshot rather than by `bookmark_menu` reading `None` at
+    /// gate time (`drive_menu_open_does_not_arm_a_right_click_on_a_row_it_
+    /// does_not_cover`'s own doc comment has the shared race).
+    #[test]
+    fn bookmark_popup_open_does_not_arm_a_right_click_on_a_row_it_does_not_cover() {
+        let (_left_dir, _right_dir, mut app) = app_rig_with_distinct_dirs();
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect =
+            text_rect(&out0.shapes, "right_file_2").expect("right_file_2 row should be painted");
+        let origin = row_rect.center();
+        let cursor_before = app.state.right.cursor;
+
+        app.state.dispatch(Command::BookmarkMenu);
+        assert!(
+            app.state.bookmark_menu.is_some(),
+            "sanity: the popup is open"
+        );
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "Q274: no menu may arm in the same gesture that closes the bookmark popup"
+        );
+        assert!(app.state.pending_context_menu.is_none());
+        assert_eq!(
+            app.state.right.cursor, cursor_before,
+            "the cursor must not move either - F46.2 never ran"
+        );
+        assert!(
+            app.state.bookmark_menu.is_none(),
+            "the popup still closes on an outside click, exactly as before (F24.8)"
+        );
+    }
+
+    /// Code review round 3 (MAJOR, T243): the history popup's own version.
+    /// Like the drive/bookmark popups, it closes on the click's *release*
+    /// (egui's default `SurrenderFocusOn::Clicks` surrenders the command
+    /// line's own focus then, not at the press) - but unlike `path_edit`
+    /// (see that test's own doc comment for why it's safe), the popup's
+    /// own closing check runs immediately *after* the command line's
+    /// `TextEdit` is rebuilt, in that same `bar_visible` block, so it
+    /// reacts to that surrender in the very same frame the click's release
+    /// lands - the same frame the row's own `secondary_clicked()` becomes
+    /// true, racing `apply_context_click` exactly like the drive/bookmark
+    /// cases. This test's own settle frame right after opening the popup
+    /// rules out `HistoryMenu`'s own `command_line_focus_request` as a
+    /// confound, so what's left under test is only the press/release
+    /// gesture itself.
+    #[test]
+    fn history_popup_open_does_not_arm_a_right_click_on_a_row_elsewhere() {
+        let (_left_dir, _right_dir, mut app) = app_rig_with_distinct_dirs();
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect =
+            text_rect(&out0.shapes, "right_file_2").expect("right_file_2 row should be painted");
+        let origin = row_rect.center();
+        let cursor_before = app.state.right.cursor;
+
+        app.state.dispatch(Command::HistoryMenu);
+        assert!(
+            app.state.history_menu.is_some(),
+            "sanity: the popup is open"
+        );
+        // Lets `HistoryMenu`'s own `command_line_focus_request` settle,
+        // uneventfully, before the gesture below - this test's own doc
+        // comment explains why.
+        run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            app.state.history_menu.is_some(),
+            "sanity: still open with nothing pressed yet"
+        );
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "Q274: no menu may arm in the same gesture that closes the history popup"
+        );
+        assert!(app.state.pending_context_menu.is_none());
+        assert_eq!(
+            app.state.right.cursor, cursor_before,
+            "the cursor must not move either - F46.2 never ran"
+        );
+        assert!(
+            app.state.history_menu.is_none(),
+            "the history popup still closes on an outside press, exactly as before (F30.8)"
+        );
+    }
+
+    /// Code review round 3 (MAJOR, T243): the path field's own version,
+    /// raised by the reviewer as a case to confirm rather than assumed.
+    /// Investigated (see this task's own report): unlike the drive/
+    /// bookmark/history cases above, `path_edit` turns out *not* to race
+    /// `apply_context_click` for this gesture, for a structural reason
+    /// specific to it - `cancel_path_edit` (F23.2, "a click elsewhere") is
+    /// decided by `handle_keyboard`, at the very *top* of a frame, against
+    /// `ctx.memory(|m| m.has_focus(path_edit_id))` as it already stood
+    /// going *into* that frame; the field's own `TextEdit` only ever
+    /// surrenders that focus (egui's default `SurrenderFocusOn::Clicks`)
+    /// when *it* is rebuilt, later in the *same* frame the click's release
+    /// lands - so `handle_keyboard` always sees that surrender one whole
+    /// frame late, and `path_edit` cannot actually become `None` until the
+    /// frame *after* the one the click itself lands in, by which point
+    /// `apply_context_click` for that click has already run (and been
+    /// correctly blocked by `AppState::context_click`'s own, pre-existing
+    /// Q274 guard, since `path_edit` was still genuinely `Some` then). The
+    /// history popup's own closing check, just above, does not have this
+    /// extra frame of lag: it runs immediately after (not before) the
+    /// command line's own `TextEdit` is rebuilt, in the very same `bar_
+    /// visible` block, so it always sees that frame's *own* surrender, not
+    /// the previous frame's. This test is kept anyway, as a regression
+    /// test for the invariant itself (not a reproduction of a live bug):
+    /// `context_menu_blocked_by_open_popup`'s snapshot-based gate is a
+    /// strict superset of the pre-existing guard's own protection (it can
+    /// only ever block a click the old guard would also have been right to
+    /// block, going by what was genuinely open at the moment the press
+    /// started), so it does not regress this already-safe case either.
+    #[test]
+    fn path_edit_mode_does_not_arm_a_right_click_on_a_row_elsewhere() {
+        let (_left_dir, _right_dir, mut app) = app_rig_with_distinct_dirs();
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect =
+            text_rect(&out0.shapes, "right_file_2").expect("right_file_2 row should be painted");
+        let origin = row_rect.center();
+        let cursor_before = app.state.right.cursor;
+
+        app.state.begin_path_edit(Side::Left);
+        assert!(
+            app.state.path_edit.is_some(),
+            "sanity: the field is in edit mode"
+        );
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_press_event(origin)]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![secondary_release_event(origin)]),
+        );
+        settle_pending_context_menu(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "Q274: no menu may arm in the same gesture that ends path-edit mode"
+        );
+        assert!(app.state.pending_context_menu.is_none());
+        assert_eq!(
+            app.state.right.cursor, cursor_before,
+            "the cursor must not move either - F46.2 never ran"
+        );
+        assert!(
+            app.state.path_edit.is_none(),
+            "the field still leaves edit mode on an outside click, exactly as before (F23.2)"
+        );
+    }
+
+    /// Q275: `on_exit` flushes the shell's clipboard exactly once.
+    #[test]
+    fn on_exit_calls_flush_clipboard_once() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeShellMenu::new(Ok(MenuOutcome::Dismissed));
+        app.set_shell_menu(Box::new(fake.clone()));
+
+        eframe::App::on_exit(&mut app);
+
+        assert_eq!(fake.flush_count(), 1);
     }
 }
 
