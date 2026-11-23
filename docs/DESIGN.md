@@ -165,6 +165,22 @@ selection. Windows only in this pass (Q81, Q261). On Windows 11 it is the classi
 Explorer shows under "Show more options", because the compact Windows 11 menu has no public API
 (Q263).
 
+**Beyond SPEC.md (user request, F50):** finding files, Total Commander's well-known Alt+F7. Alt+F7
+opens a separate, non-modal **Find Files** window. It searches the active panel's folder, and by
+default every folder below it, for files whose names match a mask. The mask uses `*`/`?`
+wildcards by default, or a regular expression when asked. Two options are off by default:
+- **content search.** A file must also contain a piece of text or a sequence of hex bytes.
+  - For text, each file's encoding is detected on its own: UTF-8, UTF-16 (little or big endian),
+    or else the system's ANSI code page.
+  - Hex bytes are matched as raw bytes, whatever the encoding.
+- **searching inside Zip and 7z archives** (F40's formats).
+
+The search runs on a background thread. Results appear as they are found, with a live count and
+the current folder, and the search can be stopped at any time. Enter or a double-click on a result
+moves the main window's active panel to that file's folder, with the cursor on the file. That
+works for files inside archives too. Windows first (Q81), but nothing in F50 is Windows-specific
+except reading the ANSI code page.
+
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
   *(Changed by F23: Samba shares opened by their UNC path are now in scope. Browsing the network,
@@ -550,6 +566,30 @@ Explorer shows under "Show more options", because the compact Windows 11 menu ha
 - A mask history drop-down, and remembering the mask after the app exits (Q282).
 - Ctrl+Num+ (mark all), Ctrl+Num- (unmark all), Num* (invert), and any non-keypad key for
   Num+/Num- (Q287).
+
+**Non-goals added with F50 (Find Files):**
+- Saved search profiles, search history in the fields, and saving any F50 option in the
+  settings file. Options last for the session only (Q303).
+- More than one search root (`C:\a;D:\b`), searching every drive at once, and searching both
+  panels' folders (Q291).
+- Criteria other than name and content: date ranges, sizes, attributes, "not older than",
+  duplicate-file search, and excluding folders with `|` masks (Q292).
+- Content search by regular expression, by "whole words", or for several phrases at once.
+  Content is one literal text or one hex byte sequence (Q297).
+- A user choice of encoding for content search (forcing UTF-16, a particular code page, or
+  "search all encodings"). Detection is automatic (Q295). BOM-less UTF-16 that is not mostly
+  Latin text, UTF-32, and EBCDIC are not detected.
+- Searching on remote servers (F41), in a server's share list (F23.14), inside nested archives,
+  inside encrypted archive members, and inside any archive format except Zip and 7z (F40's
+  non-goals stand) (Q299).
+- Acting on results in bulk: marking, multi-select, "feed to listbox"/showing the results as a
+  panel, copying, deleting, packing, or opening the viewer (F3) from the results list (Q301).
+- Keeping results after the window closes, or merging the results of several searches (Q301).
+- Highlighting where in a file the content matched, and showing match counts per file.
+- A parallel (multi-threaded) scan (Q302), and indexing.
+- Following directory symlinks or junctions (Q12 stands, Q305).
+- Changing the F36 viewer's own UTF-8-only text decoding. F50's encoding detection is a new,
+  separate module that the viewer may adopt later (Q295).
 
 ## 2. Reference analysis
 
@@ -1873,6 +1913,101 @@ Not observed: the wording for several items or for directories, a permanent-dele
   main-row `-` key gives on layouts where that key sits in the US position (US, UK). It drops
   winit's key `location`, so nothing in egui's input tells those two apart.
 
+### 2.43 Finding files (F50). Source: the user's request only
+- **Nothing in SPEC.md or `reference/` covers it.** There is no screenshot, note or sample of a
+  search window. `reference/` holds only the five F1-F5 screenshots. The user asked for this out
+  loud, in the middle of the project. Verbatim:
+  "add new feature alt-f7 to search in a folder and it's subfolder (should be optional, but by
+  default it should be true) for a file (wildcard by default, but should be able to choose regex),
+  should be able to also do search inside the file as a criteria, this should be able to do text,
+  hex, text should auto detect based on the file if it's utf-8 unicode etc..., also optional
+  (default false) to search inside the archives".
+- **What the user fixed (not reopened here):**
+  - the key, Alt+F7;
+  - one folder as the root, with "search in subfolders" as an option that is **on** by default;
+  - name matching with wildcards by default, and regular expressions as an option;
+  - content search as an extra, optional criterion, in two kinds: text and hex;
+  - for text, the file's encoding is detected automatically ("utf-8, unicode etc.");
+  - "search inside archives" as an option that is **off** by default.
+- **What the orchestrator fixed on top:**
+  - the default root is the active panel's folder;
+  - the results window is separate and non-modal, like Settings, Queue, the viewer and compare
+    windows;
+  - the scan runs in the background, results stream in, and it can be stopped and shows progress;
+  - name and content criteria are combined with AND;
+  - hex is a plain byte search;
+  - archive search reuses F40's reading code.
+- **Inputs and outputs.**
+  - Input: Alt+F7. Then, in the window, a name mask, a root folder, two checkboxes, and optionally
+    a content criterion. Start runs it.
+  - Output: a list of matching files, and folders when content search is off (Q294), each by its
+    full shown path. Archive members are shown as `C:\dl\pack.zip\docs\a.txt`, F40.6's form.
+    Enter or a double-click on a row moves the active panel there (F50.16). The file system is
+    never written.
+- **Common knowledge of the reference app, used only for the general idea.** Total Commander's
+  Alt+F7 "Find Files" is a tabbed dialog with a "Search for" mask, a "Search in" field, a subfolder
+  depth control, "Search archives", and "Find text" with "Hex", "Case sensitive" and per-encoding
+  checkboxes (ANSI, ASCII, UTF-8, UTF-16). It lists results below and has a "Go to file" button.
+  This design takes the idea of one window with fields on top and results below, the `*`/`?`/`;`
+  mask conventions that every Windows file manager shares (Q292), and the "go to file" action.
+  **Not copied:**
+  - its tabs (Advanced, Plugins, Load/Save), its depth selector, its "Feed to listbox" and its
+    per-encoding checkboxes. The user asked for *automatic* detection instead (Q295);
+  - its layout, its wording, its icons;
+  - its plugin search (plugins are out of scope in SPEC.md).
+  The binary is never decompiled or disassembled (CLAUDE.md).
+- **Corrections of premises in the brief.** Facts from this codebase, not from the reference app.
+  - *The F36 viewer has no encoding detection to reuse.* Its text mode is UTF-8 only, decoded
+    with `String::from_utf8_lossy`'s rule (one U+FFFD per maximal invalid sequence, F36.6).
+    Q169 explicitly chose not to detect UTF-16 or legacy code pages ("UTF-16 files are not
+    detected (they show as lossy UTF-8)"). The user's "auto detect ... utf-8, unicode etc." is
+    therefore new behaviour.
+    - F50 adds a small, egui-free `textenc` module that detects UTF-8, UTF-16LE, UTF-16BE (by BOM
+      or by a NUL-byte pattern) and the system ANSI code page (Q295).
+    - Its UTF-8 branch keeps F36.6's exact replacement rule, so the same bytes decode to the same
+      characters in both places.
+    - The viewer is not changed in this pass. Adopting `textenc` there would revisit Q169 and is
+      left for a separate request (Q295).
+  - *There is no streaming, cancellable directory walk to reuse.* `ops::scan::build_plan` (F3, Q12)
+    is recursive, builds the whole list before returning, and cannot be stopped.
+    `fs::listing::read_dir` reads one folder for a panel, sorts it, and fails the whole folder on
+    one bad entry. F50 needs a walk that streams results, can be stopped between entries, and
+    keeps going past unreadable folders. So it gets its own small iterative walker
+    (`findfiles/walk.rs`). That walker reuses the existing *rules*, not new ones:
+    - Q12's "directory symlinks/junctions are not followed";
+    - `fs::listing::dir_kind_from_attributes` for dangling links;
+    - `fs::listing::sort_entries` for the order within a folder (F1.2).
+  - *Archive reading is reusable as is.* F40's `archive::read_index` gives the archive's folder tree
+    with F40.11's name rules already applied (unsafe names dropped, the first duplicate wins).
+    `archive::extract_members` streams chosen members' bytes through a `visit` callback, in archive
+    order, with per-member errors reported and skipped. F50 uses both unchanged.
+  - *The background-job pattern is reusable as is.* `compare::worker::Job` (F37, Q187) is the
+    closest precedent: one thread per job, an `mpsc` channel drained each frame, an `AtomicBool`
+    cancel flag set on `Drop` (never joined), and a repaint callback throttled to 50 ms.
+    `FindJob` copies that shape.
+- **Under-documented, so assumed:**
+  - the window and its controls (Q290);
+  - the root field and its defaults (Q291);
+  - the exact wildcard dialect (Q292);
+  - regex details (Q293);
+  - whether folders are results (Q294);
+  - encoding detection (Q295);
+  - binary files (Q296);
+  - case sensitivity (Q297);
+  - the hex syntax (Q298);
+  - archive details (Q299);
+  - what "go to" does (Q300);
+  - results across searches (Q301);
+  - progress and errors (Q302);
+  - persistence (Q303);
+  - Esc (Q304);
+  - walk order (Q305);
+  - the command line (Q306);
+  - result count limits (Q307);
+  - editing while a search runs (Q308).
+- **Platforms.** Windows first (Q81). Only `textenc::system_ansi` is OS-specific (`GetACP`). Off
+  Windows it uses Windows-1252, and everything else is plain `std`.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -2212,6 +2347,70 @@ both read from any `Read + Seek`, so a local path and a UNC path work the same w
   Windows keyboard hook just for that is not worth its cost (Q286).
 - **F47 and F48 are pure wiring.** They use egui's existing `Response::clicked()` and the Shift
   modifier `panel_view::show` already reads for F46.
+
+**F50 adds one crate (Q295).**
+
+| Crate | Purpose / reason |
+|---|---|
+| `encoding_rs` *(to be verified, T250)* | (F50) Streaming decoders for content search's text mode. It covers UTF-8, UTF-16LE, UTF-16BE and every Windows ANSI code page (1250-1258, 874, and the CJK double-byte pages 932/936/949/950). `Encoding::for_bom` gives BOM sniffing, and each `Decoder` carries partial characters across chunk boundaries, so a 64 KiB read that splits a character still decodes correctly. Malformed input becomes U+FFFD, with the same "maximal subpart" rule as `String::from_utf8_lossy` (F36.6). It is Mozilla's decoder from Firefox, pure Rust, MIT/Apache-2.0, with no `unsafe` needed on our side. |
+
+- **How it is added.** `encoding_rs = "0.8"` (the series current at the designer's knowledge
+  cutoff) in `[dependencies]`, with default features. There was no network access in this design
+  pass. Before adding it, T251 checks `cargo info encoding_rs` for:
+  - the current version;
+  - its MSRV against this toolchain;
+  - that it is still maintained;
+  - that the API used here exists: `Encoding::for_bom`, `Encoding::new_decoder_without_bom_handling`,
+    `Decoder::decode_to_string`, `Decoder::max_utf8_buffer_length`, and the statics `UTF_8`,
+    `UTF_16LE`, `UTF_16BE` and `WINDOWS_*`.
+
+  If it fails that check, T251 stops and reports. It does not hand-roll code-page tables.
+- **Why a crate at all (alternatives considered).**
+  - *Hand-written decoding.* UTF-8 and UTF-16 are easy in `std` (`from_utf8`,
+    `char::decode_utf16`). The system ANSI code page is not. The user's machine is likely on a
+    Central European code page (1250), not 1252, so a hard-coded Windows-1252 table would decode
+    `č`, `š`, `ž` wrongly. Every non-Latin-1 page needs a table, and the four CJK pages are
+    double-byte.
+  - *`MultiByteToWideChar` (Win32).* It handles every code page with no crate. But it is
+    Windows-only, it is not streaming (a lead byte split across two reads needs our own carry
+    logic for DBCS pages), and it needs `unsafe` FFI for something a pure-Rust crate does safely.
+  - *`chardetng`* (statistical charset guessing) was not chosen. The user asked for "utf-8,
+    unicode etc.", and the system ANSI page is the right fallback for a Windows user's own files.
+    Guessing a code page per file is unreliable on short files (Q169's own concern) and adds a
+    second crate.
+- **Everything else reuses what is already in `Cargo.toml`:**
+  - **`regex` 1.13.1 (F8)**, in three ways:
+    - regex name mode reuses F8's `search::Matcher` in Regex mode: case-insensitive, unanchored,
+      with the 1 MiB size limit (Q293);
+    - wildcard masks are translated to an anchored, case-insensitive `regex::Regex`, so `*`/`?`
+      need no glob crate (Q292). `globset`, `glob` and `wildmatch` were considered. They add a
+      dependency for something `regex` already does, and none has the Windows `*.*` and
+      bare-word conventions F50.6 needs;
+    - content search runs the literal needle as a `regex::Regex` (text) or a
+      `regex::bytes::Regex` (hex), built from escaped literals. `regex` searches a pure literal
+      with `memchr`'s SIMD substring search internally, so a direct `memchr` dependency is not
+      needed. `memchr` is already in `Cargo.lock` through `regex`.
+  - **`zip` and `sevenz-rust2` (F40)**, through `archive::read_index` and
+    `archive::extract_members` only. No crate feature changes.
+  - **`std::thread` and `std::sync::mpsc`** for the one worker thread, as
+    `compare::worker::Job` does. No async runtime and no thread pool (`rayon`): the scan is disk-
+    or network-bound, and one sequential walk gives a deterministic result order (Q302, Q305).
+  - **Our own iterative walker.** `walkdir` (in `Cargo.lock` transitively) was considered. The
+    walker needs:
+    - Q12's junction rule with `dir_kind_from_attributes` for dangling links;
+    - F1.2's within-folder order;
+    - archive members spliced in right after their archive file;
+    - a cancel check between entries.
+
+    That is about the same amount of code wrapped around `walkdir` as without it.
+  - **`GetACP`** (system ANSI code page) comes from `kernel32`, through a one-function local
+    `extern "system"` block in `textenc.rs`, behind `#[cfg(windows)]`. That is the Q83/Q119
+    pattern. The `windows` crate's `Win32_Globalization` feature is not enabled for one function
+    (Q262's "other modules keep their own `extern` blocks").
+- **The window** is plain egui in the pinned 0.36.2: an immediate viewport (the Queue/key-help
+  pattern), `TextEdit`, `checkbox`, `radio_value`, `ScrollArea::show_rows` for a virtualised
+  results list, and `ViewportCommand::Focus` sent to `ViewportId::ROOT` to bring the main window
+  forward on "go to". No UI crate is added.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -8987,6 +9186,596 @@ answer. They are listed in full here and summarised in section 26.
 - **Q288 - The matcher.** *Assumption:* hand-written in `src/mask.rs`, no new crate, not through
   `regex`. The reasons are in section 3.
 
+### F50 - Find Files (Alt+F7) (user request, not in SPEC.md)
+Source: the user's request (2.43). Nothing in `reference/` covers it, so every rule the user did
+not fix is our own choice (Q290-Q308). The mechanism is in 5.27. The tasks are T251-T260.
+
+Alt+F7 opens one non-modal **Find Files** window. It searches a root folder, by default the active
+panel's folder and all its subfolders, for files whose names match a wildcard mask or a regular
+expression. Optionally a file must also contain a text (with its encoding detected per file) or a
+hex byte sequence. Optionally Zip and 7z archives are searched inside too. A background thread does
+the scan. Results stream into a list with live progress, and Stop ends the search early. Enter or a
+double-click on a result moves the main window's active panel to that item.
+
+**Example tree** used by the criteria below. Contents are given as text in the stated encoding, or
+as hex bytes:
+
+```
+C:\t\a.txt            "Hello World" CR LF, UTF-8 without a BOM
+C:\t\b.TXT            FF FE, then "Ahoj svet" in UTF-16LE
+C:\t\c.log            9E 6C 74 FD 20 6B F4 F2   ("žltý kôň" in Windows-1250)
+C:\t\d.bin            00 4D 5A 90 00 FF
+C:\t\docs.zip         Deflate members: readme.txt ("Hello zip"), img/x.png (10 bytes 01..0A)
+C:\t\sub\e.txt        "hello again", UTF-8
+C:\t\sub\deep\f.md    "nothing here", UTF-8
+C:\t\sub\Text\        an empty folder
+```
+
+The ordinary files are `a.txt`, `b.TXT`, `c.log`, `d.bin`, `docs.zip`, `e.txt` and `f.md`: 7 files.
+`docs.zip` adds 2 member files. The members are Deflate-compressed, so the raw bytes of `docs.zip`
+itself contain neither `Hello` nor `hello`. A test fixture that cannot guarantee this uses a member
+text that does not appear in its own compressed form, and says so.
+
+Acceptance criteria:
+- F50.1 **Invocation.**
+  - Alt+F7 (exact `Modifiers::ALT`) runs `Command::FindFiles`. It works:
+    - while the panels have the keyboard, including with a quick search open. The search closes
+      first (F8.11), as for Alt+F5 (F45.1);
+    - while the command line has focus. The field keeps its text (Q306).
+  - Like every command, it ends a Shift sweep and closes a quick search first. It does nothing
+    while:
+    - a modal dialog is open;
+    - the drive menu, the bookmark popup or the history popup is open (they take every key);
+    - the path field is in edit mode.
+  - It works in every panel kind, including archive panels, remote panels and share lists. What
+    can be searched is checked only when Start is pressed (F50.5).
+  - Shift+Alt+F7, Ctrl+Alt+F7 and plain F7 (still MkDir) are unchanged.
+- F50.2 **The window.**
+  - It is a separate top-level OS window titled `Find Files`, with an initial content size of
+    760 x 600 and a minimum of 560 x 420. It is not modal.
+    - The main window, its panels, dialogs, jobs and other windows keep working while it is open.
+    - Keys pressed in it never reach the main window, and the other way round (F10.2's rule).
+  - There is at most one. Alt+F7 while it is open brings it to the front and changes nothing in
+    it: not the fields, not the results, not a running search (Q290).
+  - It follows the app's theme live, as Settings, Queue and the viewers do (F10.5, F13).
+  - It keeps working while the main window is minimized.
+  - Closing the main window (after F17) closes it. A running search does not count as work in
+    progress for F17 and is stopped silently (Q302).
+- F50.3 **The form, top to bottom, and its defaults.**
+  1. `Search for:` and a text field (the mask), followed on the same row by a checkbox
+     `Regular expression`.
+  2. `Search in:` and a text field (the root).
+  3. Checkboxes `Search in subfolders` and `Search in archives (zip, 7z)`.
+  4. A checkbox `Containing:` and a text field (the content needle). Under it, radio buttons
+     `Text` and `Hex`, and a checkbox `Case sensitive`. The needle field, the radios and
+     `Case sensitive` are enabled only while `Containing:` is ticked, and `Case sensitive` only in
+     `Text`.
+  5. The inline error line, in `error_text`, when Start rejects the form (F50.5). It is empty
+     otherwise.
+  6. The buttons `Start` (or `Stop`, in the same place, while a search runs) and `Close`.
+  7. The status line (F50.15).
+  8. The results list, filling the rest of the window (F50.14).
+  9. A hint bar along the bottom, in the app's `Key: action · Key: action` format and muted text
+     colour: `Enter: start / go to file · Esc: close`.
+
+  The layout and spacing follow the existing rules (F19.7). The ux-review may tune them.
+
+  - **Defaults** the first time the window opens in a session:
+    - mask `*`, `Regular expression` off;
+    - `Search in subfolders` **on** and `Search in archives (zip, 7z)` **off** (the user's
+      defaults);
+    - `Containing:` off, an empty needle, `Text`, `Case sensitive` off.
+  - **The root field** is filled every time the window opens with the active panel's shown folder
+    (`display_path`, F23.6). That is the same "the active panel's folder" every folder-scoped
+    command uses (F1.13's active panel, F45's source panel, F24's Insert). Examples:
+    - `C:\t`;
+    - `\\srv\share\docs`;
+    - `C:\dl\pack.zip\docs` inside an archive;
+    - `sftp://bob@host/home` on a remote panel;
+    - `\\srv` in a share list.
+  - **Session memory.** Closing the window and opening it again in the same session keeps every
+    field and checkbox as it was, except the root, which is refilled as above. Nothing is saved
+    to disk, and the next app start begins from the defaults (Q303).
+  - When the window opens, the mask field has the keyboard focus with its whole text selected
+    (as F3.1 and F45.3 select their prefilled fields).
+- F50.4 **Keys and mouse in the window.**
+  - Tab and Shift+Tab move the focus through the enabled controls in the order of F50.3, ending
+    with the results list. They wrap at both ends (F32). Disabled controls are skipped.
+  - Enter:
+    - with a text field focused, or nothing focused: Start (F50.5). Ignored while a search runs;
+    - on a focused button: presses that button (F32);
+    - with the results list focused and a result under its cursor: Go to (F50.16).
+  - Esc closes the window from anywhere in it, also while a search runs, which stops it (Q304).
+  - F1 opens the Keyboard shortcuts window (F44, the T220 rule for secondary windows).
+  - With the results list focused:
+    - Up and Down move its cursor one row;
+    - PageUp and PageDown move it one visible page;
+    - Home and End go to the first and last row.
+    With no cursor yet, any of these keys puts it on row 0. The list scrolls to keep the cursor
+    visible.
+  - Mouse:
+    - a click on a result row puts the cursor there and focuses the list;
+    - a double-click is Go to;
+    - the checkboxes, radios and buttons work by click as usual;
+    - Space toggles a focused checkbox (egui's own behaviour).
+  - While a search runs, every form control above the buttons is disabled. `Stop` and `Close`
+    stay enabled, and so does the results list, so results can be browsed and gone to while more
+    arrive (Q308).
+- F50.5 **Start.** The form is checked in this order. The first failure shows its text on the
+  inline error line, and no search starts. Success clears the error line, clears the results list
+  and its cursor, and starts the search (Q301). The mask and the root are trimmed. One pair of
+  surrounding double quotes is removed from the root, as `cd` does.
+  1. **Mask, Regex mode:** the regex does not compile (F8.6's build errors, including the 1 MiB
+     size limit). Text: `The regular expression is not valid.`
+  2. **Root, empty.** Text: `Enter a folder to search in.`
+  3. **Root, a remote URL** (`sftp://`, `scp://`, `ftps://`, `ftp://`, F41's `looks_like_url`).
+     Text: `Files on a remote server cannot be searched. Copy them to a local folder first (F5).`
+  4. **Root, a UNC server with no share** (`\\srv`). Text: F23.14's existing
+     `"\\srv" lists the shares of a server and is not a folder. Open one of its shares first.`
+  5. **Root, a UNC text that F23.1 rejects.** Text: F23.1's own text from `parse_unc_target`.
+  6. **Root, not an absolute path** (`docs`, `\x`, `C:x`). Text:
+     `Enter a full path to search in, for example C:\Users.`
+  7. **`Containing:` ticked, empty needle.** Text: `Enter the text to search for.` In Hex mode:
+     `Enter the bytes to search for.`
+  8. **`Containing:` ticked, Hex, and the needle is not valid hex (F50.11).** Text:
+     `Hex bytes must be pairs of hex digits, for example 4D 5A 90.`
+
+  An empty mask is not an error. It means `*`. Whether the root exists, and whether it is a folder
+  or an archive, is checked on the worker thread, so the window never waits on a slow share. Its
+  failures end the search with a status message (F50.13).
+- F50.6 **Name matching: wildcard mode** (`Regular expression` off) (Q292). The mask is tested
+  against each item's **full name**, extension included, never against its path.
+  - The mask is split at `;`. Each part is trimmed, and empty parts are dropped. If nothing is
+    left, the mask is `*`. A name matches when it matches any part.
+  - In each part:
+    - `*` matches any run of characters, including none and including dots;
+    - `?` matches exactly one character (one Unicode scalar value);
+    - every other character matches itself, compared case-insensitively with Unicode case
+      folding (as F8.4).
+    - The whole name must match: the part is anchored at both ends.
+  - A part that is exactly `*.*` matches every name, including names with no dot (the Windows
+    convention).
+  - A part with no `*` and no `?` matches any name that *contains* it, as if written `*part*`.
+  - `[`, `]`, `{`, `\` and every other character are literal. There are no character classes.
+  - Examples on the example tree, with subfolders on, archives off and content off. Results are
+    in F50.8's order:
+    - `*.txt`: `C:\t\a.txt`, `C:\t\b.TXT`, `C:\t\sub\e.txt`.
+    - `?.txt`: the same three. `ab.txt` would not match.
+    - `*.txt; *.md`: `C:\t\a.txt`, `C:\t\b.TXT`, `C:\t\sub\e.txt`, `C:\t\sub\deep\f.md`.
+    - `te`: `C:\t\sub\Text\` (folder names match too, F50.8).
+    - `*.TXT` gives the same as `*.txt`, and `Ž*` would match `žltý.txt`.
+    - `*` and `*.*`, and an empty mask, all give every folder and file:
+      `C:\t\sub\`, `C:\t\a.txt`, `C:\t\b.TXT`, `C:\t\c.log`, `C:\t\d.bin`, `C:\t\docs.zip`,
+      `C:\t\sub\deep\`, `C:\t\sub\Text\`, `C:\t\sub\e.txt`, `C:\t\sub\deep\f.md`.
+    - `a[1].txt` matches only the literal name `a[1].txt`.
+- F50.7 **Name matching: regex mode** (`Regular expression` on) (Q293). The mask is one `regex`-
+  crate pattern, compiled exactly as F8's Regex mode (`search::Matcher`): case-insensitive and
+  unanchored, so `^` and `$` anchor. `;` has no special meaning, and the mask is not split. It is
+  tested against the full name.
+  - Examples on the example tree:
+    - `^[ab]\.`: `C:\t\a.txt`, `C:\t\b.TXT`;
+    - `\.(md|log)$`: `C:\t\c.log`, `C:\t\sub\deep\f.md`;
+    - `[`: the inline error of F50.5 step 1.
+- F50.8 **What is searched, and in which order** (Q294, Q305).
+  - The root itself is never a result. Below it, every folder and every file is a candidate,
+    hidden and system ones included. The panels list them too.
+  - **`Search in subfolders` on:** every folder below the root, at any depth. **Off:** only the
+    root's own direct folders and files. The folders are still candidates by name, but they are
+    not entered.
+  - **Folders as results:** a folder whose name matches the mask is a result, while `Containing:`
+    is off. While it is on, folders are never results (they have no content), but they are still
+    entered.
+  - **Symlinks and junctions** (Q12):
+    - a file symlink is searched as the file it points to;
+    - a directory symlink or junction is a candidate by name, but it is never entered;
+    - a dangling link is classified by its own attributes (`dir_kind_from_attributes`).
+  - **Order.** Depth first. Within one folder, the entries are taken in F1.2's order:
+    `sort_entries`, folders first, then files, each by name case-insensitively. For one folder:
+    1. its matching subfolders are reported;
+    2. then its matching files, each archive's matching members right after the archive
+       (F50.12);
+    3. then each subfolder is entered in turn.
+
+    So the order is deterministic for a given tree. F50.6's `*` example shows it.
+  - **Unreadable items.** These are counted (F50.15) and skipped, and the search goes on:
+    - a folder that cannot be listed (access denied, or gone);
+    - an entry whose metadata cannot be read;
+    - a file whose content cannot be read;
+    - an archive that cannot be opened (with archives on);
+    - an archive member that cannot be read (encrypted, an unsupported method, or damaged; with
+      content on).
+    Nothing is shown per item (Q302).
+  - **Files checked** counts every file whose name was tested: ordinary files plus archive member
+    files. It does not count folders. On the example tree with `*.txt`, archives off, that is 7.
+    With archives on it is 9.
+- F50.9 **Content search, in general.** With `Containing:` ticked, an item is a result only when
+  its name matches (F50.6/F50.7) **and** its content contains the needle (F50.10/F50.11). The
+  content of files whose names do not match is never read.
+  - The file is read from the start in chunks of 64 KiB (F36's page size, `viewer::source::
+    PAGE_SIZE`), until the first match or the end. It is opened with read sharing, as the viewer
+    does (Q175's `File::open`), so other programs are not blocked.
+  - A match that spans two chunks is found. Example: a file of 65,534 `x` bytes followed by
+    `needle` matches the text `needle`, and also the hex `6E 65 65 64 6C 65`.
+  - An empty file never matches.
+  - Stop (F50.15) is checked between chunks, so a large file stops within one chunk's read.
+  - Example on the example tree, mask `*`, subfolders on, archives off, Text, not case sensitive,
+    needle `hello`: `C:\t\a.txt`, `C:\t\sub\e.txt`. With mask `*.md` and the same needle: no
+    results.
+- F50.10 **Content search: Text** (Q295, Q296, Q297). The needle is literal text, not a pattern.
+  - **Matching.** Not case sensitive by default, using Unicode simple case folding (regex `(?i)`):
+    `HELLO` finds `Hello`, and `KÔŇ` finds `kôň`. With `Case sensitive` ticked, the characters must
+    be equal.
+  - **Encoding detection.** Each file's own encoding is detected from its first 64 KiB, in this
+    order. The first rule that applies wins:
+    1. **BOM.**
+       - `EF BB BF` is UTF-8;
+       - `FF FE` is UTF-16LE;
+       - `FE FF` is UTF-16BE.
+       The BOM itself is not part of the searched text.
+    2. **BOM-less UTF-16, by NUL pattern.** Only when the sample has at least 16 bytes. Take the
+       sample as byte pairs. If at least 40% of the pairs are (non-zero, zero) and at most 5% are
+       (zero, non-zero), it is UTF-16LE. The mirror image is UTF-16BE.
+    3. **UTF-8.** The sample is valid UTF-8. An incomplete character cut off at the end of a full
+       64 KiB sample still counts as valid. A file of plain ASCII is UTF-8.
+    4. **Otherwise, the system ANSI code page.** That is Windows' `GetACP()`: for example
+       Windows-1250 on a Central European system, Windows-1252 on a Western one. Off Windows it is
+       Windows-1252.
+  - The whole file is then decoded with that encoding. Bytes that are not valid in it become
+    U+FFFD (for UTF-8, one per maximal invalid sequence, F36.6's rule). U+FFFD never matches an
+    ordinary character, so a bad decode can only *miss* a match, never invent one. (A needle that
+    itself contains U+FFFD is not special-cased.)
+  - **Examples** on the example tree, with mask `*`, subfolders on, archives off:
+    - `svet` finds `C:\t\b.TXT` (UTF-16LE by BOM);
+    - `Hello`, with `Case sensitive`, finds `C:\t\a.txt` only;
+    - `kôň`:
+      - with the ANSI code page 1250, finds `C:\t\c.log`;
+      - with 1252, finds nothing (`c.log` decodes as `žltý kôò` there);
+    - `MZ` finds `C:\t\d.bin`. Its sample is too short for rule 2, `90` is not valid UTF-8, so
+      it is ANSI, and ANSI decodes `4D 5A` as `MZ`;
+    - a BOM-less file of `A\0h\0o\0j\0 \0s\0v\0e\0t\0` (18 bytes) is UTF-16LE by rule 2, and
+      `svet` finds it;
+    - a file of 70,000 `a` bytes, then `FF`, then `end`, is UTF-8 by rule 3 (the first 64 KiB is
+      valid). `FF` becomes U+FFFD, and `end` still finds it.
+  - **Binary files** (Q296) need no special case. They are classified by the same rules, usually
+    as ANSI. A text needle then matches when its code-page bytes occur literally, as `MZ` does in
+    `d.bin`. To find a known byte sequence whatever the encoding, use Hex.
+- F50.11 **Content search: Hex** (Q298). The needle is a byte sequence. All whitespace is
+  ignored. What remains must be a non-empty, even number of hex digits (either case), read two
+  digits per byte.
+  - Valid examples:
+    - `4D 5A 90`, `4d5a90` and `4D5A 90` are the same three bytes;
+    - `4D 5A 90` finds `C:\t\d.bin`;
+    - `48 65 6C 6C 6F` (`Hello`) finds `C:\t\a.txt` only. Hex is always exact: `Case sensitive`
+      is disabled and has no effect;
+    - `00 4D` finds `C:\t\d.bin`.
+  - Invalid examples: `4D 5`, `4G`, `0x4D` and `4D,5A` give F50.5 step 8's text.
+  - The bytes are searched in the raw file, with no decoding and no BOM handling.
+- F50.12 **Archives** (Q299). With `Search in archives (zip, 7z)` ticked:
+  - **Which files.** A file whose name passes F40.1 (`archive::format_of_name`: `.zip` or `.7z`,
+    any case) is first a candidate like any other file. Its name is tested, and with content on
+    its *raw* bytes are searched. Then its members are searched.
+  - **Member names.** They come from F40's index (`archive::read_index`), so F40.11's name rules
+    apply: unsafe names are dropped, and the first duplicate wins. The members' folders and files
+    are walked with F50.8's order and rules, and member folders can be results. Folders inside an
+    archive are always walked in full, even with `Search in subfolders` off. An archive counts as
+    one file of its folder, searched inside (Q299).
+  - **Member content** is streamed with `archive::extract_members`. It goes through the same
+    F50.10/F50.11 matching as a file. Detection runs on the member's own first 64 KiB.
+  - **Shown paths** are F40.6's form, for example `C:\t\docs.zip\readme.txt` and
+    `C:\t\docs.zip\img\`.
+  - **Order.** On the example tree, with mask `*`, subfolders on and archives on, the results are
+    the F50.6 list with three more rows right after `C:\t\docs.zip`: `C:\t\docs.zip\img\`,
+    `C:\t\docs.zip\readme.txt`, `C:\t\docs.zip\img\x.png`.
+    - With `*.txt`, the results are `C:\t\a.txt`, `C:\t\b.TXT`, `C:\t\docs.zip\readme.txt`,
+      `C:\t\sub\e.txt`, and the status says 9 files checked.
+    - With Text `hello` (not case sensitive), the results are `C:\t\a.txt`,
+      `C:\t\docs.zip\readme.txt`, `C:\t\sub\e.txt`.
+  - **Not searched:**
+    - archives inside archives. Their names are tested, but they are not opened (F40's Q214);
+    - encrypted members' content. They count as unreadable, and no password is asked for
+      (F40's Q213);
+    - other formats.
+  - An archive that cannot be opened counts as unreadable (F50.8) and is otherwise a plain file.
+  - **Archives off:** a `.zip` or `.7z` is only a plain file.
+- F50.13 **Where the search starts, checked on the worker thread.**
+  - **The root is a folder**, local or on a share: it is searched as F50.8 says.
+  - **The root is inside an archive or is an archive file**, for example `C:\dl\pack.zip` or
+    `C:\dl\pack.zip\docs`, as the root field shows for an archive panel. The archive is found as
+    F40 finds a typed path (`archive_candidates`, shortest existing archive file first). Only that
+    folder of the archive is searched, with F50.8's subfolder rule applied *inside* it. This works
+    whatever `Search in archives` says (Q299).
+  - **Failures.** The search ends at once with no results. The status line shows, in
+    `error_text`:
+    - the root does not exist or cannot be read: `Cannot open "<root>": <reason>`, with the OS
+      error text as the reason (F1.11's wording);
+    - the root is a file that is not an archive: `"<root>" is not a folder.`
+    - the inner folder of an archive is missing: `The directory "<root>" does not exist.`;
+      an inner part that is a file: `"<root>" is not a directory.` (both F40's navigate texts);
+    - the archive cannot be read: `Cannot open "<archive>": <reason>` with F40.12's reason.
+  - A share that Windows has no session for fails like any unreadable folder. F50 never asks for
+    credentials. Opening the share in a panel first (F23.3) makes it searchable (Q291).
+- F50.14 **The results list.**
+  - One row per result, showing its full shown path. Folders end with the path separator
+    (`C:\t\sub\Text\`). Archive members use F40.6's form (F50.12). Long paths are truncated at
+    the end with `…`, and the full path shows as a tooltip on hover.
+  - Rows are appended in the order found (F50.8) while the search runs. They appear within about
+    0.1 s of being found, without waiting for the search to end.
+  - The list scrolls independently and only lays out the rows in view, so 100,000 rows scroll
+    smoothly. It does not jump while rows are added. If the cursor row is in view, it stays where
+    it is.
+  - The cursor row is highlighted with the panels' cursor colours (palette). There is one cursor
+    and no marks or multi-select (Q301).
+  - **Each Start replaces the list** (Q301). Closing the window discards it.
+- F50.15 **Progress, Stop and the end of a search** (Q302).
+  - **While running**, the status line has two lines:
+    - `Searching... <F> found, <N> files checked`;
+    - under it, the folder currently being read, in its shown form, elided at the front to fit
+      (`format::elide_path_front`). Inside an archive, that is the archive's shown path.
+    They update at least every 0.1 s while the counts change.
+  - Numbers are grouped with `,` as F1.5 groups sizes (`1,234`).
+  - **Stop** (the button, which replaces Start while running) asks the worker to stop. The status
+    shows `Stopping...` until it does. That is normally within one chunk read (F50.9) or one
+    directory entry. The results found so far stay in the list.
+  - **The end states:**
+    - normal end: `Done: <F> found, <N> files checked.`;
+    - after Stop: `Stopped: <F> found, <N> files checked.`;
+    - either one, with any unreadable items (F50.8), gets ` <U> could not be read.` appended;
+    - a root failure: F50.13's text, in `error_text`.
+    `Start` then comes back.
+  - Examples on the example tree, archives off:
+    - `*.txt`: `Done: 3 found, 7 files checked.`;
+    - the same with access denied on `C:\t\sub\deep`: `Done: 2 found, 6 files checked. 1 could not
+      be read.` (`f.md` is never seen).
+  - The worker thread ending without a final message (a panic) shows
+    `Stopped: <F> found, <N> files checked. The search ended unexpectedly.` in `error_text`.
+  - A read that blocks (a hung share) cannot be interrupted. Stop waits for it, and closing the
+    window does not: the thread is left to finish on its own and its results are dropped, as
+    F37's compare worker does (Q187).
+- F50.16 **Go to** (Enter or a double-click on a result) (Q300).
+  - If a modal dialog is open in the main window, nothing happens except that the main window is
+    brought to the front, so the user sees the dialog.
+  - Otherwise, exactly as a command dispatch would, a Shift sweep ends, and a quick search, the
+    drive menu, the bookmark popup and the history popup close. The path field's edit mode is
+    cancelled. Then the main window's **active** panel goes to the result's folder with the
+    cursor on the result's name (`Landing::Focus`), through the same routing as typing that
+    folder in the path field:
+    - a local folder;
+    - a share folder (read in the background, F23.9). An open connection is reused, otherwise it
+      connects as F23.3 does, with no credentials first;
+    - a folder inside an archive: an open index is reused, otherwise the archive is opened in
+      the background (F40.2).
+  - The main window is brought to the front. The Find Files window stays open, with its list and
+    cursor unchanged, so the next result can be gone to.
+  - Like any navigation into a folder, the target panel's marks are cleared (`Landing::Focus`,
+    F1.10).
+  - Examples:
+    - Go to on `C:\t\sub\e.txt` leaves the active panel in `C:\t\sub` with the cursor on `e.txt`;
+    - on `C:\t\sub\Text\` it leaves it in `C:\t\sub`, cursor on `[Text]`;
+    - on `C:\t\docs.zip\img\x.png` it leaves it in `C:\t\docs.zip\img` (inside the archive),
+      cursor on `x.png`.
+  - If the item has been deleted since, the panel opens the folder with the cursor on row 0
+    (Landing's miss rule). If the folder is gone, the main window shows F1.11's existing Error
+    dialog.
+- F50.17 **Closing.** Esc, the window's own close button, `Close`, or Alt+F4 while it has focus
+  close only the Find Files window.
+  - A running search is stopped by dropping its job, never by waiting for it.
+  - The results are discarded, and the form is remembered for the session (F50.3).
+  - The main window and every other window are unchanged.
+- F50.18 **Keyboard shortcuts (F44).** `KEY_HELP` gains:
+  - in `Panels`: `Alt+F7` | `Find files by name, optionally by content` | `(F7, Alt)`;
+  - in `Command line`: `Alt+F7` | `Find files; the command line keeps its text` | `(F7, Alt)`;
+  - a new section `Find Files window (Alt+F7)`, before `This window`, checked against
+    `map_find_key`:
+    - `Enter`: start the search (in a field) / go to the file (in the results list);
+    - `Up` / `Down`: move in the results list;
+    - `PageUp` / `PageDown`: move one page in the results list;
+    - `Home` / `End`: first / last result;
+    - `Esc`: close (stops a running search).
+  - F44.8's coverage test passes with these. F44.4's section list gains the new title.
+- F50.19 **Platforms.** Windows first (Q81). Everything builds and runs on macOS and Linux too.
+  There the ANSI fallback is Windows-1252 and paths use `/`. This pass tests on Windows only, as
+  for F40.
+- F50.20 **Unchanged.**
+  - F7 (MkDir), F8 quick search and its setting.
+  - F40's browsing.
+  - The panels, jobs, the operations strip and the Queue window. A search is not a job.
+  - F36's viewer, including its UTF-8-only text mode.
+  - Nothing in F50 writes to the file system.
+
+Judgment calls. The user's request leaves these open. Each is an assumption, not a confirmed
+answer:
+- **Q290 - The window.** *Assumption:* one separate, non-modal immediate-viewport window, like
+  Queue and Keyboard shortcuts. Alt+F7 again only brings it to the front. The form is on top, the
+  results are below, and there are no tabs.
+  - A non-modal window lets the user keep working in the panels, and go to several results, while
+    a long search runs. That is what the orchestrator asked for.
+  - One instance keeps "which search is Go to acting on" unambiguous.
+  - *Alternatives:*
+    - one window per Alt+F7, like the viewers;
+    - Alt+F7 while open also refills the root from the active panel (loses user edits);
+    - a modal dialog that closes on Go to.
+- **Q291 - The root.** *Assumption:* one editable `Search in:` field, refilled from the active
+  panel's shown folder on every open.
+  - It takes an absolute local path, a UNC path, or a path inside an archive.
+  - It refuses URLs, a bare `\\server`, and relative text, inline at Start.
+  - It never connects to a share itself. A share already open in a panel, or one Windows has a
+    session for, works.
+  - Relative text is refused rather than resolved, because the Find window has no "current
+    folder" of its own. The field always starts absolute anyway.
+  - *Alternatives:*
+    - resolve relative text against the active panel's folder, as `cd` does;
+    - a read-only root;
+    - a `;`-separated list of roots;
+    - starting the F23.3 credential flow from the Find window.
+- **Q292 - Wildcard dialect.** *Assumption:*
+  - `*` and `?` only, case-insensitive, matched against the full name and anchored;
+  - `;` separates alternatives;
+  - `*.*` means everything;
+  - a part with no wildcard means `*part*`.
+  - That is the Windows/Total Commander convention the user knows. `*.*` and the bare-word rule
+    are what users type from habit.
+  - F49 (Num+/Num-) is being designed in parallel. The two must end up with one dialect (see the
+    numbering note at the top). If F49 picks a stricter rule, for example no bare-word substring,
+    reconcile towards one shared `WildcardMask`.
+  - *Alternatives:*
+    - a bare word matches only that exact name;
+    - `[abc]` classes, as in Unix globs;
+    - `|` exclusions, as in Total Commander's "ignore" masks;
+    - a space-separated list as well as `;`.
+- **Q293 - Regex mode.** *Assumption:* F8's exact regex rules (`search::Matcher` with
+  `MatchMode::Regex`): case-insensitive, unanchored, a 1 MiB program limit, against the full name.
+  Reusing it means one regex dialect in the app (Q32), and an invalid pattern is an inline error
+  at Start, not a silent "no results".
+  - *Alternatives:* anchored by default; case-sensitive; matched against the whole path.
+- **Q294 - Folders as results.** *Assumption:* folders whose names match are results while content
+  search is off. They are never results while it is on.
+  - The user said "for a file", but finding a folder by name is a common use of Alt+F7, and Total
+    Commander lists folders too. With content search, a folder can never "contain" the text.
+  - *Alternatives:* files only, always; a "folders too" checkbox.
+- **Q295 - Encoding detection, and why it is not F36's.** *Assumption:* a new, egui-free
+  `textenc` module:
+  - BOM, then a NUL-pattern UTF-16 check, then valid UTF-8, then the system ANSI code page;
+  - decoding through `encoding_rs`;
+  - F36 unchanged.
+  - F36 has no detection to reuse (2.43). Its only rule, lossy UTF-8, is kept exactly as the UTF-8
+    branch.
+  - The UTF-16 check runs before the UTF-8 one because ASCII text in UTF-16 (`A\0B\0`) is also
+    valid UTF-8, NUL being a valid character.
+  - The ANSI page, rather than fixed Windows-1252, matters for this user's Central European files.
+  - The 40%/5% thresholds and the 16-byte minimum keep tiny binary files (like `d.bin`) and
+    executables, which have many NUL bytes at both positions, out of UTF-16.
+  - Known misses:
+    - BOM-less UTF-16 of mostly non-Latin text (CJK has few NUL bytes): it falls through to ANSI;
+    - UTF-32: its BOM `FF FE 00 00` is read as UTF-16LE, and `encoding_rs` has no UTF-32;
+    - a UTF-8 file whose first 64 KiB is plain ASCII but which later holds Windows-1250 bytes:
+      those bytes become U+FFFD.
+  - *Alternatives:*
+    - also adopt `textenc` in the F36 viewer (reverses Q169, a separate request);
+    - statistical detection (`chardetng`);
+    - search every encoding at once, the needle encoded in UTF-8, UTF-16LE and ANSI against the
+      raw bytes, which is roughly Total Commander's checkbox model. That finds more, but it gives
+      matches in "the wrong" encoding and loses Unicode case-insensitivity for UTF-16;
+    - per-search encoding checkboxes.
+- **Q296 - Binary files and false positives.** *Assumption:* no binary detection. Binary files go
+  through the same detection, usually landing on ANSI.
+  - A text match in them is a real occurrence of the needle's bytes in that code page, as `MZ` is
+    in an `.exe`. That is reported, as file finders do.
+  - "False positive from a bad decode" cannot happen. Malformed input becomes U+FFFD, which matches
+    no ordinary character.
+  - The possible error is a *miss*: a binary file misread as UTF-16 hides its 8-bit strings. Hex
+    mode is the reliable way to find exact bytes.
+  - *Alternatives:* skip files that look binary (NUL bytes in the sample and not UTF-16) in Text
+    mode; search binary files as raw ASCII/ANSI bytes only.
+- **Q297 - Case sensitivity and literal needles.** *Assumption:* a `Case sensitive` checkbox, off
+  by default, Text mode only, and the needle is always literal.
+  - Some choice is unavoidable once content is searched. Off matches the case-insensitive name
+    matching (F8.4, F50.6), and a checkbox costs one control. A content regex was not asked for.
+  - *Alternatives:* always case-insensitive with no checkbox; a `Regular expression` option for
+    content too.
+- **Q298 - Hex syntax.** *Assumption:*
+  - whitespace is ignored, and the rest must be pairs of hex digits;
+  - no `0x` prefixes, no commas, no wildcards (`??`), no nibbles.
+  - That is the simplest syntax that accepts both `4D 5A` and `4D5A`, which are the two forms
+    people paste from hex viewers. The F36 viewer's own hex column prints `4D 5A`.
+  - *Alternatives:* accept `0x`/`,` separators; `??` as any byte.
+- **Q299 - Archives.** *Assumption:*
+  - Zip and 7z by F40.1's name rule;
+  - each archive is searched in full, whatever `Search in subfolders` says;
+  - the archive file itself is still a candidate, raw bytes included;
+  - nested archives are not opened, and encrypted members count as unreadable;
+  - a root inside an archive searches that archive even with the option off.
+  - Reasons:
+    - "Search in subfolders" is about the folder tree the user sees. Treating an archive's inner
+      folders as depth would make "off" silently skip most members.
+    - Searching an archive's raw bytes too keeps "a file is a file". For compressed archives it
+      rarely matches.
+    - The root rule exists because an archive panel's own folder is the default root (F50.3).
+      Refusing it, or silently ignoring the members, would make Alt+F7 useless there.
+  - *Alternatives:*
+    - an archive's inner folders count as subfolders;
+    - skip the raw bytes of archive files when archives are on;
+    - refuse an archive root.
+- **Q300 - Go to.** *Assumption:*
+  - the main window's active panel;
+  - the result's folder, with the cursor on its name (marks cleared, as any navigation);
+  - the main window comes to the front;
+  - the Find Files window stays open.
+  - The active panel is where the user started, and it is the panel F45/F1.13 always act on.
+    Keeping the window open lets the user step through several results, which suits a non-modal
+    window (Total Commander's modal dialog closes instead). Bringing the main window forward makes
+    the jump visible.
+  - *Alternatives:*
+    - close the Find window on Go to;
+    - always use the panel the search was started from;
+    - keep the marks when the panel is already in that folder (only move the cursor).
+- **Q301 - Results across searches, and bulk actions.** *Assumption:* each Start replaces the
+  list, and closing the window discards it. There are no marks, no multi-select, no "feed to
+  listbox", and no F3/F4/copy/delete from the list.
+  - "Replace" is the simplest model, and the orchestrator recommends it. Bulk actions would need a
+    selection model and target rules of their own (F1.13). They are a separate feature, not part
+    of "find".
+  - *Alternatives:*
+    - append to the previous results;
+    - keep the last results when the window is closed and reopened;
+    - F3 to view a result;
+    - "feed to listbox" (show the results as a temporary panel).
+- **Q302 - Progress, unreadable items, stopping.** *Assumption:*
+  - one sequential worker thread;
+  - a two-line status (counts, then the current folder) throttled to about 10 updates a second;
+  - unreadable items counted, not listed;
+  - Stop checked between entries and between 64 KiB chunks;
+  - closing the window or the app drops the job without joining it (F37's Q187);
+  - a running search does not hold up F17.
+  - The counts answer "is it doing anything" without flooding the UI. A per-item error list would
+    compete with the results for space. A search writes nothing, so closing in the middle loses
+    nothing that F17 must protect.
+  - *Alternatives:*
+    - list unreadable items at the end of the results, in `error_text`;
+    - a tooltip on the count;
+    - F17 asking about a running search;
+    - a parallel scan.
+- **Q303 - What is remembered.** *Assumption:* every option and field except the root is kept for
+  the session (closing and reopening the window). Nothing is written to the settings file, so each
+  app start uses the user's defaults (subfolders on, archives off).
+  - The user stated the defaults. Persisting the last values would quietly override them on the
+    next start.
+  - *Alternatives:*
+    - remember nothing (defaults on every open);
+    - persist everything in `[find]` in the settings file;
+    - a mask history drop-down.
+- **Q304 - Esc while searching.** *Assumption:* Esc closes the window (stopping the search), as
+  Esc closes every other secondary window (F10.4, F16.7, F36.4, F44).
+  - *Alternatives:* the first Esc stops a running search and a second Esc closes, which is safer
+    against losing results by accident.
+- **Q305 - Walk order and links.** *Assumption:*
+  - depth first;
+  - within a folder, F1.2's `sort_entries` order (folders first, case-insensitive names): first
+    the matching folders, then the matching files with each archive's members right after it,
+    then the subfolders;
+  - Q12's link rules;
+  - hidden and system items included.
+  - A deterministic order makes F50's criteria testable, and it reads like the panels. Following
+    junctions would risk loops (`C:\Users\x\AppData\Local\Application Data`).
+  - *Alternatives:*
+    - breadth first;
+    - the OS's raw listing order;
+    - a setting to skip hidden items.
+- **Q306 - Alt+F7 from the command line.** *Assumption:* yes. `map_command_line_key` maps it, and
+  the field keeps its text, as for F1 and Alt+F1/Alt+F2.
+  - Opening a read-only search window cannot lose anything typed. F45 refused Alt+F5 there
+    (Q259) because packing acts on the panel's selection and starts a job.
+  - *Alternatives:* panels only, as F45.
+- **Q307 - How many results.** *Assumption:* no limit. The list is virtualised (`show_rows`), and
+  each result is about one path of memory, so 1,000,000 results is roughly 100-200 MB.
+  - A silent cap would make "Done: 10,000 found" a lie. `*` on `C:\` is the user's choice, and
+    Stop is always available.
+  - *Alternatives:* stop at a cap (for example 1,000,000) with a status note.
+- **Q308 - Editing while a search runs.** *Assumption:* the form is disabled while a search runs.
+  The results list, Stop and Close stay enabled.
+  - The running search uses a snapshot of the form. Letting the fields change would show criteria
+    that are not the ones producing the results.
+  - *Alternatives:* leave the form enabled, with Start restarting the search.
+
 ## 5. Architecture
 
 ```
@@ -15481,6 +16270,403 @@ Rules:
     and in the empty area (F47), and synthetic `egui::Event::Key { physical_key: Some(..), .. }`
     followed by `egui::Event::Text` in the same batch (F49), through `CommanderApp::frame` with
     `ctx.run` and a synthetic `RawInput`. No real window, no OS input.
+
+### 5.27 Additions and rules for F50 (Find Files)
+
+New and changed files:
+
+```
+Cargo.toml             # encoding_rs = "0.8" (T251 verifies first, section 3)
+src/
+  lib.rs               # pub mod textenc; pub mod findfiles;
+  textenc.rs           # (new, egui-free) Detected, detect(), detect_with(), system_ansi(),
+                       #   GetACP extern block (#[cfg(windows)]); its tests
+  findfiles/
+    mod.rs             # (new, egui-free) FindForm (+ Default), FindQuery, ContentNeedle,
+                       #   FoundItem, FindStats, FindEnd, FindMsg, FindStatus, FindWindow,
+                       #   FindForm::validate(); the F50.5 / F50.13 / F50.15 texts
+    mask.rs            # (new) NameMatcher: WildcardMask (F50.6) | Regex (search::Matcher, F50.7)
+    content.rs         # (new) ContentMatcher: parse_hex(), contains(&mut dyn Read, &cancel)
+    walk.rs            # (new) run(): the iterative walker, archives included (F50.8, F50.12,
+                       #   F50.13); WalkEvent; no threads here
+    worker.rs          # (new) FindJob: spawn(), drain(), stop(), Drop = cancel (compare/worker.rs)
+  command.rs           # Command::FindFiles
+  app.rs               # AppState: find, find_last_form, find_focus_request, main_focus_request;
+                       #   open_find, close_find, find_start, find_stop, poll_find,
+                       #   find_move_cursor, find_go_to; dispatch arm; exit drops `find`;
+                       #   open_path_with_landing() (the path-field routing, with a Landing)
+  ui/
+    keys.rs            # Alt+F7 in map_key and map_command_line_key; FindAction, map_find_key
+    key_help.rs        # F50.18's rows and section; HelpContext::FindFiles
+    find_view.rs       # (new) show_window(ctx, state, theme_sync): form, status, results list
+    mod.rs             # calls poll_find + find_view::show_window each frame while `find` is Some;
+                       #   main_focus_request -> ViewportCommand::Focus to ViewportId::ROOT
+tests/
+  findfiles.rs         # walker / matcher / content integration tests on tempdir trees (+ zip/7z
+                       #   fixtures built with the dev-dependency writers)
+  app.rs               # open_find / find_start / poll_find / find_go_to cases
+```
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// textenc.rs (egui-free; shared so the F36 viewer could adopt it later, Q295)
+pub const SAMPLE_LEN: usize = crate::viewer::source::PAGE_SIZE;   // 64 KiB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detected {
+    pub encoding: &'static encoding_rs::Encoding,
+    pub bom_len: usize,          // bytes to skip at offset 0 (0, 2 or 3)
+}
+/// F50.10's rules 1-4, using `system_ansi()` for rule 4.
+pub fn detect(sample: &[u8], more_follows: bool) -> Detected;
+/// The test seam: rule 4 uses `ansi` instead of the system's page.
+pub fn detect_with(sample: &[u8], more_follows: bool, ansi: &'static encoding_rs::Encoding)
+    -> Detected;
+/// GetACP() mapped once (OnceLock): 874, 1250-1258, 932 (SHIFT_JIS), 936 (GBK), 949 (EUC_KR),
+/// 950 (BIG5), 65001 (UTF_8); anything else and non-Windows -> WINDOWS_1252.
+pub fn system_ansi() -> &'static encoding_rs::Encoding;
+
+// findfiles/mask.rs
+pub enum NameMatcher { Wildcard(WildcardMask), Regex(crate::search::Matcher) }
+impl NameMatcher {
+    /// Err only for regex mode: F50.5 step 1's text.
+    pub fn new(mask: &str, regex: bool) -> Result<NameMatcher, String>;
+    pub fn is_match(&self, name: &str) -> bool;
+}
+/// F50.6, compiled to one anchored `(?is)^(?:p1|p2|..)$` regex; `*.*` -> `.*`; a part with no
+/// `*`/`?` -> `.*part.*`; every other char via `regex::escape`. Built with RegexBuilder and F8's
+/// 1 MiB size limit; a build failure (only possible for an absurdly long mask) -> F50.5 step 1.
+pub struct WildcardMask { /* regex::Regex */ }
+impl WildcardMask { pub fn new(mask: &str) -> Result<Self, String>; pub fn is_match(&self, name: &str) -> bool; }
+
+// findfiles/content.rs
+pub enum ContentNeedle { Text { text: String, case_sensitive: bool }, Hex(Vec<u8>) }
+/// F50.11: whitespace removed; Err(()) unless non-empty, even length, all hex digits.
+pub fn parse_hex(text: &str) -> Result<Vec<u8>, ()>;
+pub struct ContentMatcher { /* compiled regex::Regex (Text) or regex::bytes::Regex (Hex),
+                                needle length for the overlap, ansi encoding */ }
+#[derive(Debug)]
+pub enum ContentError { Io(std::io::Error), Cancelled }
+impl ContentMatcher {
+    pub fn new(needle: &ContentNeedle, ansi: &'static encoding_rs::Encoding) -> ContentMatcher;
+    /// F50.9-F50.11: reads `src` in PAGE_SIZE chunks until the first match or EOF. Checks
+    /// `cancel` before every read. Ok(true) = contains the needle.
+    pub fn contains(&self, src: &mut dyn std::io::Read, cancel: &std::sync::atomic::AtomicBool)
+        -> Result<bool, ContentError>;
+}
+
+// findfiles/mod.rs
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindForm {                       // F50.3; Default = the user's defaults
+    pub mask: String, pub regex: bool, pub root: String,
+    pub subfolders: bool /* true */, pub archives: bool /* false */,
+    pub content_on: bool, pub needle: String, pub hex: bool, pub case_sensitive: bool,
+}
+impl FindForm {
+    /// F50.5 steps 1-8, in order; Err is the inline text. No disk access.
+    pub fn validate(&self) -> Result<FindQuery, String>;
+}
+pub struct FindQuery {
+    pub root: PathBuf,            // lexically resolved (cmdline::resolve_cd_target / UncPath)
+    pub root_shown: String,       // as typed after trimming/unquoting, for F50.13's texts
+    pub names: NameMatcher,
+    pub subfolders: bool,
+    pub archives: bool,
+    pub content: Option<ContentNeedle>,
+    pub ansi: &'static encoding_rs::Encoding,   // textenc::system_ansi(), injectable in tests
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundItem {
+    pub folder: PathBuf,          // what Go to navigates to (real path, or archive_path(..))
+    pub name: String,             // Landing::Focus(name)
+    pub is_dir: bool,
+    pub shown: String,            // F50.14's row text (trailing separator for folders)
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindStats { pub found: u64, pub checked: u64, pub unreadable: u64 }
+#[derive(Debug, Clone, PartialEq)]
+pub enum FindEnd { Done(FindStats), Stopped(FindStats), Failed(String) /* F50.13 text */ }
+#[derive(Debug)]
+pub enum FindMsg {
+    Found(Vec<FoundItem>),                           // batched, F50.14
+    Progress { stats: FindStats, current: String },  // throttled, F50.15
+    Finished(FindEnd),
+}
+pub enum FindStatus { Idle, Running { stats: FindStats, current: String, stopping: bool },
+                      Ended(FindEnd), Crashed(FindStats) }
+/// FindStatus -> (line(s), is_error): F50.15's exact texts, digit grouping included.
+pub fn status_text(status: &FindStatus) -> (String, Option<String>, bool);
+
+pub struct FindWindow {          // lives in AppState::find while the window is open
+    pub form: FindForm,
+    pub error: Option<String>,   // F50.5's inline line
+    pub results: Vec<FoundItem>,
+    pub cursor: Option<usize>,
+    pub scroll_to_cursor: bool,
+    pub status: FindStatus,
+    pub job: Option<worker::FindJob>,
+    pub focus_mask: bool,        // first frame: focus + select-all the mask field (F50.3)
+}
+
+// findfiles/walk.rs (synchronous; the worker thread calls it, tests call it directly)
+pub enum WalkEvent<'a> { Found(FoundItem), Entering(&'a str /* shown folder */), Stats(FindStats) }
+/// F50.8, F50.12, F50.13. Ok(stats) at the natural end; Err(FindEnd::Stopped(..)) when
+/// `cancel` was seen; Err(FindEnd::Failed(text)) for a root failure. Never panics on I/O.
+pub fn run(q: &FindQuery, cancel: &AtomicBool, sink: &mut dyn FnMut(WalkEvent<'_>))
+    -> Result<FindStats, FindEnd>;
+
+// findfiles/worker.rs (compare::worker::Job's shape)
+pub struct FindJob { cancel: Arc<AtomicBool>, rx: Receiver<FindMsg> /* + #[cfg(test)] handle */ }
+impl FindJob {
+    pub fn spawn(q: FindQuery, repaint: Arc<dyn Fn() + Send + Sync>) -> FindJob;
+    pub fn stop(&self);                              // sets cancel; status shows Stopping...
+    pub fn drain(&self) -> (Vec<FindMsg>, bool /* disconnected */);
+}
+impl Drop for FindJob { fn drop(&mut self) { /* cancel.store(true) - never joins */ } }
+
+// command.rs
+pub enum Command { /* ... */ FindFiles }      // F50.1: Alt+F7
+
+// app.rs (additions)
+pub struct AppState {
+    pub find: Option<FindWindow>,
+    pub find_focus_request: bool,     // F50.2: bring the existing window to the front
+    pub main_focus_request: bool,     // F50.16: bring the main window to the front
+    find_last_form: Option<FindForm>, // F50.3 session memory (private)
+    /* ... */
+}
+impl AppState {
+    pub fn open_find(&mut self);                     // F50.2/F50.3
+    pub fn close_find(&mut self);                     // F50.17
+    pub fn find_start(&mut self);                     // F50.5
+    pub fn find_stop(&mut self);                      // F50.15
+    pub fn poll_find(&mut self);                      // drains the job, every frame
+    pub fn find_move_cursor(&mut self, a: FindAction, page_rows: usize);   // F50.4
+    pub fn find_go_to(&mut self, index: usize);      // F50.16
+    /// The path field's routing (open_typed_path's local / UNC / archive branches) with a
+    /// caller-chosen Landing. open_typed_path keeps its current behaviour by calling it.
+    pub fn open_path_with_landing(&mut self, side: Side, path: &Path, landing: Landing)
+        -> Result<(), String>;
+}
+
+// ui/keys.rs
+pub enum FindAction { Up, Down, PageUp, PageDown, Home, End, Enter, Close }
+pub fn map_find_key(key: Key, mods: Modifiers) -> Option<FindAction>;   // plain keys only
+```
+
+Rules:
+- **Dispatch.** `Command::FindFiles => self.open_find()`. It goes through the normal dispatch
+  preamble, so it is ignored while a dialog is open, ends a Shift sweep, and closes a quick search
+  and any popup. It is not in `is_blocked_in_share_list` or `is_blocked_in_archive` (F50.1).
+- **`open_find`.**
+  - If `find` is `Some`: set `find_focus_request` and change nothing else (Q290).
+  - Otherwise:
+    1. `form = find_last_form.clone().unwrap_or_default()`;
+    2. `form.root = self.display_path(&self.active_panel().path)`. For a remote panel, `path` is
+       already its shown URL (5.21), and `display_path` passes it through;
+    3. `find = Some(FindWindow { form, focus_mask: true, status: Idle, .. })`.
+- **`close_find`.** `find_last_form = Some(find.form.clone())`, then `find = None`. Dropping
+  `FindJob` cancels it, and nothing is joined.
+- **`find_start`.**
+  1. If a job is running, return.
+  2. `form.validate()`. An `Err` sets `error` and returns.
+  3. Otherwise:
+     - clear `error`, `results` and `cursor`;
+     - `status = Running { stats: default, current: root_shown, stopping: false }`;
+     - `job = Some(FindJob::spawn(query, self.repaint()))`.
+- **`FindForm::validate`** follows F50.5's order exactly.
+  - Root parsing reuses:
+    - `cmdline::strip_surrounding_quotes`;
+    - `remote::looks_like_url`;
+    - `net::looks_like_unc` + `net::parse_unc_target` (`Server` -> `not_a_folder_target_message`,
+      `Path(u)` -> `u.windows_path()`);
+    - for an absolute drive path, `cmdline::resolve_cd_target(Path::new(""), text)`. That folds
+      `.`/`..` and the trailing separator. It ignores `current` for an absolute path, and that is
+      asserted by a test.
+  - "Absolute" means `Path::is_absolute()` on the unquoted text, or a UNC.
+  - The `ansi` field is `textenc::system_ansi()`. Tests build `FindQuery` with another one.
+- **`poll_find`** (called by `ui/mod.rs` every frame while `find` is `Some`, before
+  `find_view::show_window`):
+  - `drain()` the job and apply the messages in order:
+    - `Found` appends;
+    - `Progress` updates `Running`'s stats and current;
+    - `Finished(e)` sets `status = Ended(e)` and drops the job.
+  - `disconnected` with no `Finished` gives `Crashed(last stats)` and drops the job.
+  - `stopping` stays true from `find_stop` until the end.
+- **`walk::run`.**
+  - Iterative: an explicit stack of pending folders. No recursion, because the archive trees are
+    untrusted and can be deep (F40's `count_nodes` reasoning).
+  - **Root step.**
+    1. `std::fs::metadata(root)`. A directory is `Folder(root)`.
+    2. A file whose name passes `format_of_name` is an archive with `inner = []`.
+    3. Otherwise, if `archive_candidates(root)` has a first candidate whose file `is_file()`, it is
+       an archive with that `inner`.
+    4. Otherwise, F50.13's failure texts:
+       - a `metadata` error gives `Cannot open "<root_shown>": <io error>`;
+       - an existing non-archive file gives `"<root_shown>" is not a folder.`
+  - **Listing a real folder.**
+    - Use `std::fs::read_dir` entry by entry. A failing entry adds 1 to `unreadable` and is
+      skipped, never failing the folder (unlike `fs::listing::read_dir`).
+    - Classify each entry with `symlink_metadata`, following Q12:
+      - a symlink is followed with `metadata`;
+      - a directory target is "dir, never entered";
+      - a dangling link goes through `fs::listing::dir_kind_from_attributes`.
+    - Build `fs::Entry` values and call `fs::listing::sort_entries` (F1.2), so the order is the
+      panels' own.
+    - Emit `Entering(shown folder)` before reading a folder.
+  - **Per folder, in order:**
+    1. the folders that are name matches (only when `content` is `None`);
+    2. the files: `checked += 1`. On a name match:
+       - with no content criterion, it is `Found`;
+       - otherwise `File::open` + `ContentMatcher::contains`. `Ok(true)` is `Found`, and an
+         `Io` error adds 1 to `unreadable`.
+       - Then, if `archives` is on and `format_of_name(name)` matches, the archive is searched
+         (below) right here.
+    3. push the subfolders that may be entered: real folders only, never links, and only when
+       `subfolders` is on (or this is the root). Push them in reverse, so they pop in F1.2 order.
+  - **Searching an archive** (also the archive root).
+    - `archive::read_index(file)`. An `Err` adds 1 to `unreadable`, unless this is the root,
+      where it is F50.13's `Failed`.
+    - Walk the index with `ArchiveIndex::list(&parts)`, skipping `[..]`, then `sort_entries`.
+      Use the same per-folder order as for real folders, iteratively.
+      - For the archive root, start at the resolved `inner`. A list error there is F50.13's
+        `NotFound`/`NotDir` text.
+      - `subfolders` applies inside only for the archive root (Q299).
+    - Member paths come from `crate::app::archive_path(&ix.file, &parts)` (pub(crate)). That is
+      never `Path::join` on a member name (the T184 review rule in `PanelState::child_path`).
+      `FoundItem::folder` is the archive path of the member's folder.
+    - With content on: collect the name-matching member files'
+      `ArchiveIndex::member(&parts).member` indices into a `BTreeSet`. Then make one
+      `archive::extract_members(file, format, &wanted, visit, on_error)` pass.
+      - `visit` runs `ContentMatcher::contains`. `true` emits `Found` for that member (in archive
+        order, which can differ from the name order). It returns `Ok(false)` once `cancel` is
+        set.
+      - `on_error` adds 1 to `unreadable`. That covers encrypted, unsupported and damaged
+        members, and `ContentError::Io`.
+      - Encrypted members (`PlannedMember::encrypted`) are not put in `wanted`. They add 1 to
+        `unreadable` directly.
+    - Nested archives are never opened.
+  - **Cancel** is checked before each directory entry, before each folder, and inside `contains`
+    before every read. Seeing it returns `Err(FindEnd::Stopped(stats))`.
+- **`ContentMatcher`.**
+  - **Hex:** `regex::bytes::RegexBuilder` on `(?-u)` followed by `\xHH` for every byte. Keep
+    `len - 1` bytes of overlap between chunks.
+  - **Text:**
+    1. Read the first chunk (up to `SAMPLE_LEN`) and `detect_with(sample, more_follows, ansi)`.
+    2. Skip `bom_len`.
+    3. `encoding.new_decoder_without_bom_handling()`, then `decode_to_string` for each chunk into
+       a `String` sized with `max_utf8_buffer_length`, with `last = true` on EOF.
+    4. Search with a `regex::Regex` of `regex::escape(needle)`, with `case_insensitive(!case_
+       sensitive)`.
+    5. Between chunks, keep the last `needle.chars().count()` characters as overlap (on a
+       `char_indices` boundary). Simple case folding maps one character to one character, so a
+       match is never longer than that.
+  - Both: an empty source is `Ok(false)`.
+- **`FindJob`.**
+  - The thread runs `walk::run` with a sink that batches `Found` items. It flushes them, and a
+    `Progress`, when 256 items are pending or 50 ms have passed since the last flush
+    (`REPAINT_INTERVAL`, compare/worker.rs), and calls `repaint` after each flush.
+  - At the end it flushes, sends `Finished`, and calls `repaint` once more.
+  - The `Drop`/`stop` semantics are `compare::worker::Job`'s (Q187).
+- **`find_go_to(index)`.**
+  1. Set `main_focus_request = true`.
+  2. If a dialog is open, return.
+  3. Run the dispatch preamble (end the Shift sweep; close the quick search and the three popups;
+     `cancel_path_edit` if editing). Use the same code `dispatch` runs, factored into a private
+     helper, not a copy.
+  4. `open_path_with_landing(self.active, &item.folder, Landing::Focus(item.name.clone()))`. An
+     `Err` goes to `show_error`.
+- **`open_path_with_landing`.** This extracts the routing `open_typed_path` already does for a
+  *real path*:
+  - archive (`archive_target` / `archive_candidates`) -> `navigate`;
+  - a UNC path under an open mount -> `navigate`;
+  - a UNC path with no mount -> `start_open(side, unc, None, landing)`;
+  - a local path -> `navigate`.
+
+  `open_typed_path` calls it with its current landing, so its tests stay unchanged. It does not
+  parse URLs, server-only UNC text or relative text: F50's results never produce those.
+- **`ui/find_view.rs::show_window`** follows `key_help_view::show_window`:
+  - Immediate viewport id `"find_files_window"`, title `Find Files`, `with_inner_size([760, 600])`,
+    `with_min_inner_size([560, 420])`.
+  - `find_focus_request` sends `ViewportCommand::Focus` to it and is cleared. The theme comes from
+    `ThemeSync`.
+  - A native close request, `FindAction::Close` or `Close` calls `state.close_find()`.
+  - `is_key_help_key` calls `state.open_key_help()` (T220).
+  - **Layout:**
+    - a `TopBottomPanel::bottom` hint bar;
+    - a `CentralPanel` holding the form (an `egui::Grid` for the two labelled fields), the inline
+      error, the buttons, the status, and the list.
+    - The form controls are `add_enabled(!running, ..)`.
+    - Start/Stop is one button slot. Start's click calls `find_start` and Stop's calls `find_stop`.
+  - **Results list.**
+    - One focusable widget over the list's rect: `ui.interact(rect, id, Sense::click())`. Here
+      `FOCUSABLE` is wanted, unlike the panels' rows.
+    - The rows are drawn with `ScrollArea::vertical().show_rows(ui, row_h, results.len(), ..)`.
+    - Row hit-testing turns the pointer's y into a row index.
+    - A click sets `cursor` and requests focus. A double-click calls `find_go_to`.
+    - `scroll_to_cursor` uses `ui.scroll_to_rect` on the cursor row, and is cleared after.
+    - Rows are `Label::new(shown).truncate()` with `on_hover_text(shown)`.
+  - **Keys** (read from this viewport's own input, before widgets are built):
+    - `map_find_key`;
+    - `Enter` means Start when a `TextEdit` of the form has focus or nothing is focused, and Go to
+      when the list widget has focus and `cursor` is `Some`. A focused button is left to egui
+      (F32);
+    - the list keys only act while the list has focus, through `find_move_cursor`, with
+      `page_rows` taken from the list's visible height.
+  - **Focus.**
+    - The first frame (`focus_mask`) requests focus on the mask field and selects its whole text
+      through `TextEditState` (F45.3's way), then clears `focus_mask`.
+    - The F32 tab order is egui's own traversal in the F50.3 order.
+  - **Status.** Built from `findfiles::status_text`. The second line is
+    `format::elide_path_front` against the available width.
+- **`ui/mod.rs`.**
+  - Each frame while `state.find.is_some()`: `state.poll_find()`, then `find_view::show_window`,
+    next to `key_help_view`. Not calling it is what closes the native window.
+  - While a search runs, the job's repaint callback drives frames. No `request_repaint_after` is
+    needed.
+  - `main_focus_request`: send `ViewportCommand::Minimized(false)` and `ViewportCommand::Focus` to
+    the root (`ctx.send_viewport_cmd_to(ViewportId::ROOT, ..)`), then clear it.
+  - The approved-exit path sets `state.find = None`, which drops the job.
+  - `has_work_in_progress` does not look at `find` (Q302).
+- **Keyboard (`ui/keys.rs`).**
+  - `map_key`'s exact-Alt branch gains `Key::F7 => Some(Command::FindFiles)`.
+    `map_command_line_key`'s exact-Alt branch gains the same (Q306).
+  - Their doc comments change "Alt+F6-F8 stay unmapped" to name F7 as F50's.
+  - `map_find_key` maps plain (`Modifiers::NONE`) keys only:
+    - `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End` to the list moves;
+    - `Enter` to `Enter`;
+    - `Escape` to `Close`.
+    It carries the KEY_HELP drift-guard doc line (5.23).
+  - Existing tests that assert Alt+F7 gives `None` change to `Some(FindFiles)`. Shift+Alt+F7 and
+    Ctrl+Alt+F7 stay `None`.
+- **KEY_HELP (F50.18).**
+  - `HelpContext::FindFiles` is added.
+  - The section `Find Files window (Alt+F7)` goes between `Compare (Shift+F2)` and `This window`.
+    Its rows are F50.18's, `Chords::Keys` against `map_find_key`.
+  - The coverage test gains `map_find_key` with modifiers `NONE` (as for `QuickSearch`).
+  - F44.4's section list in section 4 gains the title.
+- **Threading and safety.**
+  - The only new `unsafe` is the one-line `GetACP` call (no arguments, cannot fail), with a
+    `// SAFETY:` comment.
+  - Nothing on the UI thread touches the disk for F50. `validate` is lexical, and every `metadata`,
+    `read_dir`, `open` and archive read is on the worker.
+  - Go to's navigation already reads local folders synchronously, as every navigation does
+    (F1.10). Shares and archives are read in the background.
+- **Spacing invariant (F19.7).** The main window's layout does not change. The new window uses the
+  existing spacing tokens and the shared hint-bar pattern.
+- **Testing (headless, CLAUDE.md).**
+  - `textenc`, `mask`, `content` and `walk` are tested without any window or thread:
+    - tempdir trees built in the test;
+    - zip fixtures via the `zip` crate's writer (already a normal dependency since F45);
+    - 7z fixtures via `sevenz-rust2`'s dev-only `compress` feature;
+    - the ANSI page injected through `FindQuery::ansi` / `detect_with`.
+  - `FindJob` is tested with its `#[cfg(test)]` join handle, as `compare::worker` is.
+  - The window is tested through `CommanderApp::frame` with synthetic `RawInput`. A headless
+    `Context` embeds viewports, so the window's content is drawn inline. No real window opens and
+    no real input is sent.
+  - Access-denied folders are made with an ACL deny on Windows (`icacls`, as `ops::scan`'s
+    Windows-only tests use `Command`), and are skipped where that is not possible.
 
 ## 6. Tasks
 
@@ -22261,6 +23447,223 @@ ones most worth confirming with the user, since each could reasonably go the oth
     - with the drive menu open: no dialog opens;
     - Esc closes the dialog with no marks; Tab cycles field, OK, Cancel; OK is disabled for `;`.
   Deps: T249.
+
+### Tasks for F50 (Find Files, Alt+F7) (T251-T260)
+
+A user request, not in SPEC.md. F50 adds one crate, `encoding_rs` (T251 verifies it first,
+section 3). T251-T255 are egui-free. T256 touches `app.rs` and `ui/keys.rs` but draws nothing.
+T257-T259 touch `src/ui/**`, so they also need the ux-reviewer's APPROVE alongside the code review
+(CLAUDE.md). Q290-Q308 are the designer's judgment calls and are not yet confirmed by the user.
+T251-T259 may proceed on those assumptions. A change to any Q later is a follow-up task. **T260 (the
+hand check) needs the user's explicit permission, asked up front, before it starts (CLAUDE.md).**
+
+- [ ] T251 (F50): `textenc.rs` and the `encoding_rs` dependency (F50.10; Q295).
+  - First run `cargo info encoding_rs` and report:
+    - the version;
+    - the MSRV;
+    - that it is maintained;
+    - that section 3's API names exist.
+    Then add it as section 3 says. If any check fails, stop and report.
+  - `pub mod textenc;` with `Detected`, `detect`, `detect_with`, `system_ansi` (the `GetACP`
+    extern block, `#[cfg(windows)]`, `OnceLock`, and the code-page table of 5.27) and
+    `SAMPLE_LEN`.
+  - Unit tests (all through `detect_with` with a chosen `ansi`):
+    - `EF BB BF 41` -> UTF-8, bom 3; `FF FE 41 00` -> UTF-16LE, bom 2; `FE FF 00 41` -> UTF-16BE,
+      bom 2;
+    - BOM-less `A\0h\0o\0j\0 \0s\0v\0e\0t\0` (18 bytes) -> UTF-16LE. Its byte-swapped form ->
+      UTF-16BE. The same 8 pairs cut to 14 bytes -> not UTF-16 (the 16-byte minimum);
+    - `00 4D 5A 90 00 FF` -> `ansi`;
+    - plain ASCII, `68 C3 A9` and an empty slice -> UTF-8;
+    - `68 E9 6C 6C 6F` -> `ansi`;
+    - a 65,536-byte valid UTF-8 sample ending in the first byte of `é`, with
+      `more_follows = true` -> UTF-8. The same with `more_follows = false` -> `ansi`;
+    - a 64 KiB sample whose pairs are 30% (x, 0) -> not UTF-16 (the 40% threshold). 41% with 6%
+      (0, x) -> not UTF-16 (the 5% threshold);
+    - `system_ansi()` is one of the table's encodings (Windows), or Windows-1252 (elsewhere).
+  - No `src/ui/**` changes.
+  Deps: none.
+- [ ] T252 (F50): `findfiles/mask.rs`, name matching (F50.6, F50.7; Q292, Q293).
+  - `pub mod findfiles;` (with an empty `mod.rs` shell if T254 has not landed), `NameMatcher`,
+    `WildcardMask`.
+  - Unit tests, F50.6's and F50.7's examples as name lists:
+    - `*.txt` matches `a.txt` and `b.TXT`, not `a.txt.bak` or `txt`;
+    - `?.txt` matches `a.txt`, not `ab.txt` or `.txt`;
+    - `*.txt; *.md` matches `f.md`. `;;` and `  ;  ` act as `*`, and so does an empty mask;
+    - `*.*` matches `README` and `.gitignore`;
+    - `te` matches `Text` and `latest.log`. `Ž*` matches `žltý.txt`;
+    - `a[1].txt` matches only `a[1].txt`. `a.c` does not match `abc` (`.` is literal);
+    - regex `^[ab]\.` matches `b.TXT`. `\.(md|log)$` matches `c.log`. `[` gives
+      `The regular expression is not valid.`;
+    - `?` matches one non-ASCII character (`ž.txt` with `?.txt`).
+  - No `src/ui/**` changes.
+  Deps: none.
+- [ ] T253 (F50): `findfiles/content.rs`, the content matcher (F50.9-F50.11; Q296-Q298).
+  - `ContentNeedle`, `parse_hex`, `ContentMatcher`, `ContentError`, as 5.27 describes.
+  - Unit tests over in-memory readers (`std::io::Cursor`, plus a reader that returns 1-7 bytes
+    per call to shake out boundary bugs):
+    - `parse_hex`: `4D 5A 90`, `4d5a90` and `4D5A 90` give the same bytes. `4D 5`, `4G`, `0x4D`,
+      `4D,5A` and an empty or whitespace-only string give `Err`;
+    - Hex `4D 5A 90` in `00 4D 5A 90 00 FF` is true. `5A 4D` is false;
+    - Text, with `ansi` = Windows-1250 and then Windows-1252: each F50.10 example. That covers
+      UTF-8 `Hello` with and without case sensitivity, UTF-16LE `svet` with a BOM and without
+      one, `kôň` in 1250 (true) and 1252 (false), and `MZ` in `d.bin`'s bytes;
+    - `KÔŇ` (not case sensitive) finds `kôň`;
+    - the chunk boundary: 65,534 `x` then `needle`, true in Text and in Hex. A UTF-16LE file
+      whose needle straddles 65,536, true. A CP1250/UTF-8 multi-byte character split exactly
+      at the boundary, true;
+    - lossy UTF-8: 70,000 `a`, `FF`, `end`. `end` is true, and `a\u{FFFD}` is not special-cased
+      (document what it gives);
+    - an empty reader is false. A cancel flag already set gives `Err(Cancelled)` before any
+      read. A reader returning an I/O error gives `Err(Io)`.
+  - No `src/ui/**` changes.
+  Deps: T251.
+- [ ] T254 (F50): `findfiles/mod.rs` and `walk.rs` for real folders (F50.5, F50.8, F50.13 for
+  folders, F50.15's texts; Q291, Q294, Q302, Q305).
+  - Every `findfiles/mod.rs` item of 5.27 except `FindWindow`'s `job` type, which may be a
+    placeholder until T255. That covers `FindForm` (+ `Default` = F50.3's defaults),
+    `FindForm::validate`, `FindQuery`, `FoundItem`, `FindStats`, `FindEnd`, `FindMsg`,
+    `FindStatus` and `status_text`.
+  - `walk::run` for real folders (archives come in T255, so `archives` is ignored for now).
+  - Tests (`tests/findfiles.rs`, on a tempdir copy of F50's example tree minus `docs.zip`, with a
+    `docs.zip` placeholder file holding random bytes):
+    - each F50.6 and F50.7 example, results *in order*;
+    - subfolders off;
+    - content `hello` (`a.txt`, `sub\e.txt`). With content on, folders are never results;
+    - `FoundItem` fields for `C:\...\sub\Text\` (folder = `...\sub`, name = `Text`, `is_dir`, and
+      `shown` ends with the separator);
+    - `checked`: 7 for `*.txt`;
+    - a directory junction to the root's parent is a name candidate and is not entered (Windows
+      only: `mklink /J` via `Command`, as `ops::scan`'s tests do);
+    - an access-denied subfolder adds 1 to `unreadable` and the walk goes on (Windows only,
+      `icacls` deny. Restore the ACL in a guard);
+    - cancel set from the sink after the first `Found` gives `Err(Stopped)` with `found == 1`;
+    - root failures: a missing root, a plain file root (`is not a folder.`);
+    - `validate`: every F50.5 step's exact text, in order (two errors at once give the earlier
+      one). `C:\t\..\t\` resolves to `C:\t`. `"C:\t"` loses its quotes. `\\srv` gives F23.14's
+      text. `sftp://h/x` gives the remote text. `docs` gives the full-path text;
+    - `status_text`: F50.15's examples, including `1,234` grouping, the unreadable suffix,
+      `Stopping...` and `Crashed`.
+  - No `src/ui/**` changes.
+  Deps: T252, T253.
+- [ ] T255 (F50): archives in `walk.rs` (F50.12, F50.13 for archives; Q299).
+  - The "Searching an archive" and archive-root rules of 5.27, reusing `archive::read_index`,
+    `ArchiveIndex::list`/`member`, `archive::extract_members`, `app::archive_path` and
+    `archive_candidates` unchanged.
+  - Tests (`tests/findfiles.rs`, fixtures written by the test):
+    - F50.12's three example result lists on the full example tree, in order, with `checked`
+      = 9 for `*.txt`;
+    - the same tree with `docs.7z` instead (7z fixture);
+    - with archives off, `docs.zip` is only a file;
+    - the raw bytes of a *Stored* zip whose member contains `hello` make the `.zip` itself a
+      result too (document this edge);
+    - an encrypted zip member counts as unreadable when content is on, and its name still
+      matches when content is off. A corrupt `.zip` counts as unreadable, and the walk goes on;
+    - a nested `inner.zip` member matches by name and is not opened;
+    - the archive root: `...\docs.zip` and `...\docs.zip\img` as roots, with archives *off*;
+      `...\docs.zip\nope` gives `The directory "..." does not exist.`;
+      `...\docs.zip\readme.txt` gives `"..." is not a directory.`;
+    - `FoundItem::folder` for `docs.zip\img\x.png` is the archive path `...\docs.zip\img`;
+    - cancel during `extract_members` stops it.
+  - No `src/ui/**` changes.
+  Deps: T254.
+- [ ] T256 (F50): `FindJob` and the `AppState` side (F50.1-F50.3, F50.5, F50.15-F50.17; Q290,
+  Q300, Q301, Q303, Q306).
+  - `findfiles/worker.rs` (`FindJob`), `Command::FindFiles`, the dispatch arm, and every 5.27
+    `AppState` addition including `open_path_with_landing` (`open_typed_path` refactored onto it).
+  - `ui/keys.rs` only: Alt+F7 in `map_key` and `map_command_line_key` (and their tests). No
+    drawing yet.
+  - Tests:
+    - `FindJob` (unit, via the test join handle): messages arrive as `Found` batches, then
+      `Finished(Done)`. Dropping the job stops the thread within 2 s on a 5,000-file tree.
+      `stop()` gives `Finished(Stopped)`;
+    - `tests/app.rs`:
+      - `dispatch(FindFiles)` opens `find` with F50.3's defaults and the active panel's shown
+        root (local, archive panel, share-list `\\srv`);
+      - a second `dispatch` only sets `find_focus_request`;
+      - `dispatch` with a dialog open does nothing;
+      - `close_find` then `open_find` keeps the form except the root;
+      - `find_start` with an invalid form sets `error` and starts nothing. A valid one clears the
+        old results;
+      - `poll_find` loop until `Ended`: the results equal T254's list for `*.txt`;
+      - `find_go_to`:
+        - on a local file: the active panel's path and cursor name, `main_focus_request` set,
+          marks cleared, `find` still `Some`;
+        - on an archive member (the archive opens in the background, then the cursor lands);
+        - with a dialog open: nothing but `main_focus_request`;
+        - with a quick search and the bookmark popup open: both closed first;
+        - on a deleted file: cursor row 0. On a deleted folder: F1.11's Error;
+      - `open_typed_path`'s existing tests are unchanged and pass;
+    - `map_key(F7, ALT)` and `map_command_line_key(F7, ALT)` give `Some(FindFiles)`.
+      Shift+Alt+F7, Ctrl+Alt+F7 and the plain F7 mapping are unchanged.
+  - KEY_HELP's two new rows (`Panels`, `Command line`) land here too, so the coverage test stays
+    green. The new window section comes with T258.
+  - No drawing in `src/ui/**` (keys.rs and key_help.rs data only). The ux-reviewer is not needed.
+  Deps: T255.
+- [ ] T257 (F50): The Find Files window: form, buttons and status (F50.2-F50.5, F50.15, F50.17).
+  - `ui/find_view.rs::show_window` without the results list's interaction. The list's area may
+    show the rows read-only. Wire it into `ui/mod.rs` with `poll_find` and `main_focus_request`.
+  - Headless tests through `CommanderApp::frame` (synthetic `RawInput`, embedded viewport):
+    - Alt+F7 shows the form, with the mask focused and its text selected;
+    - the defaults are drawn ticked or unticked as F50.3 says;
+    - `Containing:` unticked disables the needle field, the radios and `Case sensitive`, and
+      `Hex` disables `Case sensitive`;
+    - Enter in the mask field starts the search. Its status reaches `Done: ...`, as later frames
+      poll it;
+    - an invalid regex shows the inline error, in `error_text`;
+    - while running, the form is disabled and `Stop` is shown. Clicking it gives `Stopping...`,
+      then `Stopped: ...`;
+    - Esc closes the window and drops the job. The close button does the same;
+    - F1 opens the Keyboard shortcuts window;
+    - `main_focus_request` sends `Focus` to the root viewport;
+    - Tab walks the enabled controls in F50.3's order and wraps.
+  - Needs ux-reviewer APPROVE (layout, spacing, disabled states, texts).
+  Deps: T256.
+- [ ] T258 (F50): The results list, its keys, Go to, and KEY_HELP (F50.4, F50.14, F50.16, F50.18).
+  - The focusable list widget, `show_rows`, the cursor, scroll-to-cursor, tooltips,
+    `map_find_key` + `FindAction`, `find_move_cursor`, and the `Find Files window (Alt+F7)`
+    KEY_HELP section with `HelpContext::FindFiles` and the coverage-test addition.
+  - Headless tests:
+    - rows appear while the search runs (a slow fake job, or a large tree with throttling
+      observed across frames). The list does not jump when rows are appended;
+    - a click puts the cursor on the row. Down/Up/PageDown/End move it, and End scrolls the last
+      row into view;
+    - Down with no cursor goes to row 0;
+    - Enter with the list focused and a double-click both reach `find_go_to` with the right
+      index. Enter in the mask field still starts a search;
+    - a 100,000-row list lays out only the visible rows (count the painted row labels);
+    - the full path shows as a tooltip for a truncated row;
+    - KEY_HELP's coverage test passes, and the section sits before `This window`.
+  - Needs ux-reviewer APPROVE.
+  Deps: T257.
+- [ ] T259 (F50): Rendering check of the window (F50.3, F50.14, F50.15).
+  - An offscreen render (headless, the CLAUDE.md way, to a PNG under the scratchpad, never the
+    real screen) of the window in Light and Dark. Show it:
+    - idle;
+    - running, with the two-line status;
+    - ended, with 30 results and the cursor on one;
+    - with the inline error;
+    - in the minimum 560 x 420 size.
+  - The ux-reviewer checks those against F19.7's spacing and F50.3's order, and files any fixes
+    as follow-up tasks.
+  - No code changes unless the review asks for them (then they are this task's diff).
+  Deps: T258.
+- [ ] T260 (F50): Hand check on real data (F50.10, F50.12, F50.13, F50.15, F50.16; Q295, Q302).
+  - **Only with the user's explicit permission, asked up front for this check (CLAUDE.md).** It
+    launches the real app. Use scratch folders and the user's own choice of real folders.
+  - Check:
+    - Alt+F7 in a large real folder (for example a source tree) streams results, and Stop works
+      quickly;
+    - a text search finds:
+      - a phrase with Central European characters in a real ANSI (1250) file;
+      - a phrase in a Notepad "Unicode" (UTF-16LE) file;
+      - a phrase in a UTF-8 file;
+    - a hex search finds `4D 5A` in `.exe` files;
+    - archives on finds a member inside a real `.zip` and a real `.7z`, and Go to lands on it;
+    - a search on an open SMB share works, and Go to lands there;
+    - closing the window mid-search, and quitting the app mid-search, both close at once.
+  - Record the results here. If any check fails, file a follow-up task rather than marking T260
+    done.
+  Deps: T258.
 
 ## 7. Open questions (resolved)
 
