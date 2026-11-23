@@ -205,7 +205,8 @@ Explorer shows under "Show more options", because the compact Windows 11 menu ha
   folder is typed in and the file is always `settings.toml` (Q38).
 - Theme properties other than colours: no fonts, font sizes, row height, icons or transparency
   (Q33). No importing or exporting theme files (Q34).
-- Shift+click / Shift+Home / Shift+End range marking, and mark-by-mouse-drag (Q24).
+- Shift+Home / Shift+End range marking, and mark-by-mouse-drag (Q24). *(F48: Shift+click range
+  marking is no longer a non-goal, see F48.)*
 - Case-sensitive quick search, wildcard (`*`/`?`) quick search, and quick search across both
   panels (Q27, Q32).
 - Reading or writing the reference app's own configuration files or formats.
@@ -533,6 +534,22 @@ Explorer shows under "Show more options", because the compact Windows 11 menu ha
 - Running shell extensions in a separate process to protect the app from a crashing extension
   (Q273).
 - Context menus on macOS and Linux (Q261).
+
+**Non-goals added with F47-F49 (empty-area click, Shift+click, Num+/Num-):**
+- Anything a click on the empty list area does beyond activating the panel. There is no "go to
+  the parent folder" on a double-click there, no unmarking, and no menu on a left click (Q276).
+- Activating a panel by clicking its path header, column header or status line (Q276).
+- Explorer's fixed-anchor Shift+click, where a second Shift+click shrinks or moves the range, and
+  Shift+click unmarking rows. Shift+click only ever adds marks (Q277, Q278).
+- Shift+click range marking in the inactive panel (Q279), Ctrl+Shift+click as its own gesture
+  (it stays Ctrl+click), and Shift+Home/Shift+End (Q24 stands for those).
+- Marking by mouse drag (Q24 stands).
+- Total Commander's wider mask syntax: `|` exclude lists, `*\` folder masks, saved selection
+  sets, and selecting by file contents, date or size (Q283).
+- Marking or unmarking folders with Num+/Num- (Q284), and marking in subfolders (Q285).
+- A mask history drop-down, and remembering the mask after the app exits (Q282).
+- Ctrl+Num+ (mark all), Ctrl+Num- (unmark all), Num* (invert), and any non-keypad key for
+  Num+/Num- (Q287).
 
 ## 2. Reference analysis
 
@@ -1806,6 +1823,56 @@ Not observed: the wording for several items or for directories, a permanent-dele
   Dolphin extensions are each that file manager's own plugin system, not a menu another program
   can host.
 
+### 2.40 Empty-area click, Shift+click and Num+/Num- (F47, F48, F49). Source: the user's requests only
+- **Nothing in SPEC.md or `reference/` covers them.** There is no screenshot, note or sample of
+  any of the three. The user, who owns Total Commander and compares against it directly, asked
+  for them out loud, verbatim:
+  - F47: "when I click on the empty space in a pane, it should act like a pane select";
+  - F48: "when I shift click on a file, it should select all files from active up to the file I
+    clicked";
+  - F49: "add +- (numeric keyboard) as default mappings for a new feature, de/select based on the
+    wildcards e.g. *.jpg should select all jpg files in the folder".
+- **Where the behaviour comes from.** The user's wording, plus this app's own existing rules,
+  which the new gestures must not contradict:
+  - F1.10 and F27.3: a click moves the cursor and activates the panel;
+  - F1.12 and T87: Ctrl+click activates the panel first, then toggles the mark;
+  - F7: keyboard Shift-marking, with its sweep model (F7.4);
+  - F46.1 and F46.14: what counts as the "empty area" of a list, and that a left click there did
+    nothing until now;
+  - F2, F45 and F32: how this app's small text-input dialogs look and take the keyboard;
+  - F8.4: how this app compares names (full name, Unicode lowercase).
+  The reference app is not looked at for any of the three, and its binary is never decompiled or
+  disassembled (CLAUDE.md). Where the design matches what Total Commander is widely known to do
+  (Num+/Num- opening a mask dialog, `;`-separated masks, `*.*` matching every file), that comes
+  from the user's description and general knowledge of the program, not from the binary. The
+  dialog's title, wording and layout are this app's own, not Total Commander's.
+- **Inputs and outputs.**
+  - F47. Input: a left click on the empty part of a panel's list below the last row (F46.1's
+    area). Output: that panel becomes active. Nothing else changes.
+  - F48. Input: Shift held during a left click on a row of the active panel. Output: every row
+    from the cursor row to the clicked row, both included, is marked (`[..]` excepted), and the
+    cursor moves to the clicked row.
+  - F49. Input: Num+ or Num- with the panels focused, then one or more `;`-separated wildcard
+    masks in a modal dialog, then OK. Output: every file row of the active panel whose name
+    matches any mask is marked (Num+) or unmarked (Num-).
+- **Under-documented, so assumed:**
+  - which parts of a panel count as "empty space" (Q276);
+  - toggle versus always-mark, and additive versus replacing, for Shift+click (Q277);
+  - the anchor for repeated Shift+clicks (Q278);
+  - Shift+click in the inactive panel, Ctrl+Shift+click and Shift+double-click (Q279, Q280);
+  - modal versus non-modal for the mask dialog (Q281);
+  - the dialog's prefill (Q282);
+  - the exact mask syntax (Q283);
+  - whether folders are matched (Q284), and whether subfolders are (Q285);
+  - telling the keypad's `-` from the main-row `-` (Q286);
+  - Num+/Num- while the quick search or the command line has the keyboard (Q287).
+- **A keyboard fact that shapes F49 (Q286).** egui 0.36.2's winit bridge
+  (`egui-winit` 0.36.2, `key_from_key_code`, a dependency, not the reference app) reports the
+  keypad's `+` as logical `Key::Plus` with physical `Key::Plus`, which no other key gives. It
+  reports the keypad's `-` as `Key::Minus` with physical `Key::Minus`, which is exactly what the
+  main-row `-` key gives on layouts where that key sits in the US position (US, UK). It drops
+  winit's key `location`, so nothing in egui's input tells those two apart.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -2121,6 +2188,30 @@ both read from any `Read + Seek`, so a local path and a UNC path work the same w
     (5.25).
   - `dnd/windows.rs`'s `hresult_reason` and `wide_path` helpers are reused, so F46's error texts
     read the same as F39.9's.
+
+**F47-F49 add no dependency.**
+
+- **The wildcard matcher (F49) is about 25 lines of our own, in the new egui-free `src/mask.rs`
+  (Q288).**
+  - The syntax is only `*` (any run of characters, including none and including dots) and `?`
+    (exactly one character), compared case-insensitively (F49.5). That is the classic two-index
+    backtracking match over two `Vec<char>`s, with no failure path and nothing to compile.
+  - *`regex` (already a dependency, used by F8) was considered.* Translating a mask to
+    `(?is)^...$` with `regex::escape` for every literal character works, but adds an escaping
+    step that must be right for every character, a fallible `Regex::new` per mask that the code
+    then has to handle without `unwrap`, and compiled-regex size limits, for no gain. F8's regex
+    mode is a different syntax for a different feature, and the two should not share an engine
+    by accident.
+  - *`globset` was rejected.* It is a new dependency, and its `[...]` classes and `{a,b}`
+    alternation would misread legal Windows names: `photo[1].jpg` typed as a mask would not
+    match the file `photo[1].jpg`. In F49, `[`, `]`, `{` and `}` are ordinary characters.
+  - *`wildmatch` was rejected.* It is a new dependency for the same 25 lines, and its
+    case-insensitive mode would still need F8.4's Unicode-lowercase rule checked against it.
+- **No crate for the keypad keys.** egui's own `Event::Key { physical_key, .. }` already tells
+  the keypad's `+` apart (2.40). The keypad's `-` cannot be told apart through egui, and a
+  Windows keyboard hook just for that is not worth its cost (Q286).
+- **F47 and F48 are pure wiring.** They use egui's existing `Response::clicked()` and the Shift
+  modifier `panel_view::show` already reads for F46.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -2533,6 +2624,9 @@ Acceptance criteria:
   The cursor row is scrolled into view (F1.8).
 - F7.7 Up/Down/PageUp/PageDown without Shift behave exactly as before (F1.8). Ctrl+ or Alt+
   arrows do nothing new. Shift+Home, Shift+End and Shift+click are not mapped (Q24).
+  *(F48: Shift+click is now mapped. It marks a range from the cursor row to the clicked row, with
+  its own always-mark rule rather than this section's sweep, see F48. Shift+Home and Shift+End
+  stay unmapped.)*
 - F7.8 Only the active panel is affected. The keys are ignored while a dialog is open. If a quick
   search is open, it closes first (F8.11) and then the shift-select runs.
 
@@ -2559,6 +2653,8 @@ Acceptance criteria:
   search runs again. This applies with or without Alt held, and includes space and characters
   typed with AltGr (Q25, Q26). Typed characters are never handled as commands while the search is
   open. For example, Space adds `" "` and does not toggle a mark.
+  *(F49: this includes the keypad's `+` and `-`. While the search is open they are typed into the
+  query, not Num+/Num- (Q287).)*
 - F8.3 While open, the active panel's status line is replaced by a quick-search line
   `<Mode>: <query>`, where Mode is `Prefix`, `Substring` or `Regex` (for example `Prefix: co`).
   It reverts to the status line when the search closes.
@@ -2826,6 +2922,9 @@ Acceptance criteria:
   typing also goes into the field. Space alone still toggles the mark (F1.12), and Alt+typing
   still starts a quick search (F8.1). Clicking the field also gives it focus. Example: with the
   panels focused, typing `cd src` fills the field with `cd src`.
+  *(F49: with the panels focused, the keypad's `+` and `-` open the Mark/Unmark dialog instead.
+  On layouts where the main-row `-` sits in the US position (US, UK), that key does too, because
+  egui cannot tell it from the keypad's (Q286). The main-row `+` still starts the command line.)*
 - F12.3 While the field has focus, keys go to the field and never to the panels. This covers
   typing, Backspace, Delete, the arrows, Home/End, Space, Insert and the F-keys, so for example
   Delete never deletes files and Backspace never goes up. The exceptions keep their panel
@@ -8376,7 +8475,8 @@ Acceptance criteria:
   and runs, a right-click does F46.2, and nothing else happens (`NoShellMenu`, 5.25).
 - F46.14 **Unchanged.**
   - Left click, double-click, Ctrl+click and left-button drag (F1.10, F1.12, F38, F39). A left
-    click on the empty list area still does nothing.
+    click on the empty list area still does nothing. *(Changed by F47: a left click on the empty
+    list area now activates the panel, and does nothing else. F48 adds Shift+click on rows.)*
   - Every key, including F44's list, because no key is added.
   - F5-F8 with their dialogs and jobs, the operations strip, and the Queue window.
 
@@ -8561,6 +8661,331 @@ answer:
     checks it by hand.
   - *Alternatives:* no flush, accepting the loss; flush only if a `copy`/`cut` verb ran this
     session.
+
+### F47 - A click on a panel's empty area activates the panel (user request, not in SPEC.md)
+Source: the user's request (2.40). Nothing in `reference/` covers it. It reverses F46.14's "a left
+click on the empty list area still does nothing". The mechanism is in 5.26. The tasks are T246
+and T247.
+
+Acceptance criteria:
+- F47.1 **Where.** The empty area is exactly F46.1's: the part of a panel's list below the last
+  row, when the rows do not fill the list. In a panel with no rows at all, the whole list area is
+  empty area. The scroll bar never counts. When the rows fill the list there is no empty area,
+  and nothing changes.
+- F47.2 **What a left click there does.** Exactly the "activate" half of a plain row click
+  (F1.10), and nothing else:
+  - the panel becomes active (its path header is highlighted, and its cursor is drawn, F1.9);
+  - a Shift sweep ends (F7.4) and a quick search closes (F8.11);
+  - the cursor does **not** move, in either panel;
+  - marks never change, in either panel;
+  - no menu, no dialog and no message appears.
+  The click counts on release, over the area where it was pressed (egui's `clicked()`, the same
+  rule as rows). A press that moves further than egui's click distance does nothing.
+- F47.3 **Modifiers and double-click.** Ctrl+click, Shift+click, Alt+click and a double-click on
+  the empty area all do exactly F47.2. A double-click does not go to the parent folder and does
+  not open anything (Q276).
+- F47.4 **Already active.** A click on the empty area of the panel that is already active leaves
+  that panel active, and still ends a Shift sweep and closes a quick search, as a click on a row
+  of the active panel does.
+- F47.5 **Other state.**
+  - A modal dialog is open: nothing happens, as for every click (F1.10).
+  - The drive menu, the bookmark popup or the history popup is open, or the path field is in
+    edit mode: the click first does what a click outside them already does (F20.5, F24.8, F30,
+    F23.2), unchanged, and then F47.2 happens, exactly as a click on a row does today.
+  - The command line has focus: it loses focus and keeps its text, as for a click on a row
+    (F12.3).
+  - Archive panels (F40), remote panels (F41), share lists (F23.14) and a panel whose navigation
+    is pending (F23.9) behave the same as a local folder.
+- F47.6 **Examples.** The right panel is active. The left panel shows `C:\t` with rows
+  `0:[..] 1:a.txt`, the cursor on row 1, and `a.txt` marked. The list has room for many more
+  rows.
+  - Click below `a.txt` in the left panel: the left panel is active, its cursor is still on row 1,
+    and `a.txt` is still marked. The right panel's cursor and marks are unchanged.
+  - With a quick search open in the right panel, the same click closes the search and activates
+    the left panel.
+- F47.7 **Unchanged.** A right-click on the empty area (F46.4's background menu), every click on
+  a row, drag and drop (F39; a press-and-drag that starts on the empty area drags nothing), and
+  every key.
+
+### F48 - Shift+click marks a range (user request, not in SPEC.md)
+Source: the user's request (2.40). Nothing in `reference/` covers it. It lifts the "Shift+click
+is not mapped" part of F7.7 and Q24. The mechanism is in 5.26. The tasks are T246 and T247.
+
+Definitions: `c` = the clicked panel's cursor row at the moment of the click, `r` = the clicked
+row.
+
+Acceptance criteria:
+- F48.1 **Shift+click on a row of the active panel.**
+  - Every row from `min(c, r)` to `max(c, r)`, both included, is set to marked. It is never
+    toggled: a row in the range that is already marked stays marked (Q277).
+  - `[..]` is skipped. It never gets marked, as in F7 and F1.12.
+  - Marks outside the range are kept (Q277).
+  - The cursor moves to `r`, and the row is scrolled into view (F1.8).
+  - A Shift sweep ends and a quick search closes, as for any click (F7.4, F8.11).
+  - Shift+click on the cursor row itself (`r == c`) marks that row only (unless it is `[..]`).
+- F48.2 **The anchor.** The anchor is always the cursor row at the moment of the click. So after
+  a Shift+click the next Shift+click extends from the row just clicked, not from the first
+  anchor, and it never unmarks anything (Q278).
+- F48.3 **Shift+click on the inactive panel** acts exactly as a plain click there (F1.10): the
+  panel becomes active and the cursor moves to `r`. No marks change (Q279). A second Shift+click,
+  now in the active panel, marks a range from that row.
+- F48.4 **Other modifiers and gestures** (Q280).
+  - Ctrl+Shift+click is Ctrl+click (F1.12): Ctrl wins, as it does today.
+  - Shift+double-click: the first click marks the range (F48.1) and the double-click then acts
+    like Enter on `r` (F1.10, F38), as Ctrl+double-click already toggles and then opens.
+  - Shift+right-click is unchanged (F46.5's extended menu). Its F46.2 step does not mark.
+  - A Shift+press that moves further than the drag threshold starts a drag (F39.6), which never
+    marks, as today.
+  - Shift+click on the empty area is F47.
+- F48.5 **Share lists.** In a share list (F23.14) nothing can be marked, so Shift+click acts as a
+  plain click there: the panel becomes active and the cursor moves to `r`.
+- F48.6 **Other state.** As F47.5: nothing while a modal dialog is open; the popups and the path
+  field first do what a click outside them does; the command line loses focus and keeps its text.
+  Archive panels and remote panels mark normally, as Insert does there.
+- F48.7 **Status line and targets.** The status line (F1.14) and operation targets (F1.13) reflect
+  the new marks straight away.
+- F48.8 **Examples.** The left panel is active and shows rows
+  `0:[..] 1:[docs] 2:a.txt 3:b.jpg 4:c.JPG 5:d.png 6:e`, with no marks unless stated.
+  - Cursor 2, Shift+click `d.png` (5): `a.txt`, `b.jpg`, `c.JPG`, `d.png` are marked, and the
+    cursor is on 5.
+  - Cursor 5, Shift+click `[docs]` (1): rows 1-5 are marked, `[docs]` included, and the cursor is
+    on 1.
+  - Cursor 0 (`[..]`), Shift+click `a.txt` (2): `[docs]` and `a.txt` are marked, and `[..]` is
+    not.
+  - Cursor 2 with `b.jpg` already marked, Shift+click `c.JPG` (4): `a.txt`, `b.jpg`, `c.JPG` are
+    marked. `b.jpg` stays marked.
+  - Cursor 2 with `e` marked, Shift+click `b.jpg` (3): `a.txt` and `b.jpg` are marked, and `e`
+    stays marked.
+  - Cursor 2, Shift+click `d.png`, then Shift+click `b.jpg`: after the first click rows 2-5 are
+    marked and the cursor is on 5. The second click marks rows 3-5 (already marked) and the
+    cursor is on 3. Nothing is unmarked.
+  - Cursor 3, Shift+click `b.jpg` (3): only `b.jpg` is marked.
+  - The right panel is inactive with its cursor on row 1. Shift+click its row 4: the right panel
+    is active, its cursor is on 4, and nothing is marked in either panel.
+- F48.9 **Unchanged.** Plain click, Ctrl+click and double-click (F1.10, F1.12), the keyboard
+  Shift-marking (F7, including its sweep model), and every key.
+
+### F49 - Mark and unmark files by wildcard mask (Num+ / Num-) (user request, not in SPEC.md)
+Source: the user's request (2.40). Nothing in `reference/` covers it. The matcher is in the new
+`src/mask.rs`. The mechanism is in 5.26. The tasks are T248-T250.
+
+Num+ (the keypad's plus key) opens a small modal dialog that asks for one or more wildcard masks
+and then marks every file in the active panel whose name matches one of them. Num- (the keypad's
+minus key) does the same, but unmarks.
+
+Acceptance criteria:
+- F49.1 **Invocation.**
+  - Num+ with no modifiers (exact `Modifiers::NONE`), while the panels have the keyboard, runs
+    `Command::MarkGroup`. Num- runs `Command::UnmarkGroup`.
+  - Num+ is recognised by egui's physical key (2.40). The main-row `+` (Shift+`=` on a US layout,
+    the unshifted `+` key on a Slovak or Czech layout) is not Num+ and keeps its F12.2 meaning: it
+    starts the command line.
+  - Num- is recognised as the key egui reports as `Key::Minus` with physical `Key::Minus`. On
+    layouts where the main-row `-` sits in the US position (US, UK), that key is indistinguishable
+    in egui and so also opens the Unmark dialog while the panels have the keyboard. On layouts
+    that put `-` elsewhere (Slovak, Czech, German, French), the main-row `-` keeps its F12.2
+    meaning (Q286).
+  - The key's own typed character is never also handled: Num+ never adds `+` to the command line,
+    and the dialog's field opens with its prefill only.
+  - NumLock does not matter.
+  - Like every command, it ends a Shift sweep first (F7.4).
+  - It does nothing while a modal dialog is open (inside one, the keys type into a focused field
+    as usual), while the drive menu, the bookmark popup or the history popup is open (they take
+    every key), or while the path field has focus.
+  - While the command line has focus, Num+ and Num- type `+` and `-` into it (F12.3) (Q287).
+  - While a quick search is open, Num+ and Num- type `+` and `-` into the query, as every typed
+    character does (F8.2). They do not close the search (Q287).
+  - Ctrl+Num+, Ctrl+Num-, Shift+Num+ and so on are not mapped (Q287).
+- F49.2 **Refusal.** In a share list (F23.14), where nothing can be marked, Num+ and Num- do
+  nothing and no dialog opens (the existing `is_blocked_in_share_list` guard). Archive panels
+  (F40) and remote panels (F41) are not refused: marking works there as with Insert.
+- F49.3 **The dialog.** A modal dialog in the shared modal frame (5.4), like F2's and F45's. From
+  top to bottom:
+  - the title: `Mark files` for Num+, `Unmark files` for Num-;
+  - the prompt: `Mark the files whose names match (for example *.jpg;*.png):`, or with `Unmark`
+    for Num-. It wraps like every modal prompt;
+  - one text field, prefilled (F49.7), focused, and fully selected when the dialog opens (as F3.1);
+  - the buttons `OK` and `Cancel`.
+  There is no error line: the only invalid input is an empty one, which disables OK (F49.4). The
+  modal's width rules and spacing are the existing ones (F19.7).
+- F49.4 **Keys and mouse in the dialog** (F32 unchanged).
+  - Tab order: the field, OK, Cancel. It wraps, and Shift+Tab goes backwards (F32.2).
+  - Enter: OK while the field has focus or nothing has focus. Enter on a focused button presses
+    that button (F32.4).
+  - Esc and Cancel close the dialog. Nothing is marked or unmarked, and the remembered mask
+    (F49.7) does not change.
+  - OK is disabled, and Enter does nothing, while the field holds no mask at all: it is empty, or
+    only spaces and `;` (F2.4's rule).
+- F49.5 **The mask syntax** (Q283).
+  - The field's text is split at `;`. Each part is trimmed of surrounding whitespace, and empty
+    parts are dropped. A name that matches any remaining part matches.
+  - In a part, `*` matches any run of characters, including none and including dots. `?` matches
+    exactly one character. Every other character, including `[`, `]`, `{`, `}`, `.` and `|`,
+    matches only itself.
+  - A part must match the whole name, not a piece of it: `jpg` matches only a file called
+    exactly `jpg`.
+  - The part `*.*` matches every name, including names with no dot (`e`, `README`). This is the
+    Windows convention. Every other part is matched literally: `*.` matches only names ending in
+    a dot.
+  - Matching is on the entry's full name including the extension (`b.jpg`, never the bracketed
+    or split display form), and case-insensitive with Unicode lowercase, as F8.4.
+- F49.6 **What OK does.**
+  - Every row of the active panel that is a file (`EntryKind::File`) and whose name matches is
+    set to marked (Num+) or unmarked (Num-). It is set, not toggled.
+  - Folders and `[..]` are never marked or unmarked by F49 (Q284).
+  - Only the rows the panel lists now, in its current folder. Subfolders are not looked into, and
+    the file system is not read (Q285).
+  - Marks on rows that do not match are unchanged, in both panels.
+  - The cursor does not move, in either panel.
+  - No match: nothing changes, and no message appears. The dialog closes.
+  - The dialog closes, and the status line (F1.14) and operation targets (F1.13) reflect the new
+    marks straight away.
+  - A job that refreshes the panels while the dialog is open (F1.16) does not matter: the marks
+    are applied to the rows the panel lists when OK is pressed.
+- F49.7 **The remembered mask** (Q282).
+  - The field is prefilled with the mask last confirmed with OK in this session, by either Num+
+    or Num-, exactly as it was typed. Before the first OK it is `*.*`.
+  - It is not written to the settings file. Each run of the app starts with `*.*`.
+- F49.8 **Examples.** The left panel is active and shows rows
+  `0:[..] 1:[docs] 2:a.txt 3:b.jpg 4:c.JPG 5:d.png 6:e 7:photo[1].jpg`, the cursor on row 2, no
+  marks.
+  - Num+: the `Mark files` dialog opens with `*.*` selected. Typing `*.jpg` replaces it. Enter:
+    `b.jpg`, `c.JPG` and `photo[1].jpg` are marked, and the cursor stays on row 2.
+  - Num+, `*.jpg;*.png`: `b.jpg`, `c.JPG`, `d.png`, `photo[1].jpg`.
+  - Num+, ` *.png ; ; *.JPG `: the same four.
+  - Num+, `*.*` (or `*`): `a.txt`, `b.jpg`, `c.JPG`, `d.png`, `e`, `photo[1].jpg`. `[docs]` is not
+    marked.
+  - Num+, `?.txt`: `a.txt`. Num+, `photo[1].jpg`: `photo[1].jpg`. Num+, `docs`: nothing.
+  - After `*.jpg;*.png` was marked, Num-: the `Unmark files` dialog opens prefilled with
+    `*.jpg;*.png`, selected. Typing `*.jpg` and Enter: `b.jpg`, `c.JPG` and `photo[1].jpg` are
+    unmarked, and `d.png` stays marked.
+  - With `[docs]` marked by Insert, Num- with `*.*`: every file is unmarked, and `[docs]` stays
+    marked.
+  - Num+, then the field emptied, or set to `;`: OK is disabled, and Enter does nothing.
+  - Num+, `*.jpg`, Esc: nothing is marked, and the next Num+ shows `*.*` again.
+- F49.9 **F1 list (F44).** The `Panels` section gets two rows: `Num +` "Mark the files that match
+  a mask (for example *.jpg)" and `Num -` "Unmark the files that match a mask". Both are checked
+  rows (`Chords::Keys`) against `map_key` (5.26).
+- F49.10 **Unchanged.** Insert, Space, Shift-marking (F7) and every other key. The main-row `+`,
+  and the main-row `-` on layouts that do not put it in the US position, still start the command
+  line (F12.2). Quick search matching (F8) is unchanged and does not gain wildcards (Q27 stands).
+
+Judgment calls. The user's requests leave these open. Each is an assumption, not a confirmed
+answer. They are listed in full here and summarised in section 26.
+- **Q276 - What "empty space in a pane" is, and what a click there does.** *Assumption:* only
+  F46.1's empty list area, and a click there (with any modifier, or double) only activates the
+  panel.
+  - F46 already defined and built that area (T243). Reusing it means one definition of "empty"
+    for both buttons.
+  - The path header already has its own click meaning (F23.2's path field) and the drive selector
+    its own (F1.15). The status line and column header are not "empty space". They are left
+    alone, so this request cannot change what those already do.
+  - "Act like a pane select" names activation only. Going up on a double-click in empty space is
+    a feature some file managers have, but nobody asked for it.
+  - *Alternatives:* also activate on a click on the status line, the column header or the
+    gap around the path header; a double-click in the empty area goes to the parent folder.
+- **Q277 - Shift+click marks, never toggles, and adds to the marks.** *Assumption:* every row in
+  the range is set to marked, and marks outside it are kept.
+  - The user's wording, "select all files from active up to the file I clicked", names marking
+    only, with no unmarking.
+  - Mouse Shift+click in common file managers, Total Commander included as far as is generally
+    known, marks the range rather than toggling it. F7's sweep model (F7.4) exists because a
+    keyboard sweep is many key presses that must agree with each other; a Shift+click is one
+    gesture with no sweep to agree with.
+  - Keeping other marks matches this app's marks model, where marks are a set the user builds up
+    with Insert, Space and Ctrl+click, and none of those ever clears another mark.
+  - *Alternatives:* F7's sweep rule (`s = !is_marked(c)`, so a Shift+click from a marked row
+    unmarks the range); Explorer's rule (the range replaces every other mark).
+- **Q278 - The anchor.** *Assumption:* always the cursor row at the moment of the click.
+  - "From active": the cursor row is the "active" row the user sees. There is no separate,
+    invisible anchor to remember or to explain.
+  - Since a Shift+click never unmarks (Q277), a fixed Explorer-style anchor would have nothing to
+    shrink anyway.
+  - *Alternatives:* a fixed anchor, set by the last plain click or keyboard move and kept across
+    Shift+clicks (needs a new `PanelState` field and rules for what resets it).
+- **Q279 - Shift+click in the inactive panel.** *Assumption:* a plain click (activate and move
+  the cursor), no marks.
+  - F1.9: the inactive panel draws no cursor, so its anchor is invisible. Marking a range from a
+    row the user cannot see could mark files they did not mean to, which then become the targets
+    of F5-F8.
+  - The usual sequence (click a row, then Shift+click another) works in either panel, because the
+    first click activates it.
+  - *Alternatives:* use the inactive panel's remembered cursor as the anchor, as Ctrl+click
+    already acts on the inactive panel (T87).
+- **Q280 - Ctrl+Shift+click, Shift+double-click, share lists.** *Assumption:* Ctrl+Shift+click is
+  Ctrl+click (today's behaviour, unchanged); Shift+double-click marks the range and then opens;
+  in a share list Shift+click is a plain click.
+  - Ctrl+Shift+click has no defined meaning in the request. Keeping Ctrl's precedence adds no
+    rule and changes nothing that works today.
+  - The double-click order is the one `click_outcome` already has for Ctrl.
+  - *Alternatives:* Ctrl+Shift+click toggles every row in the range; Shift+double-click opens
+    without marking.
+- **Q281 - A modal dialog, not a window.** *Assumption:* a modal `Dialog` in the shared modal
+  frame, like F2 (Create directory) and F45 (Pack).
+  - It is a one-field, one-shot question that acts on the active panel, exactly F2's shape.
+    Modal also means the active panel cannot change between opening and OK.
+  - The non-modal precedent (Settings, F10; Queue, F16; the shortcuts list, F44, Q246) is for
+    windows the user keeps open while working. Nobody keeps a mask dialog open.
+  - *Alternatives:* a non-modal window; an inline field in the status line, like the quick
+    search line (F8.3).
+- **Q282 - The prefill.** *Assumption:* the last mask confirmed this session, shared by Num+ and
+  Num-, starting at `*.*`, fully selected, and not saved.
+  - Repeating the last mask is the common case (mark `*.jpg`, act, then unmark `*.jpg`). Full
+    selection means typing a new mask replaces it with no extra key.
+  - Sharing one memory between Num+ and Num- is what makes "mark, then unmark the same group"
+    one key plus Enter.
+  - Not saving it keeps F49 out of the settings file. A saved mask would need a new settings
+    section and F6.6's rules.
+  - *Alternatives:* always `*.*`; a saved mask; a drop-down history of masks (as F30 does for the
+    command line).
+- **Q283 - The mask syntax.** *Assumption:* F49.5.
+  - `;` between masks is Total Commander's convention for several masks, and the user's example
+    (`*.jpg`) is in that syntax family.
+  - Only `*` and `?`, because `[` and `]` are legal in Windows names (`photo[1].jpg`).
+  - `*.*` matching names with no dot is the Windows convention that users of Total Commander and
+    `cmd.exe` expect. Without it, "mark everything" would silently skip `README` and `Makefile`.
+  - Case-insensitive, like Windows names and F8.4.
+  - Total Commander's `|` exclude list and `*\`-style folder masks are not requested and are left
+    out.
+  - *Alternatives:* also split on spaces or commas; `|` exclusions; regex masks.
+- **Q284 - Files only.** *Assumption:* folders are never marked or unmarked by Num+/Num-.
+  - The user's example, "*.jpg should select all jpg files", is about files. With folders
+    included, `*.*` (the prefill) would also mark every folder, and a following F5 or F8 would
+    copy or delete whole folders the user only meant to skip past.
+  - Folders can still be marked with Insert, Space, Ctrl+click and Shift-marking, and F49 leaves
+    those marks alone.
+  - *Alternatives:* files and folders alike; a checkbox in the dialog; a Settings option.
+- **Q285 - Current folder only.** *Assumption:* only the rows the active panel lists now.
+  - "in the folder", in the user's words. Marks in this app are per-panel, per-folder names
+    (`PanelState::marked`), so a mark in a subfolder would have nowhere to live.
+  - It also keeps F49 off the file system, so it is instant on a share or a remote server.
+  - *Alternatives:* none that fit the marks model.
+- **Q286 - The keypad's minus key.** *Assumption:* accept the key egui reports as `Key::Minus`
+  with physical `Key::Minus`, and live with the main-row `-` also opening the Unmark dialog on
+  US-position layouts.
+  - egui 0.36.2 cannot tell the two keys apart on those layouts (2.40). Num+ has no such problem.
+  - The cost is narrow: on those layouts, typing `-` while the panels have the keyboard no longer
+    starts the command line with a `-`. Once the command line has focus, `-` types normally
+    (F12.3). A command starting with `-` is rare.
+  - On Slovak and Czech layouts, the main-row `-` is a different physical key and keeps starting
+    the command line.
+  - *Alternatives:*
+    - a Windows-only window subclass that watches `WM_KEYDOWN` for `VK_SUBTRACT` (like F46's
+      temporary subclass, but permanent), and only then treats `Key::Minus` as Num-. Exact, but a
+      permanent subclass of winit's window for one key;
+    - leave Num- unmapped on US-position layouts, and give Unmark a second key;
+    - patch or fork `egui-winit` to keep the key location (not worth carrying a fork).
+- **Q287 - Num+/Num- in the quick search, the command line, and the extra Total Commander keys.**
+  *Assumption:* in the quick search and in the command line they are ordinary typed characters;
+  Ctrl+Num+, Ctrl+Num- and Num* are not mapped.
+  - F8.2 says every typed character goes into the query while the search is open, and F12.3 says
+    every key except a listed few goes to the focused field. `+` and `-` are typed characters,
+    and `-` in particular is common in file names and commands.
+  - The user asked for Num+ and Num- only.
+  - *Alternatives:* Num+/Num- close the search and open the dialog (F8.11's "any other command");
+    add Ctrl+Num+ (mark all files), Ctrl+Num- (unmark all) and Num* (invert).
+- **Q288 - The matcher.** *Assumption:* hand-written in `src/mask.rs`, no new crate, not through
+  `regex`. The reasons are in section 3.
 
 ## 5. Architecture
 
@@ -14883,6 +15308,179 @@ Rules:
     **or `OleFlushClipboard`**.
   - The real menu is a manual check (T244), and it needs the user's explicit permission first,
     each time.
+
+### 5.26 Additions and rules for F47 (empty-area click), F48 (Shift+click) and F49 (Num+/Num-)
+
+New and changed files:
+
+```
+src/
+  lib.rs             # pub mod mask;
+  mask.rs            # (new, egui-free) NameMask: parse(), matches(); its unit tests
+  panel.rs           # PanelState::mark_range, PanelState::set_marks_matching
+  command.rs         # Command::MarkGroup, Command::UnmarkGroup
+  app.rs             # Dialog::MarkGroup; AppState::click_background, shift_click_row,
+                     #   last_group_mask; dispatch/confirm_dialog arms; share-list block
+  ui/
+    panel_view.rs    # PanelClick::Background, PanelClick::ShiftMark; click_outcome gains
+                     #   `shift_held`; the empty area reads clicked() too
+    mod.rs           # apply_click's two new arms; handle_panel_keyboard's keypad gate,
+                     #   search-branch swallow and typed-character swallow
+    keys.rs          # map_key: (Plus, NONE) and (Minus, NONE); is_numpad_group_key()
+    dialogs.rs       # Dialog::MarkGroup drawn through text_input_modal; is_live_text_field
+                     #   and has_live_text_field arms
+    key_help.rs      # two Panels rows, Num + and Num -
+tests/
+  app.rs             # click_background / shift_click_row / MarkGroup / UnmarkGroup cases
+```
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// mask.rs (egui-free, no dependency; plain data, so no thiserror)
+/// F49.5. One or more `;`-separated wildcard masks, already lowercased (Unicode, as F8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameMask { /* parts: Vec<Part>, where Part is All (`*.*`) or Glob(Vec<char>) */ }
+impl NameMask {
+    /// Split at `;`, trim each part, drop empty parts. None when no part is left
+    /// (F49.4: OK disabled). Never fails otherwise.
+    pub fn parse(text: &str) -> Option<NameMask>;
+    /// Whole-name, case-insensitive match against any part. `*` = any run (incl. empty),
+    /// `?` = one char, everything else literal. The part `*.*` matches every name.
+    pub fn matches(&self, name: &str) -> bool;
+}
+
+// panel.rs (additions)
+impl PanelState {
+    /// F48.1: set_mark_at(i, true) for every i in min(a, b)..=max(a, b); out-of-range rows
+    /// and `[..]` are skipped by set_mark_at's own guards. Never moves the cursor.
+    pub fn mark_range(&mut self, a: usize, b: usize);
+    /// F49.6: set_mark_at(i, marked) for every EntryKind::File row whose name matches.
+    /// Dirs and `[..]` untouched. Never moves the cursor. Returns how many rows matched
+    /// (for tests only; nothing shows it).
+    pub fn set_marks_matching(&mut self, mask: &NameMask, marked: bool) -> usize;
+}
+
+// command.rs (additions)
+pub enum Command { /* ..., */ MarkGroup, UnmarkGroup }
+
+// app.rs (additions)
+pub enum Dialog {
+    /* ..., */
+    /// F49.3. `mark`: true for Num+ (`Mark files`), false for Num- (`Unmark files`).
+    /// `text` is live-bound to the field, as MkDir's is.
+    MarkGroup { mark: bool, text: String },
+}
+impl AppState {
+    /// F47.2: dialog guard, then activate_panel(side). Nothing else.
+    pub fn click_background(&mut self, side: Side);
+    /// F48.1-F48.5: dialog guard; inactive side or share list -> click_row(side, row);
+    /// otherwise activate_panel, mark_range(cursor, row), cursor = row (clamped).
+    pub fn shift_click_row(&mut self, side: Side, row: usize);
+}
+// AppState field: last_group_mask: String, initialised to "*.*" (F49.7), session-only,
+// never written to the settings file.
+
+// ui/panel_view.rs
+pub enum PanelClick {
+    Cursor(usize), CtrlMark(usize), Open(usize),
+    ShiftMark(usize), // F48
+    Background,       // F47: the empty area, any modifier, single or double
+}
+/// Precedence unchanged for the existing cases: double-click -> Open, then Ctrl -> CtrlMark,
+/// then (new) Shift -> ShiftMark, else Cursor.
+pub fn click_outcome(idx: usize, double_clicked: bool, clicked: bool, ctrl_held: bool,
+                     shift_held: bool) -> Option<PanelClick>;
+
+// ui/keys.rs
+/// F49.1, Q286: true for (Key::Plus, Some(Key::Plus)) and (Key::Minus, Some(Key::Minus)) only.
+pub fn is_numpad_group_key(key: Key, physical_key: Option<Key>) -> bool;
+```
+
+Rules:
+- **F47 in `panel_view::show`.**
+  - The existing empty-area `ui.interact(empty_rect, empty_id, Sense::CLICK)` (T243) also reads
+    `empty_resp.clicked()`. When it is true, `click = Some(PanelClick::Background)`. No second
+    interact, no new id, no new rectangle: the area, its `!needs_scroll` gate and its
+    `rows_bottom` edge stay exactly as T243 left them.
+  - Double-click needs nothing extra: egui also reports the second click of a double as
+    `clicked()`, and `Background` is the same either way (F47.3).
+  - Rows and the empty area never both report a click in one frame, because egui gives the
+    press to one widget. If a future change ever made that possible, a row's click wins: the
+    empty area sets `click` only while it is still `None`.
+  - The comment block on the empty area that says "a primary click here stays the no-op it
+    already is (F46.14)" is updated to F47.
+- **F48 in `panel_view::show`.** `shift_held` is already read once per panel (T243). It is
+  passed to `click_outcome` alongside `ctrl_held`. The existing four `click_outcome` unit tests
+  gain the extra `false` argument. New tests: Shift alone gives `ShiftMark`, Ctrl+Shift gives
+  `CtrlMark`, Shift+double gives `Open`.
+- **`apply_click` (ui/mod.rs).** Two arms: `ShiftMark(row) => state.shift_click_row(side, row)`
+  and `Background => state.click_background(side)`. It stays where it is, after the drive-menu
+  and bookmark-popup outcomes, so F47.5/F48.6's "the popup's own click-outside handling first"
+  needs nothing new.
+- **`AppState::shift_click_row`, in this order.**
+  1. A modal dialog is open: return.
+  2. `side` is not the active panel, or `share_list_server(side)` is `Some`: `click_row(side,
+     row)` and return (F48.3, F48.5).
+  3. `activate_panel(side)` (ends the sweep, closes the search).
+  4. `let c = panel.cursor`; `panel.mark_range(c, row)`; `panel.cursor = row.min(len - 1)` (an
+     empty panel has no rows to click, but guard it as `click_row` does).
+  Step 2's "not active" is read before anything changes `self.active`.
+- **`AppState::click_background`.** A modal dialog is open: return. Otherwise
+  `activate_panel(side)`. It does not check popups or the path field: those have already done
+  their click-outside handling in `ui/` by the time `apply_click` runs, as for `click_row`.
+- **Keyboard (F49), in `handle_panel_keyboard`.**
+  - `map_key` maps `(Key::Plus, NONE) => MarkGroup` and `(Key::Minus, NONE) => UnmarkGroup`,
+    so F44's coverage test can check the two rows. `map_key` cannot see the physical key, so the
+    keypad test is applied by the caller.
+  - The `Event::Key` destructuring there also takes `physical_key`. In the no-search branch, the
+    final `map_key` arm becomes: a `MarkGroup`/`UnmarkGroup` result is dispatched only when
+    `keys::is_numpad_group_key(key, physical_key)`. Otherwise the key event is left unconsumed
+    (`true`), so its `Event::Text` starts the command line as today (F12.2).
+  - When `MarkGroup`/`UnmarkGroup` is dispatched, a local `swallow_text: Option<char>` is set to
+    `'+'`/`'-'`. The next `Event::Text` in the same batch that equals that one character is
+    consumed and dropped, and `swallow_text` is cleared. egui-winit pushes a key's `Event::Key`
+    and then its `Event::Text` in the same call, so they are always in the same batch, in that
+    order. Without this, the `+` would be left in the queue for the dialog's freshly focused
+    field (the F12.2 arm itself is already guarded by `state.dialog.is_none()`).
+  - In the search-open branch, `Key::Plus` and `Key::Minus` with `NONE` are swallowed before
+    `map_key`, exactly as `Key::Space` is, so their `Event::Text` does the typing (F49.1, Q287).
+    This must come before the existing `map_key` fallback there, which would otherwise dispatch
+    the command and close the search.
+  - `map_command_line_key` and every popup and dialog mapper are unchanged, so the keys never
+    reach `MarkGroup` there.
+- **`dispatch` arms.**
+  - `MarkGroup`/`UnmarkGroup` are added to `is_blocked_in_share_list` (F49.2).
+  - Otherwise `replace_dialog(Dialog::MarkGroup { mark, text: self.last_group_mask.clone() })`.
+    Like every non-`Select*` command, they end the Shift sweep (the existing rule at the top of
+    `dispatch`).
+- **`confirm_dialog`'s `Dialog::MarkGroup` arm.** `NameMask::parse(text)`. `None`: return with
+  the dialog open (F2.4's rule; OK is already disabled). `Some(mask)`: `last_group_mask = text`
+  (as typed), `active_panel_mut().set_marks_matching(&mask, mark)`, close the dialog.
+  `cancel_dialog` just closes it and leaves `last_group_mask` alone.
+- **Drawing (`ui/dialogs.rs`).** `Dialog::MarkGroup` goes through the existing
+  `text_input_modal` with id `egui::Id::new("mark_group_dialog")`, the title and prompt of
+  F49.3, `ok_enabled = |t| NameMask::parse(t).is_some()`, `checking: false`, and `error: None`.
+  - `is_live_text_field` gets an arm with `id == Id::new("mark_group_dialog").with("text_field")`,
+    and `has_live_text_field` returns `true` for it. Both are exhaustive matches on purpose
+    (T124), so the compiler finds every other match on `Dialog` that needs an arm, including
+    `Dialog`'s hand-written `Debug` in `app.rs`.
+  - Nothing else in the modal frame changes (F19.7).
+- **F44.** Two `Panels` rows after `Shift+PageUp / Shift+PageDown`:
+  `Num +` / "Mark the files that match a mask (for example *.jpg)" with
+  `Keys(&[(Key::Plus, NoMods)])`, and `Num -` / "Unmark the files that match a mask" with
+  `Keys(&[(Key::Minus, NoMods)])`. The `map_key` doc comment and the "Shift+click are
+  deliberately not mapped" comment in its Shift branch are updated (F48 is mouse-only, so it gets
+  no `KEY_HELP` row, Q249).
+- **Spacing invariant (F19.7).** F47 and F48 draw nothing and allocate nothing. F49's dialog is
+  the existing text-input modal.
+- **Testing (headless, CLAUDE.md).**
+  - `mask.rs` and `PanelState`'s two methods: plain unit tests.
+  - `AppState`: `tests/app.rs`, on tempdir folders.
+  - UI: synthetic `egui::Event::PointerButton` press/release pairs with `Modifiers::SHIFT` (F48)
+    and in the empty area (F47), and synthetic `egui::Event::Key { physical_key: Some(..), .. }`
+    followed by `egui::Event::Text` in the same batch (F49), through `CommanderApp::frame` with
+    `ctx.run` and a synthetic `RawInput`. No real window, no OS input.
 
 ## 6. Tasks
 
@@ -21559,6 +22157,111 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     each time (CLAUDE.md).
   Deps: T242.
 
+### Tasks for F47 (empty-area click), F48 (Shift+click) and F49 (Num+/Num-) (T246-T250)
+
+User requests, not in SPEC.md. No new dependency. T247 and T250 touch `src/ui/**`, so they also
+need the ux-reviewer's APPROVE alongside the code review (CLAUDE.md). T246, T248 and T249 are
+egui-free. Q276-Q288 are the designer's judgment calls and stand until the user says otherwise;
+Q279 (Shift+click in the inactive panel), Q284 (files only) and Q286 (the keypad minus) are the
+ones most worth confirming with the user, since each could reasonably go the other way.
+
+- [ ] T246 (F47, F48): The egui-free side of the two clicks.
+  - `PanelState::mark_range` and `AppState::click_background` / `shift_click_row`, as 5.26
+    describes.
+  - Unit tests for `mark_range` (`panel.rs`): both directions, `a == b`, a range over `[..]`, an
+    out-of-range end, an empty panel; the cursor never moves.
+  - Tests (`tests/app.rs`), on F48.8's rows:
+    - every F48.8 example, checking marks and cursor;
+    - `shift_click_row` on the inactive side: that side becomes active, its cursor moves, and
+      no marks change in either panel (F48.3);
+    - in a share list: a plain click, no marks (F48.5);
+    - a quick search open and a Shift sweep in progress: both end;
+    - a dialog open: nothing changes at all, for both methods;
+    - `click_background` on the inactive side: it becomes active, and both panels' cursors and
+      marks are unchanged (F47.6); on the active side, a quick search closes and nothing else
+      changes.
+  - No `src/ui/**` changes.
+  Deps: none.
+- [ ] T247 (F47, F48): Wire both clicks into the panels (F47.1-F47.5, F48.1-F48.6).
+  - `ui/panel_view.rs`: `PanelClick::ShiftMark`/`Background`, `click_outcome`'s `shift_held`,
+    and the empty area's `clicked()`, as 5.26 describes. Update the F46.14 comment.
+  - `ui/mod.rs`: `apply_click`'s two arms.
+  - Unit tests: `click_outcome` (5.26's list).
+  - Headless UI tests through `CommanderApp::frame`:
+    - a left click in the empty area of the inactive panel activates it, and no cursor or mark
+      moves (F47.6);
+    - a double-click and a Ctrl+click there do the same, and do not go to the parent;
+    - a left click just below the last row's own rectangle but within its half-gap of
+      highlighted fill still moves the cursor to that row (T243 round 3's edge, now for the left
+      button);
+    - with the rows filling the list (scroll bar shown), there is no empty area, and a click on
+      the scroll bar behaves exactly as before F47;
+    - with the command line focused and holding text, an empty-area click takes its focus and
+      keeps the text;
+    - with the drive menu open, an empty-area click closes it and activates the panel;
+    - a Shift+click on a row of the active panel marks F48.8's first example's range and moves
+      the cursor;
+    - a Shift+click on the inactive panel only activates it and moves its cursor;
+    - a Ctrl+Shift+click toggles one mark (Ctrl wins);
+    - a Shift+press that moves past the drag threshold marks nothing.
+  Deps: T246.
+- [ ] T248 (F49): `src/mask.rs`, `NameMask` (F49.5).
+  - `pub mod mask;` in `lib.rs`, and `NameMask::parse`/`matches` as 5.26 describes. No new
+    dependency and no `regex`.
+  - Unit tests:
+    - `*.jpg` matches `b.jpg` and `c.JPG`, not `b.jpeg` or `jpg`;
+    - `*.*` and `*` match `e`, `README`, `a.txt` and `.gitignore`;
+    - `*.` matches `x.` and not `x`;
+    - `?.txt` matches `a.txt`, not `ab.txt` or `.txt`;
+    - `a*b*c` matches `abc`, `aXbYc` and `abbc`, and not `acb`;
+    - `photo[1].jpg` matches only `photo[1].jpg`; `{a}` and `a|b` are literal;
+    - ` *.png ; ; *.JPG ` matches `d.png` and `b.jpg`;
+    - `""`, `"   "`, `";"` and `" ; ; "` give `None`;
+    - Unicode lowercase: `Ž*` matches `žltý.txt` (F8.4's example);
+    - a long name against `*a*a*a*a*b` returns promptly (no exponential backtracking).
+  - No `src/ui/**` changes.
+  Deps: none.
+- [ ] T249 (F49): The `AppState` side of Num+/Num- (F49.2, F49.6, F49.7).
+  - `PanelState::set_marks_matching`, `Command::MarkGroup`/`UnmarkGroup`, `Dialog::MarkGroup`,
+    `last_group_mask`, the dispatch and `confirm_dialog`/`cancel_dialog` arms, and the
+    share-list block, as 5.26 describes. `Dialog`'s hand-written `Debug` gets its arm.
+  - Tests (`tests/app.rs`), on F49.8's rows:
+    - every F49.8 example that does not need the keyboard, by dispatching the command, setting
+      the dialog's `text` and calling `confirm_dialog`/`cancel_dialog`;
+    - the prefill: `*.*` at first, the last OK'd text afterwards, shared by both commands, and
+      unchanged by Cancel;
+    - folders and `[..]` are never touched; non-matching marks and both cursors are unchanged;
+    - `confirm_dialog` with `;` leaves the dialog open and changes nothing;
+    - in a share list, no dialog opens;
+    - in an archive panel (F40) the marks are set;
+    - a Shift sweep in progress ends;
+    - the inactive panel's marks are never touched.
+  - No `src/ui/**` changes.
+  Deps: T248.
+- [ ] T250 (F49): Num+/Num- keys, the dialog, and the F1 list (F49.1, F49.3, F49.4, F49.9).
+  - `ui/keys.rs` (`map_key`'s two entries, `is_numpad_group_key`), `ui/mod.rs`
+    (`handle_panel_keyboard`'s keypad gate, search-branch swallow and typed-character swallow),
+    `ui/dialogs.rs` (drawing, `is_live_text_field`, `has_live_text_field`) and
+    `ui/key_help.rs` (two rows), as 5.26 describes.
+  - Unit tests: `is_numpad_group_key` for (Plus, Plus), (Minus, Minus), (Plus, Equals),
+    (Plus, Num1), (Minus, Slash), and `None` physical keys; `map_key`'s two entries, and
+    Ctrl/Shift with them giving `None`. F44's coverage test passes with the two new rows.
+  - Headless UI tests through `CommanderApp::frame`, with `Event::Key { physical_key, .. }`
+    followed by `Event::Text` in the same batch:
+    - keypad `+`: the `Mark files` dialog opens with `*.*` fully selected and focused, the field
+      holds no `+`, and the command line is empty and unfocused;
+    - typing `*.jpg`, Enter: F49.8's marks;
+    - keypad `-` with the field then confirmed: unmarks;
+    - main-row `+` (logical Plus, physical Equals or Num1): the command line starts with `+`, and
+      no dialog opens;
+    - main-row `-` on a Slovak/German-position key (logical Minus, physical Slash): the command
+      line starts with `-`;
+    - with a quick search open: the query gains `+`, the search stays open, and no dialog opens;
+    - with the command line focused: the field gains `+`;
+    - with the drive menu open: no dialog opens;
+    - Esc closes the dialog with no marks; Tab cycles field, OK, Cancel; OK is disabled for `;`.
+  Deps: T249.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -23269,3 +23972,38 @@ designer's judgment calls, unchanged.
   popups' own click-outside rules are unchanged.
 - **Q275** - `OleFlushClipboard` when the app exits, so `Cut`/`Copy` from the menu can still be
   pasted after the app closes. This needs a hand check (T244).
+
+## 26. Open questions - F47-F49
+These are recorded in full, with their assumptions and alternatives, under F49 in section 4, as
+F45's and F46's are. Each is an assumption awaiting the user's confirmation, not a confirmed
+answer. Q279, Q284 and Q286 are the ones most worth asking the user about.
+- **Q276** - "empty space" is F46.1's empty list area only. A click there, single or double, with
+  any modifier, only activates the panel. The path header, column header and status line are
+  unchanged.
+- **Q277** - Shift+click sets every row in the range to marked (never toggles, never unmarks) and
+  keeps marks outside the range. F7's keyboard sweep rule is not used for the mouse.
+- **Q278** - the anchor is always the cursor row at the click, so repeated Shift+clicks extend
+  from the last clicked row. There is no fixed Explorer-style anchor.
+- **Q279** - Shift+click in the inactive panel is a plain click (activate, move the cursor, no
+  marks), because the inactive panel's cursor is not drawn (F1.9). *Alternative:* range from its
+  remembered cursor.
+- **Q280** - Ctrl+Shift+click stays Ctrl+click; Shift+double-click marks the range, then opens; in
+  a share list Shift+click is a plain click.
+- **Q281** - the mask dialog is modal, in the shared modal frame like F2 and F45, not a
+  non-modal window.
+- **Q282** - the field is prefilled with the last mask confirmed this session (shared by Num+ and
+  Num-), `*.*` at first, fully selected. It is not saved, and there is no history drop-down.
+- **Q283** - `;`-separated masks, each trimmed; only `*` and `?` are special; whole-name,
+  case-insensitive (Unicode lowercase, F8.4); `*.*` matches every name, including names with no
+  dot. No `|` exclusions and no folder masks.
+- **Q284** - Num+/Num- match files only. Folders are never marked or unmarked by them.
+  *Alternative:* files and folders alike.
+- **Q285** - only the active panel's current rows; never subfolders, never the file system.
+- **Q286** - Num- is the key egui reports as `Key::Minus` with physical `Key::Minus`. On US-position
+  layouts (US, UK) the main-row `-` is the same key to egui, so it also opens the Unmark dialog
+  while the panels have the keyboard. Num+ is exact. *Alternatives:* a Windows-only subclass that
+  checks `VK_SUBTRACT`; a second key for Unmark.
+- **Q287** - in the quick search and the command line, Num+/Num- type `+`/`-`. Ctrl+Num+,
+  Ctrl+Num- and Num* are not mapped.
+- **Q288** - the wildcard matcher is hand-written in `src/mask.rs`: no new crate, and not built on
+  `regex`.
