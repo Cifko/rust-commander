@@ -37,6 +37,7 @@ use commander::remote::{
     connect_error_message, not_open_message, parse_url, ConnectError, Endpoint, HostKeyInfo,
     KnownHosts, RemoteError, RemotePath, Scheme, ServerKey, Trust, COMPARE_REMOTE_ERROR,
 };
+use commander::shellmenu::ContextTarget;
 
 /// `srv`'s `Endpoint` (SFTP, the default port 22) - F41.24's own example
 /// server.
@@ -5545,4 +5546,41 @@ fn settings_toml_never_contains_a_saved_password() {
         toml.contains("sftp://bob@srv/home/bob"),
         "the bookmark's own URL text (without a password) must still be saved, got:\n{toml}"
     );
+}
+
+// ---- T241 (F46): AppState::context_click on a remote panel ---------------
+
+/// F46.10: a remote panel (F41) gets F46.2 (activate + cursor move) like any
+/// other right-click, but no request is made - a remote file has no Windows
+/// path the shell can parse. This is the real `rig()`/`connected()` seam
+/// (T235's review required it, rather than only a local-panel stand-in), so
+/// `AppState::context_click`'s `panel.remote.is_some()` check is proven
+/// against a panel whose `remote` field a real F41 connection actually set.
+#[test]
+fn context_click_on_a_remote_panel_does_f46_2_but_makes_no_request() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    assert!(
+        rig.state.left.remote.is_some(),
+        "sanity: a real F41 session"
+    );
+    let row = rig
+        .state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "notes.txt")
+        .expect("notes.txt listed");
+    let cursor_before = rig.state.left.cursor;
+    assert_ne!(
+        cursor_before, row,
+        "sanity: the cursor must actually move for the assertion below to prove F46.2 ran"
+    );
+
+    rig.state
+        .context_click(Side::Left, ContextTarget::Row(row), false, (0.0, 0.0));
+
+    assert_eq!(rig.state.left.cursor, row, "F46.2 still happens");
+    assert_eq!(rig.state.active, Side::Left);
+    assert!(rig.state.pending_context_menu.is_none());
 }

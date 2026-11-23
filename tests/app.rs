@@ -44,6 +44,7 @@ use commander::panel::{Landing, PanelState};
 use commander::settings::{
     self, same_folder, DriveSelector, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
 };
+use commander::shellmenu::{ContextTarget, MenuOutcome, MenuRequest, ShellMenuError};
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel, WARM_PAPER};
 use commander::ui::CommanderApp;
 use commander::viewer::ViewMode;
@@ -21112,4 +21113,602 @@ fn pack_confirm_submits_the_sources_captured_at_dialog_open_even_if_marks_change
             .unwrap()
     );
     assert_eq!(meta.destination, Some(right_dir.path().join(expected_name)));
+}
+
+// ---- T241 (F46): AppState::context_click/context_menu_finished/
+// context_menu_failed/main_window_focus_regained ---------------------------
+
+/// F46.2/F46.10's ordered steps, on an unmarked row of the panel that was
+/// *not* active: the panel becomes active, the cursor moves to the clicked
+/// row, marks on both panels are untouched, an open quick search closes, a
+/// running Shift sweep ends, and `pending_context_menu` holds F46.3's
+/// request with the right `folder`, `folder_shown`, `extended` and
+/// `client_pos`.
+#[test]
+fn context_click_row_unmarked_is_f46_2_plus_builds_the_request() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+    let a_row = row_named(&state, Side::Left, "a.txt");
+
+    // A running Shift sweep on the (still active) left panel.
+    state.left.cursor = a_row;
+    state.dispatch(Command::SelectDown);
+    assert!(state.left.is_marked(a_row), "sanity: sweep marked a.txt");
+
+    // An open quick search (always about the active panel, F8) - set
+    // directly rather than through `dispatch(QuickSearchType)`, which would
+    // itself have already ended the sweep above (5.2's dispatch-order rule),
+    // leaving nothing for `context_click` itself to prove it ends.
+    state.search = Some(QuickSearch {
+        query: "a".to_string(),
+        status: SearchStatus::Found,
+    });
+    assert!(state.search.is_some(), "sanity: the search is open");
+
+    let a_marked_before = state.left.is_marked(a_row);
+    let y_row = row_named(&state, Side::Right, "y.txt");
+    assert!(
+        state.pending_context_menu.is_none(),
+        "sanity: nothing pending before the click"
+    );
+
+    state.context_click(Side::Right, ContextTarget::Row(y_row), true, (12.0, 34.0));
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "F46.2: a right-click activates the clicked panel like a plain click"
+    );
+    assert_eq!(state.right.cursor, y_row, "F46.2: the cursor moves to it");
+    assert!(
+        state.search.is_none(),
+        "F46.2: a mouse action on a panel closes the quick search"
+    );
+    assert_eq!(
+        state.left.is_marked(a_row),
+        a_marked_before,
+        "F46.2: marks never change from a right-click"
+    );
+    assert!(!state.right.is_marked(y_row), "sanity: y.txt is unmarked");
+
+    // The sweep must have ended: a fresh SelectDown on the left panel
+    // recomputes `s` instead of reusing the one the sweep above started
+    // with (the same proof `click_row_ends_the_shift_sweep_so_the_next_
+    // select_recomputes_s` uses).
+    state.active = Side::Left;
+    state.left.cursor = a_row;
+    state.dispatch(Command::SelectDown);
+    assert!(
+        !state.left.is_marked(a_row),
+        "F46.2: context_click must have ended the Shift sweep, so this \
+         SelectDown recomputes s fresh (row a_row is marked, so s = false)"
+    );
+
+    match &state.pending_context_menu {
+        Some(req) => {
+            assert_eq!(req.side, Side::Right);
+            assert_eq!(req.folder, right_dir.path());
+            assert_eq!(req.folder_shown, state.display_path(right_dir.path()));
+            assert_eq!(
+                req.names,
+                vec!["y.txt".to_string()],
+                "F46.3: just the clicked row"
+            );
+            assert!(!req.single_dir);
+            assert!(req.extended, "Shift was held at the right-click");
+            assert_eq!(req.client_pos, (12.0, 34.0));
+        }
+        other => panic!("expected pending_context_menu to be Some, got {other:?}"),
+    }
+}
+
+/// F46.3/Q264's ordering rule, re-proved through `context_click` itself with
+/// four marked rows rather than two. T240's own tests already pin
+/// `menu_items`'s "clicked row first, then the rest in shown order" rule
+/// directly, and a two-element example cannot tell "the clicked row moved to
+/// front" apart from "the list was simply reversed" - exactly the ambiguity
+/// T240's own review called out for `menu_items`. This proves
+/// `AppState::context_click` hands `menu_items`'s result through unchanged
+/// (no reordering or truncation introduced at this layer), with the clicked
+/// row (`s.txt`) the *last* row in shown order, not the first.
+#[test]
+fn context_click_on_a_marked_row_last_in_shown_order_passes_menu_items_order_through_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["p.txt", "q.txt", "r.txt", "s.txt"] {
+        File::create(dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    assert_eq!(
+        names_of(&state, Side::Left),
+        ["..", "p.txt", "q.txt", "r.txt", "s.txt"],
+        "sanity: shown order"
+    );
+    for name in ["p.txt", "q.txt", "r.txt", "s.txt"] {
+        let idx = row_named(&state, Side::Left, name);
+        state.left.toggle_mark_at(idx);
+    }
+    let s_row = row_named(&state, Side::Left, "s.txt");
+    assert_eq!(
+        s_row,
+        state.left.entries.len() - 1,
+        "sanity: s.txt is the last row in shown order"
+    );
+
+    state.context_click(Side::Left, ContextTarget::Row(s_row), false, (0.0, 0.0));
+
+    match &state.pending_context_menu {
+        Some(req) => assert_eq!(
+            req.names,
+            vec![
+                "s.txt".to_string(),
+                "p.txt".to_string(),
+                "q.txt".to_string(),
+                "r.txt".to_string()
+            ],
+            "the clicked row (last in shown order) goes first, then the rest in \
+             shown order, unchanged by AppState::context_click"
+        ),
+        other => panic!("expected pending_context_menu to be Some, got {other:?}"),
+    }
+}
+
+/// Two right-clicks in a row, before anything consumes `pending_context_
+/// menu` (nothing does yet - that is a later task): the second
+/// `context_click` call must replace the pending request outright, not
+/// merge with, leave stale alongside, or get dropped under, the first one.
+#[test]
+fn context_click_twice_before_anything_consumes_it_replaces_the_pending_request() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    let x_row = row_named(&state, Side::Right, "x.txt");
+    let y_row = row_named(&state, Side::Right, "y.txt");
+
+    state.context_click(Side::Right, ContextTarget::Row(x_row), false, (1.0, 2.0));
+    match &state.pending_context_menu {
+        Some(req) => assert_eq!(
+            req.names,
+            vec!["x.txt".to_string()],
+            "sanity: the first click"
+        ),
+        other => {
+            panic!("expected pending_context_menu to be Some after the first click, got {other:?}")
+        }
+    }
+
+    state.context_click(Side::Right, ContextTarget::Row(y_row), true, (3.0, 4.0));
+
+    match &state.pending_context_menu {
+        Some(req) => {
+            assert_eq!(
+                req.names,
+                vec!["y.txt".to_string()],
+                "the second click's request must win outright, with no trace of the first"
+            );
+            assert!(
+                req.extended,
+                "the second click's own `extended` flag, not the first's"
+            );
+            assert_eq!(
+                req.client_pos,
+                (3.0, 4.0),
+                "the second click's own client_pos"
+            );
+            assert_eq!(req.folder, right_dir.path());
+        }
+        other => {
+            panic!("expected pending_context_menu to be Some after the second click, got {other:?}")
+        }
+    }
+    assert_eq!(
+        state.right.cursor, y_row,
+        "the cursor follows the second click, not the first"
+    );
+}
+
+/// F46.3's example: marking `x.txt` and `y.txt`, then right-clicking the
+/// marked `y.txt`, gives the request `["y.txt", "x.txt"]` - the clicked row
+/// first, the rest in the panel's shown order. The marks stay untouched.
+#[test]
+fn context_click_on_a_marked_row_puts_the_clicked_row_first() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let x_row = row_named(&state, Side::Right, "x.txt");
+    let y_row = row_named(&state, Side::Right, "y.txt");
+    state.right.toggle_mark_at(x_row);
+    state.right.toggle_mark_at(y_row);
+    assert!(
+        state.pending_context_menu.is_none(),
+        "sanity: nothing pending before the click"
+    );
+
+    state.context_click(Side::Right, ContextTarget::Row(y_row), false, (0.0, 0.0));
+
+    assert!(state.right.is_marked(x_row));
+    assert!(state.right.is_marked(y_row));
+    match &state.pending_context_menu {
+        Some(req) => assert_eq!(
+            req.names,
+            vec!["y.txt".to_string(), "x.txt".to_string()],
+            "F46.3: the clicked row goes first, then the rest in shown order"
+        ),
+        other => panic!("expected pending_context_menu to be Some, got {other:?}"),
+    }
+}
+
+/// F46.1/F46.4: a right-click on the panel's empty area (`Background`)
+/// activates the panel like any click but, unlike a row, does not move the
+/// cursor, and the request's `names` is empty (the background menu).
+#[test]
+fn context_click_background_does_not_move_the_cursor_and_gives_an_empty_request() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    state.right.cursor = 1;
+
+    state.context_click(Side::Right, ContextTarget::Background, false, (5.0, 6.0));
+
+    assert_eq!(state.active, Side::Right);
+    assert_eq!(
+        state.right.cursor, 1,
+        "F46.2: the empty area never moves the cursor"
+    );
+    match &state.pending_context_menu {
+        Some(req) => {
+            assert!(req.names.is_empty());
+            assert!(!req.single_dir);
+            assert_eq!(req.folder, right_dir.path());
+        }
+        other => panic!("expected pending_context_menu to be Some, got {other:?}"),
+    }
+}
+
+/// Q265: right-clicking `[..]` moves the cursor there (like any row) but
+/// still gives the background menu of the panel's own folder (empty
+/// `names`), not the parent's.
+#[test]
+fn context_click_on_dot_dot_moves_the_cursor_and_gives_a_background_request() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().join("sub")).expect("open sub");
+    let parent_idx = row_named(&state, Side::Left, "..");
+
+    state.context_click(
+        Side::Left,
+        ContextTarget::Row(parent_idx),
+        false,
+        (0.0, 0.0),
+    );
+
+    assert_eq!(state.left.cursor, parent_idx);
+    match &state.pending_context_menu {
+        Some(req) => {
+            assert!(req.names.is_empty());
+            assert_eq!(
+                req.folder,
+                left_dir.path().join("sub"),
+                "Q265: the background menu is for the panel's own folder, not the parent"
+            );
+        }
+        other => panic!("expected pending_context_menu to be Some, got {other:?}"),
+    }
+}
+
+/// F46.10: a modal dialog already open means nothing happens at all, not
+/// even F46.2's activate/cursor-move.
+#[test]
+fn context_click_while_a_dialog_is_open_changes_nothing() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::Error {
+        message: "boom".to_string(),
+    });
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.context_click(Side::Right, ContextTarget::Row(1), false, (0.0, 0.0));
+    state.context_click(Side::Right, ContextTarget::Background, false, (0.0, 0.0));
+
+    assert_eq!(state.active, active_before);
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert!(state.pending_context_menu.is_none());
+}
+
+/// Q274: the drive menu, the bookmark popup, the history popup or the path
+/// field in edit mode all suppress a context-click entirely - no request,
+/// and no F46.2 cursor move either (their own click-outside handling is
+/// untouched).
+#[test]
+fn context_click_is_a_noop_while_the_drive_menu_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(state.drive_menu.is_some(), "sanity");
+    let right_cursor_before = state.right.cursor;
+
+    state.context_click(Side::Right, ContextTarget::Row(1), false, (0.0, 0.0));
+
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert!(state.pending_context_menu.is_none());
+    assert!(state.drive_menu.is_some(), "the popup itself is untouched");
+}
+
+#[test]
+fn context_click_is_a_noop_while_the_bookmark_menu_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::BookmarkMenu);
+    assert!(state.bookmark_menu.is_some(), "sanity");
+    let right_cursor_before = state.right.cursor;
+
+    state.context_click(Side::Right, ContextTarget::Row(1), false, (0.0, 0.0));
+
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert!(state.pending_context_menu.is_none());
+    assert!(state.bookmark_menu.is_some());
+}
+
+#[test]
+fn context_click_is_a_noop_while_the_history_menu_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::HistoryMenu);
+    assert!(state.history_menu.is_some(), "sanity");
+    let right_cursor_before = state.right.cursor;
+
+    state.context_click(Side::Right, ContextTarget::Row(1), false, (0.0, 0.0));
+
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert!(state.pending_context_menu.is_none());
+    assert!(state.history_menu.is_some());
+}
+
+#[test]
+fn context_click_is_a_noop_while_the_path_field_is_in_edit_mode() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.begin_path_edit(Side::Left);
+    assert!(state.path_edit.is_some(), "sanity");
+    let right_cursor_before = state.right.cursor;
+
+    state.context_click(Side::Right, ContextTarget::Row(1), false, (0.0, 0.0));
+
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert!(state.pending_context_menu.is_none());
+    assert!(state.path_edit.is_some());
+}
+
+/// F46.10: inside an archive panel, F46.2 (activate + cursor move) still
+/// happens, but no request is made - an archive member has no Windows path
+/// the shell can parse.
+#[test]
+fn context_click_in_an_archive_panel_does_f46_2_but_makes_no_request() {
+    let (_left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    assert!(state.left.archive.is_some(), "sanity");
+    let row = row_named(&state, Side::Left, "readme.txt");
+    let cursor_before = state.left.cursor;
+    assert_ne!(
+        cursor_before, row,
+        "sanity: the cursor must actually move for the assertion below to prove F46.2 ran"
+    );
+
+    state.context_click(Side::Left, ContextTarget::Row(row), false, (0.0, 0.0));
+
+    assert_eq!(state.left.cursor, row, "F46.2 still happens");
+    assert!(state.pending_context_menu.is_none());
+}
+
+/// F46.10: a share list (F23.14) gets F46.2 but no request either - a
+/// share's menu (map a drive, disconnect) is outside F23's scope.
+#[test]
+fn context_click_on_a_share_list_does_f46_2_but_makes_no_request() {
+    let mut net = net_rig(None, false);
+    net.state
+        .open_typed_path(Side::Left, r"\\srv")
+        .expect("a bare server name must be accepted");
+    await_result(&mut net, 1);
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    let row = row_named(&net.state, Side::Left, "share");
+    let cursor_before = net.state.left.cursor;
+    assert_ne!(
+        cursor_before, row,
+        "sanity: the cursor must actually move for the assertion below to prove F46.2 ran"
+    );
+
+    net.state
+        .context_click(Side::Left, ContextTarget::Row(row), false, (0.0, 0.0));
+
+    assert_eq!(net.state.left.cursor, row, "F46.2 still happens");
+    assert!(net.state.pending_context_menu.is_none());
+}
+
+/// F46.8: as soon as `Invoked` is reported, both panels (here, both showing
+/// the same folder) are re-read at once, marks are kept, and the refresh
+/// happens exactly once more, the next time `main_window_focus_regained` is
+/// called - never again after that until another entry runs.
+#[test]
+fn context_menu_finished_invoked_refreshes_both_panels_then_focus_regained_refreshes_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("keep.txt"), b"keep").expect("write keep.txt");
+    let left = PanelState::open(dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    let keep_idx = row_named(&state, Side::Left, "keep.txt");
+    state.left.toggle_mark_at(keep_idx);
+    assert!(state.left.is_marked(keep_idx), "sanity");
+
+    let req = MenuRequest {
+        side: Side::Left,
+        folder: dir.path().to_path_buf(),
+        folder_shown: state.display_path(dir.path()),
+        names: Vec::new(),
+        single_dir: false,
+        extended: false,
+        client_pos: (0.0, 0.0),
+    };
+
+    std::fs::write(dir.path().join("one.txt"), b"1").expect("write one.txt");
+    state.context_menu_finished(&req, MenuOutcome::Invoked);
+
+    assert!(
+        names_of(&state, Side::Left).contains(&"one.txt".to_string()),
+        "F46.8: the left panel is re-read at once"
+    );
+    assert!(
+        names_of(&state, Side::Right).contains(&"one.txt".to_string()),
+        "F46.8: both panels are re-read when both show the folder"
+    );
+    assert!(
+        state
+            .left
+            .is_marked(row_named(&state, Side::Left, "keep.txt")),
+        "F46.8: no mark is cleared, unlike after one of this app's own jobs"
+    );
+
+    // One more re-read is still owed, the next time the window regains
+    // focus - a file created before that call must appear.
+    std::fs::write(dir.path().join("two.txt"), b"2").expect("write two.txt");
+    state.main_window_focus_regained();
+    assert!(
+        names_of(&state, Side::Left).contains(&"two.txt".to_string()),
+        "the first focus-regained call still owes one re-read"
+    );
+
+    // That was the one re-read `Invoked` owed; a second focus-regained call
+    // must do nothing, so a file created before it must not appear.
+    std::fs::write(dir.path().join("three.txt"), b"3").expect("write three.txt");
+    state.main_window_focus_regained();
+    assert!(
+        !names_of(&state, Side::Left).contains(&"three.txt".to_string()),
+        "a second focus-regained call must not refresh again"
+    );
+}
+
+/// F46.7: `Dismissed` does nothing at all - no refresh, so a file created in
+/// the meantime must not appear.
+#[test]
+fn context_menu_finished_dismissed_does_not_refresh() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let req = MenuRequest {
+        side: Side::Left,
+        folder: state.left.path.clone(),
+        folder_shown: state.display_path(&state.left.path.clone()),
+        names: Vec::new(),
+        single_dir: false,
+        extended: false,
+        client_pos: (0.0, 0.0),
+    };
+    let new_file = state.left.path.join("new.txt");
+    std::fs::write(&new_file, b"new").expect("write new.txt");
+
+    state.context_menu_finished(&req, MenuOutcome::Dismissed);
+
+    assert!(
+        !names_of(&state, Side::Left).contains(&"new.txt".to_string()),
+        "Dismissed must not refresh the panel"
+    );
+}
+
+/// F46.9: `OpenFolder` on a `single_dir` request opens that folder in the
+/// panel, exactly as `double_click_row`/Enter would.
+#[test]
+fn context_menu_finished_open_folder_opens_it_in_the_panel() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let req = MenuRequest {
+        side: Side::Left,
+        folder: left_dir.path().to_path_buf(),
+        folder_shown: state.display_path(left_dir.path()),
+        names: vec!["sub".to_string()],
+        single_dir: true,
+        extended: false,
+        client_pos: (0.0, 0.0),
+    };
+
+    state.context_menu_finished(&req, MenuOutcome::OpenFolder);
+
+    assert_eq!(state.left.path, left_dir.path().join("sub"));
+}
+
+/// F46.10's "the panel moved to another folder... between the right-click
+/// and the moment the menu would appear" rule, checked again here at
+/// `context_menu_finished` time: the panel navigated elsewhere before the
+/// outcome came back, so `OpenFolder` must do nothing.
+#[test]
+fn context_menu_finished_open_folder_does_nothing_after_the_panel_navigated_elsewhere() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    let req = MenuRequest {
+        side: Side::Left,
+        folder: left_dir.path().to_path_buf(),
+        folder_shown: state.display_path(left_dir.path()),
+        names: vec!["sub".to_string()],
+        single_dir: true,
+        extended: false,
+        client_pos: (0.0, 0.0),
+    };
+    // The panel moved to a different folder in the meantime.
+    state.left = PanelState::open(right_dir.path().to_path_buf()).expect("open elsewhere");
+
+    state.context_menu_finished(&req, MenuOutcome::OpenFolder);
+
+    assert_eq!(
+        state.left.path,
+        right_dir.path(),
+        "OpenFolder must do nothing once the panel is no longer at req.folder"
+    );
+}
+
+/// The companion case: the panel is still at `req.folder`, but `sub` was
+/// renamed away (or removed) in the meantime, so it is no longer among the
+/// panel's current entries - `OpenFolder` must do nothing rather than panic
+/// or open something else.
+#[test]
+fn context_menu_finished_open_folder_does_nothing_after_the_name_is_renamed_away() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let req = MenuRequest {
+        side: Side::Left,
+        folder: left_dir.path().to_path_buf(),
+        folder_shown: state.display_path(left_dir.path()),
+        names: vec!["sub".to_string()],
+        single_dir: true,
+        extended: false,
+        client_pos: (0.0, 0.0),
+    };
+    // `sub` is renamed away and the panel is refreshed, as if that had
+    // happened between the right-click and now - the panel is still at
+    // `req.folder`, but its current entries no longer include "sub".
+    std::fs::rename(left_dir.path().join("sub"), left_dir.path().join("sub2")).expect("rename");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen after rename");
+    let path_before = state.left.path.clone();
+    let cursor_before = state.left.cursor;
+
+    state.context_menu_finished(&req, MenuOutcome::OpenFolder);
+
+    assert_eq!(state.left.path, path_before, "nothing must happen");
+    assert_eq!(state.left.cursor, cursor_before);
+}
+
+/// F46.11's exact wording, spelled out literally like `drag_out_failed_
+/// shows_f39_9_exact_wording` does for F39.9, so a template typo in the
+/// implementation could not cancel out against the test.
+#[test]
+fn context_menu_failed_shows_f46_11_exact_wording() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+
+    state.context_menu_failed(ShellMenuError {
+        path: r"D:\a\x.txt".to_string(),
+        reason: "Access is denied.".to_string(),
+    });
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                r#"Cannot show the context menu for "D:\a\x.txt": Access is denied."#
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
 }

@@ -21285,7 +21285,7 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     pair-only reordering bug). Verified clean (build/test/clippy/fmt) on both Windows and the
     project's real Linux VM, confirming the module is genuinely platform-agnostic, not just by
     inspection.
-- [ ] T241 (F46): The `AppState` side (F46.2, F46.3, F46.7-F46.11, F46.13).
+- [x] T241 (F46): The `AppState` side (F46.2, F46.3, F46.7-F46.11, F46.13).
   - `app.rs`, as 5.25 describes: `context_click`, `context_menu_finished`,
     `context_menu_failed`, `main_window_focus_regained`, and the `pending_context_menu` and
     `refresh_on_focus` fields.
@@ -21311,6 +21311,25 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     - `context_menu_failed`: F46.11's exact Error text.
   - No `src/ui/**` changes.
   Deps: T240.
+  - **Done.** `context_click`'s 6 steps (dialog, popup/path-edit, click/activate, archive/
+    remote/share-list, `menu_items`, set the request) run in exactly that order, confirmed by
+    review and by a test that would fail if the click/activate step were skipped or moved after
+    the archive/remote/share-list guard. `context_menu_finished`'s `OpenFolder` re-checks the
+    panel's current path against `req.folder` and looks the name up in the panel's current
+    entries, not a stale index. `refresh_on_focus` is set only by `Invoked` and cleared by its
+    one `main_window_focus_regained` re-read. `context_menu_failed` reuses `show_error` with
+    F46.11's exact text. Existing methods reused rather than duplicated: `click_row`,
+    `activate_panel`, `share_list_server`, `refresh_side` (the same pattern `on_job_events`
+    uses), `double_click_row`, `display_path`, `show_error`. Tester closed 4 real gaps:
+    a 4-row marked-set test proving `context_click` passes `menu_items`' clicked-row-first order
+    through unchanged (not just within `menu_items` itself), a double-`context_click` test
+    proving a second pending request cleanly replaces the first, explicit
+    `pending_context_menu.is_none()` checks before the request-building tests, and the
+    reviewer's optional cursor-sanity assertion on the three "F46.2 still happens" tests.
+    Verified clean (build/test/clippy/fmt) on Windows and, for every test that doesn't depend on
+    Windows path syntax, on the project's real Linux VM too; the Linux-only failures elsewhere in
+    `tests/app.rs`/`tests/remote.rs` were confirmed, by `git stash`, to be identical with or
+    without this diff - a pre-existing, unrelated gap, not something T241 introduced.
 - [ ] T242 (F46): `shellmenu/windows.rs`, `ShellContextMenu` (F46.4-F46.6, F46.9, F46.11,
   F46.12; Q262, Q269, Q270, Q275).
   - `Cargo.toml`: the Windows-only `windows` 0.62 dependency with exactly section 3's eight

@@ -72,6 +72,7 @@ use crate::settings::{
     self, bookmark_password_key, same_folder, Settings, SettingsError, SettingsLocation,
     WindowSettings,
 };
+use crate::shellmenu::{menu_items, ContextTarget, MenuOutcome, MenuRequest, ShellMenuError};
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
 use crate::viewer::embed::{
     is_embeddable_name, EmbedSession, ExternalAppHost, HostError, HostWindow, LaunchedApp,
@@ -1467,6 +1468,19 @@ pub struct AppState {
     /// it. `AppState::new`/`new_with_repaint` leave this `None`. T174 itself
     /// never drains this; there is no UI wiring yet.
     pub pending_drag_out: Option<DragOut>,
+    /// F46.2/F46.5 (T241): set by `context_click` to the right-click's
+    /// `MenuRequest`, for `ui/mod.rs` (T243) to take (`Option::take`) and
+    /// hand to a `ShellMenu` - the same "`dispatch` sets a field, `ui/mod.rs`
+    /// drains it two whole `frame` calls later" convention `pending_drag_out`
+    /// above already uses (`ui/mod.rs::ContextMenuStage`, 5.25). `None` means
+    /// no menu is pending. `AppState::new`/`new_with_repaint` leave this
+    /// `None`. T241 itself never drains this; there is no UI wiring yet.
+    pub pending_context_menu: Option<MenuRequest>,
+    /// F46.8 (T241): set by `context_menu_finished(Invoked)` to ask for one
+    /// more re-read of both panels the next time the main window regains
+    /// focus (`main_window_focus_regained`, called once per entry - later
+    /// focus changes do nothing once this is cleared back to `false`).
+    refresh_on_focus: bool,
     /// The pending background read of each panel, by [`net_slot`] (F23.9).
     net_pending: [Option<PendingNav>; 2],
     /// The id the next background read gets. Results with another id are stale.
@@ -2335,6 +2349,8 @@ impl AppState {
             path_edit: None,
             pending_clipboard_text: None,
             pending_drag_out: None,
+            pending_context_menu: None,
+            refresh_on_focus: false,
             net_pending: [None, None],
             net_next_id: 1,
             net_tx,
@@ -4083,6 +4099,148 @@ impl AppState {
         // doesn't do either a second time directly.
         self.click_row(side, row);
         self.enter_row(side);
+    }
+
+    /// F46.2, F46.3, F46.10 (T241): a right-click release on `side`'s panel,
+    /// at `target` (DESIGN.md 5.25 "`AppState::context_click`, in this
+    /// order"). `extended` is whether Shift was held (F46.5, Q270);
+    /// `client_pos` is the release point in the main window's client area,
+    /// physical pixels (`ui/mod.rs` converts egui points to this before
+    /// calling in).
+    ///
+    /// 1. A modal dialog is open: nothing at all (F46.10), like every other
+    ///    click.
+    /// 2. The drive menu, the bookmark popup or the history popup is open,
+    ///    or the path field is in edit mode: nothing (Q274) - their own
+    ///    click-outside handling elsewhere in `ui/` is untouched.
+    /// 3. Exactly what a plain click does (F46.2): `Row(r)` calls
+    ///    `click_row` (cursor + activate + end sweep + close search);
+    ///    `Background` calls `activate_panel` alone, which does not move the
+    ///    cursor.
+    /// 4. The panel is inside an archive or a remote server, or it shows a
+    ///    server's share list: no menu (F46.10), even though step 3 already
+    ///    happened.
+    /// 5. [`menu_items`] decides what the menu would be for (F46.1, F46.3,
+    ///    Q264, Q265); `None` (an out-of-range `Row`) means nothing more.
+    /// 6. Otherwise `pending_context_menu` is set, for `ui/mod.rs` (T243) to
+    ///    take two frames later.
+    pub fn context_click(
+        &mut self,
+        side: Side,
+        target: ContextTarget,
+        extended: bool,
+        client_pos: (f32, f32),
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.drive_menu.is_some()
+            || self.bookmark_menu.is_some()
+            || self.history_menu.is_some()
+            || self.path_edit.is_some()
+        {
+            return;
+        }
+        match target {
+            ContextTarget::Row(row) => self.click_row(side, row),
+            ContextTarget::Background => self.activate_panel(side),
+        }
+        let panel = self.side_panel(side);
+        if panel.archive.is_some()
+            || panel.remote.is_some()
+            || self.share_list_server(side).is_some()
+        {
+            return;
+        }
+        let Some((names, single_dir)) = menu_items(panel, target) else {
+            return;
+        };
+        let folder = panel.path.clone();
+        let folder_shown = self.display_path(&folder);
+        self.pending_context_menu = Some(MenuRequest {
+            side,
+            folder,
+            folder_shown,
+            names,
+            single_dir,
+            extended,
+            client_pos,
+        });
+    }
+
+    /// F46.7-F46.9 (T241): `ui/mod.rs` (T243) calls this with the outcome a
+    /// `ShellMenu::show` call returned for `req`, the very request
+    /// `context_click` built.
+    ///
+    /// - `Dismissed` (F46.7): nothing - no refresh, no message, marks and
+    ///   the cursor stay exactly where F46.2 left them.
+    /// - `Invoked` (F46.8): both panels are read again at once, the
+    ///   `on_job_events` pattern (cursors kept, marks pruned, no mark
+    ///   cleared - unlike after one of this app's own jobs, it cannot know
+    ///   what the entry did). `refresh_on_focus` is then set, for one more
+    ///   re-read the next time the main window regains focus
+    ///   (`main_window_focus_regained`), since many entries (a Delete
+    ///   confirmation, a Paste progress window, 7-Zip's dialog) finish after
+    ///   `InvokeCommand` has already returned.
+    /// - `OpenFolder` (F46.9): only when `side`'s panel is still at
+    ///   `req.folder` - it may have navigated elsewhere in the two frames
+    ///   the menu took to appear, or while it was open. `req.names`' first
+    ///   (and only, by `single_dir`) name is looked up by exact match among
+    ///   the panel's *current* entries; found, it is opened exactly as
+    ///   `double_click_row`/Enter would (F1.10, F23, F38, F40 unchanged).
+    ///   Not found (renamed or removed meanwhile): nothing.
+    pub fn context_menu_finished(&mut self, req: &MenuRequest, outcome: MenuOutcome) {
+        match outcome {
+            MenuOutcome::Dismissed => {}
+            MenuOutcome::Invoked => {
+                let _ = self.refresh_side(Side::Left, None);
+                let _ = self.refresh_side(Side::Right, None);
+                self.refresh_on_focus = true;
+            }
+            MenuOutcome::OpenFolder => {
+                if self.side_panel(req.side).path != req.folder {
+                    return;
+                }
+                let Some(name) = req.names.first() else {
+                    return;
+                };
+                let Some(idx) = self
+                    .side_panel(req.side)
+                    .entries
+                    .iter()
+                    .position(|e| &e.name == name)
+                else {
+                    return;
+                };
+                self.double_click_row(req.side, idx);
+            }
+        }
+    }
+
+    /// F46.11 (T241): the menu could not even be built - `ui/mod.rs` (T243)
+    /// calls this on `ShellMenu::show`'s `Err`. Exact wording: `Cannot show
+    /// the context menu for "<path>": <reason>`, the same convention F39.9's
+    /// `drag_out_failed` uses for its own OS-reported reason text.
+    pub fn context_menu_failed(&mut self, e: ShellMenuError) {
+        self.show_error(format!(
+            "Cannot show the context menu for \"{}\": {}",
+            e.path, e.reason
+        ));
+    }
+
+    /// F46.8's second re-read (T241): `ui/mod.rs` calls this on every frame
+    /// where it detects the main window regained focus (F18.5's
+    /// `regained_focus`), in both drive-selector modes. A no-op unless
+    /// `context_menu_finished(Invoked)` set `refresh_on_focus` - and even
+    /// then, only once: this clears the flag before doing anything else, so
+    /// a later focus change does nothing until another entry runs.
+    pub fn main_window_focus_regained(&mut self) {
+        if !self.refresh_on_focus {
+            return;
+        }
+        self.refresh_on_focus = false;
+        let _ = self.refresh_side(Side::Left, None);
+        let _ = self.refresh_side(Side::Right, None);
     }
 
     /// Enter on the cursor row (F1.10), reused by `Command::Enter` (and so by
