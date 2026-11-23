@@ -222,11 +222,24 @@ fn apply_mtime(path: &Path, modified: Option<SystemTime>) {
 /// unconditionally, even for a `rel` that must never be used to build a real
 /// destination path (see [`PlannedMember::rel`]'s own doc comment for that
 /// separate rule).
+///
+/// The separator is [`std::path::MAIN_SEPARATOR`] (`\` on Windows, `/` off
+/// it, F23.12/T73), not a hardcoded `\` - this is display text only (an
+/// F3/F5 progress/error message for browsing inside an archive), never used
+/// to build a real destination path, but it should still read as a native
+/// path on every OS (T239, the same bug class `resolve_cd_target`/
+/// `normalize_lexically`/`archive_candidates`/`TempFiles::alloc`/
+/// `app.rs`'s `archive_path` had before this pass).
 fn shown_path(source: &Path, rel: &Path) -> PathBuf {
     if rel.as_os_str().is_empty() {
         source.to_path_buf()
     } else {
-        PathBuf::from(format!("{}\\{}", source.display(), rel.display()))
+        PathBuf::from(format!(
+            "{}{}{}",
+            source.display(),
+            std::path::MAIN_SEPARATOR,
+            rel.display()
+        ))
     }
 }
 

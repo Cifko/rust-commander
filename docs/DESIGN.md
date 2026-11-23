@@ -15178,6 +15178,12 @@ pass, except the T42 UNC-error case, which T68 replaces.
   out of T73's scope and not built/tested off Windows this pass. Fix with `MAIN_SEPARATOR`, the
   same way `archive_path` was fixed, whenever F40 itself is picked up for macOS/Linux.
   Deps: T73.
+  - **Done.** `shown_path` now builds with `std::path::MAIN_SEPARATOR` instead of the literal
+    `\`. Re-confirmed display-only before changing it: its result only ever reaches
+    `errors.push((shown, ...))` and progress `current:` text; every real destination is still
+    built separately via `dest_root.join(rel)`. On Windows `MAIN_SEPARATOR` is still `\`, so this
+    is a no-op there. `cargo build`/`clippy`/`fmt` clean on Windows; unaffected by (and doesn't
+    affect) the pre-existing, out-of-scope `tests/archive.rs` Linux failures noted under T238.
 - [ ] T74 (F23) (later, not in this pass; Q81): The macOS backend.
   - `net/macos.rs`: `smbfs_url`, `parse_mount_output`, `classify_smbfs_error` and the
     `#[cfg(target_os = "macos")]` `SystemNetBackend` (5.9 "Backends", macOS).
