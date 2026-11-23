@@ -146,11 +146,11 @@ impl Trasher for PermanentDelete {
                 if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() =>
             {
                 let mut perms = meta.permissions();
-                // See the identical `#[allow]` in `ops::copy`: this crate is
-                // Windows-only, where clearing read-only has no
-                // world-writable side effect.
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
+                // T238 (follow-up to T73): shared `ops::allow_write` helper,
+                // not a direct `set_readonly(false)` - on Unix that would
+                // make the file world-writable instead of merely clearing
+                // the read-only attribute.
+                super::allow_write(&mut perms);
                 fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
                 remove_for_good(path, &meta).map_err(|e| e.to_string())
             }

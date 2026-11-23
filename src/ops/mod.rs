@@ -597,6 +597,37 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     normalize_components(a) == normalize_components(b)
 }
 
+/// Clears the read-only bit so an overwrite (Q5: "the Overwrite choice
+/// clears read-only first"), an extraction's own overwrite-prep
+/// (`archive::extract::clear_readonly`), a delete of a read-only
+/// file/directory (F5), a move's cross-volume copy-then-remove fallback, or a
+/// remote transfer's own overwrite-prep can proceed. On Windows this is
+/// exactly `Permissions::set_readonly(false)` - the read-only *attribute*,
+/// with no other side effect. On Unix, `set_readonly(false)` is documented to
+/// instead OR in *every* write bit (owner, group, other, `0o222`), which
+/// would make the file world-writable - not what "clear read-only" means
+/// here - so this only adds the owner's own write bit (`0o200`) instead,
+/// leaving every other permission bit exactly as it was.
+///
+/// `pub(crate)` (T238, follow-up to T73): originally a private helper inside
+/// `ops::copy`, moved here so every other site that needs to clear read-only
+/// on Unix (`archive::extract`, `ops::delete`, `ops::mv`, `remote::transfer`)
+/// can share this exact same fix instead of each carrying its own
+/// `set_readonly(false)` call - which, left as-is, would make a file
+/// world-writable on Unix at each of those sites too, now that T73 landed
+/// real Unix support.
+#[cfg(windows)]
+pub(crate) fn allow_write(perms: &mut std::fs::Permissions) {
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+}
+
+#[cfg(unix)]
+pub(crate) fn allow_write(perms: &mut std::fs::Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(perms.mode() | 0o200);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,6 +1249,82 @@ mod tests {
         let err =
             validate(OpKind::Copy, std::slice::from_ref(&link), &dest).expect_err("must fail");
         assert_eq!(err.to_string(), "Cannot copy a file onto itself");
+    }
+
+    // ---- allow_write (T238, follow-up to T73) ------------------------------
+    //
+    // No existing test, on either platform, called `allow_write` directly -
+    // every other test only exercises it indirectly through a full
+    // copy/move/delete/extract pipeline, which can't isolate what the
+    // function itself does to a `Permissions` value. The `#[cfg(unix)]` test
+    // below in particular can't run in this sandbox (Windows-only CI/dev
+    // machine), but it pins down the exact bit arithmetic by hand so a
+    // regression (e.g. someone "simplifying" back to `mode | 0o222`) is
+    // caught the moment it's actually built on Unix.
+
+    #[cfg(windows)]
+    #[test]
+    fn allow_write_clears_the_readonly_attribute() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.txt");
+        touch(&path);
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("set_permissions");
+
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        assert!(perms.readonly(), "test setup: file must start read-only");
+        allow_write(&mut perms);
+        assert!(
+            !perms.readonly(),
+            "allow_write must clear the read-only attribute"
+        );
+    }
+
+    /// Pins down the exact bit arithmetic behind T238's fix: on Unix,
+    /// `allow_write` must OR in exactly the owner-write bit (`0o200`) and
+    /// nothing else - it must never touch the group/other write bits
+    /// (`0o020`/`0o002`), the way the original bug
+    /// (`Permissions::set_readonly(false)`, documented to OR in `0o222`)
+    /// did, since that would make a file world-writable instead of merely
+    /// clearing the read-only attribute.
+    #[cfg(unix)]
+    #[test]
+    fn allow_write_adds_only_the_owner_write_bit_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The common case this fix targets (read-only for everyone,
+        // matching the original T73 bug report, and `allow_write`'s own doc
+        // comment): 0o444 -> 0o644 (owner gains write; group/other stay
+        // read-only, matching the original T73 fix's intent exactly).
+        let mut perms = std::fs::Permissions::from_mode(0o444);
+        allow_write(&mut perms);
+        assert_eq!(perms.mode() & 0o777, 0o644);
+        assert!(
+            !perms.readonly(),
+            "allow_write must clear std's own readonly() check (mode & 0o222 == 0) too"
+        );
+
+        // No permissions at all (0o000): `allow_write` must still only add
+        // 0o200 - it must never also grant group/other write access the
+        // way `mode | 0o222` (the old bug) would have.
+        let mut perms = std::fs::Permissions::from_mode(0o000);
+        allow_write(&mut perms);
+        assert_eq!(perms.mode() & 0o777, 0o200);
+
+        // A file that already has group/other write bits set (unusual, but
+        // possible) keeps them exactly as they were: `allow_write` only
+        // ever ORs in 0o200, so it can neither be the source of a newly
+        // world-writable file nor clear a bit that was already set.
+        let mut perms = std::fs::Permissions::from_mode(0o646);
+        allow_write(&mut perms);
+        assert_eq!(perms.mode() & 0o777, 0o646);
+
+        // Owner already had write (0o200 already set): OR-ing it again is a
+        // no-op, not a toggle.
+        let mut perms = std::fs::Permissions::from_mode(0o600);
+        allow_write(&mut perms);
+        assert_eq!(perms.mode() & 0o777, 0o600);
     }
 
     // ---- normalize_lexically (T185 review round 2, remaining MINOR) -------

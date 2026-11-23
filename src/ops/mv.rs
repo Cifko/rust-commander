@@ -744,11 +744,11 @@ fn clear_readonly_if_present(dst: &Path) {
     if let Ok(existing) = fs::metadata(dst) {
         let mut perms = existing.permissions();
         if perms.readonly() {
-            // See `ops::copy::copy_file_chunked`'s identical `#[allow]`:
-            // this crate is Windows-only, where clearing read-only has none
-            // of the world-writable-on-Unix implications clippy warns about.
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
+            // Shared `ops::allow_write` helper (T238, follow-up to T73), not
+            // a direct `set_readonly(false)` - on Unix that would make `dst`
+            // world-writable instead of merely clearing the read-only
+            // attribute, now that this path is reachable off Windows too.
+            super::allow_write(&mut perms);
             let _ = fs::set_permissions(dst, perms);
         }
     }

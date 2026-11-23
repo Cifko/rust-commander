@@ -80,6 +80,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::jobs::{JobContext, JobOutcome, JobRun, Progress};
+use crate::ops::allow_write;
 use crate::ops::copy::ConflictPolicy;
 
 use super::{RemoteError, RemoteFs, RemoteKind, RemotePath, RemoteWriter};
@@ -701,12 +702,16 @@ fn open_read(src: &EndpointRef) -> Result<Box<dyn Read + Send>, String> {
 /// Overwrite choice clears read-only first", reused from `ops::copy`'s
 /// identical rule) - meaningless, and never consulted, for a remote
 /// destination (Q233: no read-only/permission carry-over).
+///
+/// Uses the shared `ops::allow_write` helper (T238, follow-up to T73), not a
+/// direct `set_readonly(false)` - on Unix that would make `dst`
+/// world-writable instead of merely clearing the read-only attribute, now
+/// that this path is reachable off Windows too.
 fn clear_readonly_if_present(dst: &Path) {
     if let Ok(existing) = fs::metadata(dst) {
         let mut perms = existing.permissions();
         if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
+            allow_write(&mut perms);
             let _ = fs::set_permissions(dst, perms);
         }
     }

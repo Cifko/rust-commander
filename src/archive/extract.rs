@@ -25,7 +25,7 @@ use std::time::SystemTime;
 
 use crate::jobs::{JobOutcome, JobRun, Progress};
 use crate::ops::copy::ConflictPolicy;
-use crate::ops::Destination;
+use crate::ops::{allow_write, Destination};
 
 use super::{extract_members, ArchiveError, ArchiveIndex, ExtractItem, PlannedMember};
 
@@ -82,16 +82,16 @@ fn remove_partial_file(dest: &Path) -> Result<(), String> {
 /// permissions is ignored, exactly like that version, since the write
 /// attempt right after this call will surface a real error of its own if the
 /// clear didn't actually take effect.
+///
+/// Uses the shared `ops::allow_write` helper (T238, follow-up to T73), not a
+/// direct `set_readonly(false)` - on Unix that would make `dest`
+/// world-writable instead of merely clearing the read-only attribute, now
+/// that this path is reachable off Windows too.
 fn clear_readonly(dest: &Path) {
     if let Ok(existing) = fs::metadata(dest) {
         let mut perms = existing.permissions();
         if perms.readonly() {
-            // See `ops::copy::copy_file_chunked`'s own identical `#[allow]`:
-            // this crate is Windows-only, where clearing read-only has none
-            // of the "world-writable" implications this lint warns about on
-            // Unix.
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
+            allow_write(&mut perms);
             let _ = fs::set_permissions(dest, perms);
         }
     }

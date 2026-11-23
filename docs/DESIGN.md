@@ -15140,7 +15140,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
   test-coverage ideas noted but not pursued: Unix `symlink`-based siblings for the junction tests
   in `tests/listing.rs`/`tests/pack.rs`, and a `chmod 000`-based Unix sibling for the
   `DenyReadGuard` read-error tests in `tests/copy.rs`/`tests/move.rs` (self-skipping under root).)*
-- [ ] T238 (follow-up to T73, no F-number): `set_readonly(false)` makes a file world-writable on
+- [x] T238 (follow-up to T73, no F-number): `set_readonly(false)` makes a file world-writable on
   Unix instead of owner-write-only, the same bug T73's review found and fixed in `ops/copy.rs`'s
   overwrite-prep path (fixed there with a shared `allow_write` helper: `#[cfg(windows)]` unchanged,
   `#[cfg(unix)]` sets only the owner write bit, `0o200`). The same call is still present,
@@ -15149,7 +15149,25 @@ pass, except the T42 UNC-error case, which T68 replaces.
   `allow_write` helper to a shared location (e.g. `pub(crate)` in `ops/mod.rs`) and use it at
   these four sites too.
   Deps: T73.
-- [ ] T239 (follow-up to T73, no F-number, cosmetic only): `archive/extract.rs`'s `shown_path`
+  - **Done.** `allow_write` moved to `pub(crate) fn allow_write(perms: &mut std::fs::Permissions)`
+    in `ops/mod.rs` (`#[cfg(windows)]`: unchanged `set_readonly(false)`, with its clippy allow
+    now living in this one place; `#[cfg(unix)]`: `perms.set_mode(perms.mode() | 0o200)`), and
+    `ops/copy.rs`'s own former private copy removed. All 5 sites (the original plus the 4 listed
+    above) now call it - `super::allow_write` from inside `ops`'s own submodules,
+    `crate::ops::allow_write` from `archive`/`remote`. Traced every call site's surrounding code:
+    each already had a mutable `Permissions` from the *same* path about to be retried, so each
+    became a one-line substitution with no restructuring. Verified the bit math by hand and with
+    a new `#[cfg(unix)]` unit test (`0o444`->`0o644`, `0o000`->`0o200`, already-set bits left
+    untouched, never able to set a group/other write bit the way the old `set_readonly(false)`
+    bug did) - confirmed on the project's real Linux VM (`cargo build`/`clippy`/`cargo test --lib
+    ops::` all clean there, the new Unix test passes for real). `cargo test --test copy --test
+    move --test delete` also clean on Linux. `cargo test --test archive`/`--test remote` have
+    pre-existing failures unrelated to this change (confirmed identical, by `git stash`/re-run, at
+    the T75 commit before this task - F40/F41 are their own features, not ported for Linux this
+    pass; out of scope here). Review found one pre-existing MINOR, left alone as out of scope:
+    `tests/copy.rs`/`tests/move.rs` still call `set_readonly(false)` directly in test-cleanup code
+    (not a production path, no test asserts the resulting mode).
+- [x] T239 (follow-up to T73, no F-number, cosmetic only): `archive/extract.rs`'s `shown_path`
   hardcodes `format!("{}\\{}", source.display(), rel.display())` with no `#[cfg(windows)]` guard,
   the same bug class T73 found and fixed five times elsewhere (`resolve_cd_target`,
   `normalize_lexically`, `archive_candidates`, `TempFiles::alloc`, `app.rs`'s `archive_path`, and

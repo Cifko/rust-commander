@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use crate::jobs::{ConflictChoice, JobContext, JobOutcome, JobRun, Progress};
 
 use super::scan::{self, Plan, PlanKind};
-use super::Destination;
+use super::{allow_write, Destination};
 
 /// DESIGN.md's "Chunked copy" rule: "1 MiB buffer. Check `is_cancelled()`
 /// between chunks."
@@ -613,26 +613,6 @@ fn cleanup_and_wrap_error(dst: &Path, source: io::Error) -> CopyError {
             cleanup_error,
         },
     }
-}
-
-/// Clears the read-only bit so an overwrite (Q5: "the Overwrite choice
-/// clears read-only first") or a test's own cleanup can proceed. On Windows
-/// this is exactly `Permissions::set_readonly(false)` - the read-only
-/// *attribute*, with no other side effect. On Unix, `set_readonly(false)` is
-/// documented to instead OR in *every* write bit (owner, group, other,
-/// `0o222`), which would make the file world-writable - not what "clear
-/// read-only" means here - so this only adds the owner's own write bit
-/// (`0o200`) instead, leaving every other permission bit exactly as it was.
-#[cfg(windows)]
-fn allow_write(perms: &mut fs::Permissions) {
-    #[allow(clippy::permissions_set_readonly_false)]
-    perms.set_readonly(false);
-}
-
-#[cfg(unix)]
-fn allow_write(perms: &mut fs::Permissions) {
-    use std::os::unix::fs::PermissionsExt;
-    perms.set_mode(perms.mode() | 0o200);
 }
 
 /// True if `dst` (which must already exist) is the exact same file as the
