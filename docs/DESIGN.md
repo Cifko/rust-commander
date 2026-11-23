@@ -21526,7 +21526,38 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     - `Copy` from the menu, then quitting the app, then pasting in Explorer still pastes (Q275);
     - a folder on an SMB share gets its menu.
   - If any check fails, file a follow-up task rather than marking T244 done.
+  - **Results (user hand check, 2026-11-24):** every check passed - local-file menu matches
+    Explorer's, two-file selection, `Send to`/`Open with`/`New` contents and icons, the
+    background menu, `New` > `Folder`, `Delete`, `Open` on a folder, Esc/outside-click/Alt
+    dismissal, and `Copy` surviving the app's own exit - **except** the SMB-share check: a
+    *subfolder inside* an SMB share (e.g. `\\naska\web\SomeFolder`) gets a working menu, but the
+    share's own root (`\\naska\web` itself) does not - right-click shows no usable menu (no
+    `Copy`, and generally nothing that works on an ordinary folder works on the share root),
+    though entering it (double-click/Enter) works fine. Filed as T245 rather than marking this
+    checklist item done; every other T244 item is confirmed working. T244 stays unchecked
+    pending T245.
   Deps: T243.
+- [ ] T245 (F46): Fix the shell context menu for an SMB share's own root (e.g. `\\naska\web`,
+  as opposed to a folder inside it, e.g. `\\naska\web\SomeFolder`, which already works).
+  - Found by T244's hand check (2026-11-24): a share root's row gets no usable menu at all
+    (no `Copy`, nothing an ordinary folder's menu offers), though browsing into it still works.
+  - Likely cause: a bare UNC share root (`\\server\share`, no further path) may need to be
+    parsed/bound through the shell's `Network` namespace rather than the plain-filesystem
+    `SHParseDisplayName`/`SHBindToParent`/`SHBindToObject` path `shellmenu/windows.rs` already
+    uses for ordinary folders and files (T242) - investigate what `SHParseDisplayName` actually
+    returns for a bare share root (parse error? a `PIDL` that binds to the wrong - or a
+    non-file-system - `IShellFolder`?) and fix `prepare()`'s binding for that one case. A plain
+    local drive root (`C:\`) already works today (reused by T242's own tests) and is the closest
+    working comparison - check what's different about a share root's PIDL/attributes versus a
+    drive root's.
+  - A UNC *server* with no share (`\\naska`, item 23's "lists that server's shares" case) is out
+    of scope for this task - it is not a real filesystem folder in the app's own model, so it
+    likely never reaches `ShellContextMenu` at all; confirm that and leave it alone unless it
+    turns out to matter.
+  - Needs a real SMB share to test against (no headless equivalent for the real COM call, same
+    as T242) - do this by hand, the same way T244 was done, with the user's up-front permission
+    each time (CLAUDE.md).
+  Deps: T242.
 
 ## 7. Open questions (resolved)
 
