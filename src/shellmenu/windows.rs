@@ -974,6 +974,98 @@ mod tests {
         );
     }
 
+    /// `\\naska\web`'s real display form (`net::UncPath::windows_path`, via
+    /// `net::ShareName::root_text`): a trailing backslash, unlike a local
+    /// drive root's own `PathBuf`, which `std::path` already normalizes the
+    /// same way. T245's own tests build `req.folder` this way so they match
+    /// what `AppState::context_click` (T241) would actually hand `prepare`
+    /// for a share's own root, not a hand-trimmed approximation of it.
+    const T245_REAL_SHARE_ROOT: &str = r"\\naska\web\";
+
+    /// T245 (F46): a bare UNC share root (`\\naska\web`, as opposed to a
+    /// folder inside it) found by T244's hand check to get "no usable
+    /// menu" in the real app - this is the closest working comparison the
+    /// filed task names, `background_menu_for_the_drive_root_builds` above,
+    /// aimed at a real share's own root instead of a local drive's.
+    /// `#[ignore]`d (needs a real, reachable SMB share on this machine's
+    /// LAN, not just a real local filesystem like every other test in this
+    /// module) - run by hand with `cargo test -- --ignored`.
+    ///
+    /// Investigated for T245 (same real share, same production
+    /// `prepare` call, with COM initialized the same way
+    /// `background_menu_for_the_drive_root_builds` needs it): `prepare`
+    /// already builds a working background menu for `\\naska\web` today -
+    /// `verbs()` includes `properties` and `New`, the same shape as the
+    /// local-tempdir and drive-root cases above, not a cut-down or
+    /// non-filesystem menu. No `SHParseDisplayName`/`SHBindToObject`
+    /// difference was found between a bare share root and a drive root or
+    /// an ordinary folder, with or without a trailing backslash. This test
+    /// pins that working behavior down; see this module's own report for
+    /// the full investigation and why no code change followed from it.
+    #[test]
+    #[ignore]
+    fn background_menu_for_a_real_unc_share_root_builds_and_has_properties() {
+        let win = TestWindow::new();
+        let share_root = PathBuf::from(T245_REAL_SHARE_ROOT);
+        let req = req_for(&share_root, &[], false);
+
+        with_com(|| {
+            let prepared = match (ShellContextMenu).prepare(Some(win.hwnd.0 as isize), &req) {
+                Ok(p) => p,
+                Err(e) => panic!("expected Ok, got Err({e:?})"),
+            };
+            let verbs = prepared.verbs();
+            assert!(
+                verbs.iter().any(|v| v
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("properties"))),
+                "verbs: {verbs:?}"
+            );
+        });
+    }
+
+    /// T245's item-menu half of the same real-share comparison: a real
+    /// entry sitting directly at the share's own root (not one level down,
+    /// which T244's hand check already found working) still gets `Copy`
+    /// and `Delete`, the same as `item_menu_for_one_file_has_properties_and_delete_but_not_rename`
+    /// above checks for a local file. Reads whatever the share's root
+    /// happens to contain right now, rather than hardcoding one file name,
+    /// so this does not depend on the share's exact contents staying the
+    /// same - it is skipped (not failed) if the root is currently empty.
+    /// `#[ignore]`d for the same reason as the background test above.
+    #[test]
+    #[ignore]
+    fn item_menu_for_a_real_entry_at_a_unc_share_root_has_copy_and_delete() {
+        let win = TestWindow::new();
+        let share_root = PathBuf::from(T245_REAL_SHARE_ROOT);
+        let Some(entry) = std::fs::read_dir(&share_root)
+            .expect("read the real share's root")
+            .filter_map(|e| e.ok())
+            .next()
+        else {
+            eprintln!("skipping: {T245_REAL_SHARE_ROOT} has no entries to test against");
+            return;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let req = req_for(&share_root, &[&name], false);
+
+        with_com(|| {
+            let prepared = match (ShellContextMenu).prepare(Some(win.hwnd.0 as isize), &req) {
+                Ok(p) => p,
+                Err(e) => panic!("expected Ok, got Err({e:?})"),
+            };
+            let verbs = prepared.verbs();
+            let has_verb = |want: &str| {
+                verbs
+                    .iter()
+                    .any(|v| v.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(want)))
+            };
+            assert!(has_verb("copy"), "verbs: {verbs:?}");
+            assert!(has_verb("delete"), "verbs: {verbs:?}");
+            assert!(has_verb("properties"), "verbs: {verbs:?}");
+        });
+    }
+
     #[test]
     fn a_file_deleted_after_being_listed_gives_an_error_with_its_path_and_a_reason() {
         let dir = tempfile::tempdir().expect("tempdir");

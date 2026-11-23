@@ -23342,6 +23342,30 @@ permission, asked up front, before it starts (CLAUDE.md) - that is separate from
     as T242) - do this by hand, the same way T244 was done, with the user's up-front permission
     each time (CLAUDE.md).
   Deps: T242.
+  - **Investigated (2026-11-24), no code change made.** Called the real, unmodified
+    `ShellContextMenu::prepare()` (via two new `#[ignore]`d tests) against the real,
+    reachable `\\naska\web` share, using the exact path form (`net::UncPath::windows_path()`'s
+    trailing-backslash form) the app itself builds for a share root. Both the background menu
+    for the share root and the item menu for a real file sitting directly in it came back `Ok`,
+    with the full normal verb set (`properties`, `New`, `cut`, `copy`, `delete`, and every real
+    installed shell extension) - indistinguishable from the drive-root case T242's own tests
+    already cover. A standalone raw-Win32 diagnostic against `SHParseDisplayName`/
+    `SHBindToObject`/`SHBindToParent`/`GetUIObjectOf`/`CreateViewObject` likewise found no
+    difference between a share root and an ordinary folder, with or without a trailing
+    backslash. So `prepare()` and its helpers are unchanged; the two new tests are a real-network
+    regression check, committed alongside T242's existing ones.
+  - **Leading hypothesis: not a bug, a likely mis-click during T244.** This app's own
+    `AppState::context_click` already returns before building any `MenuRequest` whenever the
+    panel is showing a server's synthetic share list (`share_list_server(side).is_some()`) -
+    exactly F46's documented non-goal for `\\naska` itself (no share named), Q266. A share-list
+    row (e.g. "web", one level above the share) looks very similar to being *inside* the share
+    and is easy to conflate by hand: right-clicking that row correctly gives no menu by design
+    (Q266), while double-click/Enter correctly still navigates into it - which matches exactly
+    what T244 reported ("I can right click it, I can just enter into it").
+  - **Not resolved - needs a sharper hand-check**, explicitly distinguishing "right-click the
+    share's row while the panel still shows the server's share list" from "right-click inside
+    the share after it's open", before this is closed as "not a bug" or reopened with a fault
+    that was actually reproduced. Needs the user's up-front permission each time (CLAUDE.md).
 
 ### Tasks for F47 (empty-area click), F48 (Shift+click) and F49 (Num+/Num-) (T246-T250)
 
