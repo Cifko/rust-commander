@@ -23402,7 +23402,7 @@ ones most worth confirming with the user, since each could reasonably go the oth
     fixes re-reviewed and tested; the tester additionally reverted each guard by hand to confirm
     the fixed test genuinely fails without it, then confirmed `mark_range(0, 999_999)` completes
     instantly with no panic. Reviewer: APPROVE. Tester: PASS.
-- [ ] T247 (F47, F48): Wire both clicks into the panels (F47.1-F47.5, F48.1-F48.6).
+- [x] T247 (F47, F48): Wire both clicks into the panels (F47.1-F47.5, F48.1-F48.6).
   - `ui/panel_view.rs`: `PanelClick::ShiftMark`/`Background`, `click_outcome`'s `shift_held`,
     and the empty area's `clicked()`, as 5.26 describes. Update the F46.14 comment.
   - `ui/mod.rs`: `apply_click`'s two arms.
@@ -23425,6 +23425,23 @@ ones most worth confirming with the user, since each could reasonably go the oth
     - a Ctrl+Shift+click toggles one mark (Ctrl wins);
     - a Shift+press that moves past the drag threshold marks nothing.
   Deps: T246.
+  - **Done.** `PanelClick::ShiftMark`/`Background`, `click_outcome`'s `shift_held` parameter and
+    the empty area's `clicked()` read (reusing T243's existing interact rect, no new allocation)
+    wired up exactly as 5.26 describes, with every listed test. A real test-harness gap was
+    found and fixed along the way: egui 0.36.2's `InputState::modifiers` is only updated by a
+    real `Event::ModifiersChanged`, not by a `PointerButton` event's own (unused) `modifiers`
+    field - the synthetic test helper now sends that event too (confirmed this was a test-only
+    gap, not a production bug, since egui-winit always emits a real `ModifiersChanged` for
+    genuine hardware modifier changes). Code review: APPROVE (2 non-blocking MINORs: a test that
+    could be made to pin the exact half-gap boundary more tightly; a note that one test would
+    also pass if a drag had simply never started, which is fine since that's what it's checking
+    for). Ux-reviewer: APPROVE, after an independent headless pixel-boundary probe at 5 DPI
+    scales confirmed the last-row/empty-area split still sits exactly on T243's established
+    boundary with no dead band, and confirmed Shift+click's inactive-panel fallback (F48.3) and
+    Ctrl+Shift+click's Ctrl-wins behavior (F48.4) both read correctly from a user's perspective.
+    Tester independently exercised the already-active-panel no-op case (F47.4), a two-Shift-click
+    re-anchoring sequence (F48.2), and Shift+click in a share list through the real UI (F48.5).
+    Reviewer: APPROVE. UX reviewer: APPROVE. Tester: PASS.
 - [x] T248 (F49): `src/mask.rs`, `NameMask` (F49.5).
   - `pub mod mask;` in `lib.rs`, and `NameMask::parse`/`matches` as 5.26 describes. No new
     dependency and no `regex`.

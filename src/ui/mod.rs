@@ -4770,6 +4770,8 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
         Some(panel_view::PanelClick::Cursor(row)) => state.click_row(side, row),
         Some(panel_view::PanelClick::CtrlMark(row)) => state.ctrl_click_row(side, row),
         Some(panel_view::PanelClick::Open(row)) => state.double_click_row(side, row),
+        Some(panel_view::PanelClick::ShiftMark(row)) => state.shift_click_row(side, row),
+        Some(panel_view::PanelClick::Background) => state.click_background(side),
         None => {}
     }
 }
@@ -40981,6 +40983,899 @@ mod context_menu_tests {
         eframe::App::on_exit(&mut app);
 
         assert_eq!(fake.flush_count(), 1);
+    }
+}
+
+/// T247 (F47 "empty-area click", F48 "Shift+click"): headless UI tests
+/// driving the real `CommanderApp::frame` end to end - `ui/panel_view.rs`'s
+/// own `click_outcome` unit tests already cover the plain function in
+/// isolation; these exercise `apply_click`'s two new arms
+/// (`PanelClick::Background`/`ShiftMark`) and the real `AppState::
+/// click_background`/`shift_click_row` they call, through synthetic
+/// `egui::Event::PointerButton` press/release pairs, the same "real frames,
+/// no OS input" shape `context_menu_tests`/`drag_out_tests` already use.
+#[cfg(test)]
+mod empty_area_and_shift_click_tests {
+    use super::*;
+    use crate::panel::PanelState;
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        }
+    }
+
+    fn input_with(events: Vec<egui::Event>) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events = events;
+        input
+    }
+
+    fn input_with_time(events: Vec<egui::Event>, time: f64) -> egui::RawInput {
+        let mut input = input_with(events);
+        input.time = Some(time);
+        input
+    }
+
+    fn press_event(pos: egui::Pos2, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        }
+    }
+
+    fn release_event(pos: egui::Pos2, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        }
+    }
+
+    /// A primary-button press and release at `pos`, with `modifiers` held
+    /// throughout, as one frame's events. `RawInput` has no top-level
+    /// "current modifiers" field in this egui version - `InputState::
+    /// begin_pass` instead carries the previous frame's `modifiers` forward
+    /// and updates it only on an explicit `Event::ModifiersChanged`
+    /// (`drag_out_tests`'s own `ctrl_input` doc comment has the full
+    /// explanation) - so an explicit one is pushed here too, not just set
+    /// on the `PointerButton` events' own (otherwise unread by `ui.input(|i|
+    /// i.modifiers)`) `modifiers` field.
+    fn click_events(pos: egui::Pos2, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            press_event(pos, modifiers),
+            release_event(pos, modifiers),
+        ]
+    }
+
+    /// One whole frame, through `CommanderApp::raw_input_hook` first - the
+    /// real `eframe::App` step every other mouse-gesture test module in this
+    /// file also takes (`drag_out_tests::run_frame`'s own doc comment has
+    /// the full explanation).
+    fn run_frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+        app.raw_input_hook(ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input, returning the last one's output.
+    fn settle(ctx: &egui::Context, app: &mut CommanderApp, passes: usize) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            last = Some(run_frame(ctx, app, windowed_input()));
+        }
+        last.expect("at least one pass")
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting) - this module's own copy
+    /// of the same small helper every other test module in this file keeps.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Every `Shape::Rect` filled with exactly `fill` (walking into
+    /// `Shape::Vec` nesting) - this module's own copy of the same small
+    /// helper every other test module in this file keeps.
+    fn rects_filled_with(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == fill => {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut out);
+        }
+        out
+    }
+
+    /// `side`'s own table area rect: among the `list_background` fills, the
+    /// one with the table area's own `CONTAINER_RADIUS` (not
+    /// `CONTROL_RADIUS`, the scrollbar track's own corner radius painted in
+    /// the same colour) - this module's own copy of `command_line_
+    /// visibility_tests`'s own `table_area_rect`.
+    fn table_area_rect(shapes: &[egui::epaint::ClippedShape], side: Side) -> egui::Rect {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.fill == fill
+                        && rect_shape.corner_radius
+                            == egui::CornerRadius::same(palette::CONTAINER_RADIUS) =>
+                {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let fill = test_palette().list_background;
+        let mut rects = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut rects);
+        }
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            rects.len(),
+            2,
+            "both panels' table areas should be painted, got {rects:?}"
+        );
+        match side {
+            Side::Left => rects[0],
+            Side::Right => rects[1],
+        }
+    }
+
+    /// The scrollbar track's own rect (`panel_view.rs::scrollbar_track_
+    /// rects`'s own doc comment: painted in `list_background` like the
+    /// table area, but with a corner radius other than `CONTAINER_RADIUS`) -
+    /// there is at most one here, since only a panel whose rows overflow
+    /// the list gets one.
+    fn scrollbar_track_rect(shapes: &[egui::epaint::ClippedShape]) -> egui::Rect {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.fill == fill
+                        && rect_shape.corner_radius
+                            != egui::CornerRadius::same(palette::CONTAINER_RADIUS) =>
+                {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let fill = test_palette().list_background;
+        let mut rects = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut rects);
+        }
+        rects
+            .into_iter()
+            .next()
+            .expect("a scrollbar track should be painted")
+    }
+
+    fn has_command_line_focus(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+    }
+
+    /// F48.8's fixture (`tests/app.rs::f48_example_state`'s own copy, built
+    /// as a real `CommanderApp` instead of a bare `AppState`): the left
+    /// panel active, showing rows `0:[..] 1:[docs] 2:a.txt 3:b.jpg 4:c.JPG
+    /// 5:d.png 6:e`, no marks. The right panel has a few plain files too,
+    /// for the tests that click its rows.
+    fn f48_example_app() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left_dir.path().join("docs")).unwrap();
+        for name in ["a.txt", "b.jpg", "c.JPG", "d.png", "e"] {
+            std::fs::write(left_dir.path().join(name), b"x").unwrap();
+        }
+        let right_dir = tempfile::tempdir().unwrap();
+        for name in ["p", "q", "r", "s"] {
+            std::fs::write(right_dir.path().join(name), b"x").unwrap();
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let app = CommanderApp::new(AppState::new(left, right));
+        assert_eq!(
+            app.state
+                .left
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["..", "docs", "a.txt", "b.jpg", "c.JPG", "d.png", "e"],
+            "sanity: fixture must match F48.8's row layout exactly"
+        );
+        (left_dir, right_dir, app)
+    }
+
+    // ---- F47: empty-area click --------------------------------------------
+
+    /// F47.6's example: the left panel (inactive) shows `0:[..] 1:a.txt`,
+    /// cursor on row 1, `a.txt` marked; the right panel (active) has its own
+    /// cursor and mark. A click below `a.txt` in the left panel activates
+    /// it, with no cursor or mark change anywhere.
+    #[test]
+    fn left_click_in_the_empty_area_of_the_inactive_panel_activates_it_without_moving_cursor_or_marks(
+    ) {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::write(right_dir.path().join("b.txt"), b"x").unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.active = Side::Right;
+        state.left.cursor = 1; // a.txt
+        state.left.toggle_mark_at(1);
+        state.right.cursor = 1; // b.txt
+        state.right.toggle_mark_at(1);
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(empty_pos, egui::Modifiers::NONE)),
+        );
+
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "F47.2: the clicked panel becomes active"
+        );
+        assert_eq!(app.state.left.cursor, 1, "F47.2: the cursor does not move");
+        assert!(app.state.left.is_marked(1), "F47.2: marks never change");
+        assert_eq!(
+            app.state.right.cursor, 1,
+            "the other panel's cursor is unchanged"
+        );
+        assert!(
+            app.state.right.is_marked(1),
+            "the other panel's marks are unchanged"
+        );
+    }
+
+    /// F47.3: a double-click on the empty area of the inactive panel does
+    /// exactly F47.2 too - it must not navigate to the parent folder, unlike
+    /// a double-click on a row would.
+    #[test]
+    fn double_click_in_the_empty_area_of_the_inactive_panel_only_activates_it_and_does_not_navigate_up(
+    ) {
+        let parent_dir = tempfile::tempdir().unwrap();
+        let left_dir = parent_dir.path().join("left_sub");
+        std::fs::create_dir(&left_dir).unwrap();
+        std::fs::write(left_dir.join("a.txt"), b"x").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.clone()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.active = Side::Right;
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+        let path_before = app.state.left.path.clone();
+        let cursor_before = app.state.left.cursor;
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with_time(click_events(empty_pos, egui::Modifiers::NONE), 0.0),
+        );
+        // Well inside egui's own `max_double_click_delay` (0.3s default).
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with_time(click_events(empty_pos, egui::Modifiers::NONE), 0.1),
+        );
+
+        assert_eq!(app.state.active, Side::Left);
+        assert_eq!(
+            app.state.left.path, path_before,
+            "F47.3: a double-click on the empty area never navigates to the \
+             parent"
+        );
+        assert_eq!(app.state.left.cursor, cursor_before);
+        assert!(app.state.dialog.is_none());
+    }
+
+    /// F47.3: Ctrl+click on the empty area of the inactive panel does
+    /// exactly F47.2 too - it must not mark anything.
+    #[test]
+    fn ctrl_click_in_the_empty_area_of_the_inactive_panel_only_activates_it_without_marking() {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.active = Side::Right;
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+        let cursor_before = app.state.left.cursor;
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(empty_pos, egui::Modifiers::CTRL)),
+        );
+
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "F47.3: Ctrl+click on the empty area still activates"
+        );
+        assert_eq!(app.state.left.cursor, cursor_before);
+        assert!(
+            (0..app.state.left.entries.len()).all(|i| !app.state.left.is_marked(i)),
+            "F47.3: Ctrl+click on the empty area never marks"
+        );
+    }
+
+    /// T243 round 3's edge case (MINOR 2), now for the left button, driven
+    /// through the real `CommanderApp::frame`: a left click just inside the
+    /// last row's own highlighted fill (below its bare `resp.rect`, but
+    /// still within the half-gap that visually belongs to its fill) must
+    /// still move the cursor there, not land on the empty area below it.
+    #[test]
+    fn left_click_just_inside_the_last_rows_fill_through_the_real_app_still_moves_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        let last_idx = state.left.entries.len() - 1;
+        assert_eq!(
+            state.left.entries[last_idx].name, "c.txt",
+            "sanity: c.txt should sort last"
+        );
+        state.left.cursor = last_idx;
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        // Warm-up, then a settled baseline measurement, mirroring `panel_
+        // view::left_click_just_inside_the_last_rows_fill_still_moves_the_
+        // cursor_there`'s own two-pass rationale.
+        let _ = run_frame(&ctx, &mut app, windowed_input());
+        let baseline = run_frame(&ctx, &mut app, windowed_input());
+        let palette = test_palette();
+        let cursor_fills = rects_filled_with(&baseline.shapes, palette.cursor_background);
+        assert!(
+            !cursor_fills.is_empty(),
+            "the last row's own cursor fill should have been painted"
+        );
+        let fill_bottom = cursor_fills
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::MIN, f32::max);
+        let fill_center_x =
+            cursor_fills.iter().map(|r| r.center().x).sum::<f32>() / cursor_fills.len() as f32;
+        let inside = egui::pos2(fill_center_x, fill_bottom - 0.5);
+
+        app.state.left.cursor = 0;
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(inside, egui::Modifiers::NONE)),
+        );
+
+        assert_eq!(
+            app.state.left.cursor, last_idx,
+            "F1.10/F46.14: a left click just inside the last row's own fill \
+             must still move the cursor there, not land on the empty area"
+        );
+    }
+
+    /// F47.1: once the rows fill the list (a scrollbar is shown), there is
+    /// no empty area at all - a click over the scrollbar's own column, at
+    /// the very bottom of the list, must behave exactly as it did before
+    /// F47 (nothing: it must not activate the panel, the way a click on a
+    /// genuine empty area would).
+    #[test]
+    fn click_on_the_scrollbar_of_a_full_list_does_not_activate_the_inactive_panel() {
+        let left_dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            std::fs::write(left_dir.path().join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.active = Side::Right; // left starts inactive
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let cursor_before = app.state.left.cursor;
+        let out = settle(&ctx, &mut app, 5);
+        let track = scrollbar_track_rect(&out.shapes);
+        let pos = egui::pos2(track.left() + 2.0, track.bottom() - 0.5);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(pos, egui::Modifiers::NONE)),
+        );
+
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "F47.1: there is no empty area once the rows fill the list, so \
+             a click over the scrollbar column must not activate the left \
+             panel"
+        );
+        assert_eq!(app.state.left.cursor, cursor_before);
+    }
+
+    /// F47.5: with the command line focused and holding text, a click on a
+    /// panel's empty area takes the field's focus and keeps its text, same
+    /// as a click on a row already does (F12.3).
+    #[test]
+    fn empty_area_click_takes_focus_from_the_command_line_and_keeps_its_text() {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        settle(&ctx, &mut app, 1);
+        fn key_and_text(key: egui::Key, text: &str) -> Vec<egui::Event> {
+            vec![
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text(text.to_string()),
+            ]
+        }
+        run_frame(&ctx, &mut app, input_with(key_and_text(egui::Key::D, "d")));
+        run_frame(&ctx, &mut app, input_with(key_and_text(egui::Key::I, "i")));
+        let typed = run_frame(&ctx, &mut app, input_with(key_and_text(egui::Key::R, "r")));
+        assert_eq!(app.state.command_line, "dir");
+        assert!(
+            has_command_line_focus(&ctx),
+            "sanity: the field should be focused after typing"
+        );
+
+        let table_rect = table_area_rect(&typed.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(empty_pos, egui::Modifiers::NONE)),
+        );
+        settle(&ctx, &mut app, 1);
+
+        assert_eq!(app.state.command_line, "dir", "F47.5: the text stays");
+        assert!(
+            !has_command_line_focus(&ctx),
+            "F47.5: the empty-area click takes the field's focus"
+        );
+    }
+
+    /// F47.5: with the drive menu open (on the panel the click lands on), an
+    /// empty-area click first does what a click outside the menu already
+    /// does (F20.5: closes it), then F47.2 (activates the panel).
+    #[test]
+    fn empty_area_click_closes_an_open_drive_menu_and_activates_the_panel() {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.active = Side::Right; // left starts inactive
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        app.state.dispatch(Command::DriveMenu(Side::Left));
+        assert!(app.state.drive_menu.is_some(), "sanity: the menu is open");
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(empty_pos, egui::Modifiers::NONE)),
+        );
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "F20.5: the click outside the menu closes it"
+        );
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "F47.2: and then activates the panel"
+        );
+    }
+
+    // ---- F48: Shift+click --------------------------------------------------
+
+    /// F48.8, example 1, through the real UI: cursor 2 (`a.txt`), Shift+
+    /// click `d.png` (5): rows 2-5 are marked and the cursor moves to 5.
+    #[test]
+    fn shift_click_on_a_row_of_the_active_panel_marks_f48_8s_first_example_and_moves_the_cursor() {
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        app.state.left.cursor = 2; // a.txt
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "d").expect("d.png's row should be painted");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(row_rect.center(), egui::Modifiers::SHIFT)),
+        );
+
+        for row in 2..=5 {
+            assert!(app.state.left.is_marked(row), "row {row} must be marked");
+        }
+        assert!(!app.state.left.is_marked(0));
+        assert!(!app.state.left.is_marked(1));
+        assert!(!app.state.left.is_marked(6));
+        assert_eq!(
+            app.state.left.cursor, 5,
+            "F48.1: the cursor moves to the clicked row"
+        );
+        assert_eq!(app.state.active, Side::Left);
+    }
+
+    /// F48.3: Shift+click on a row of the inactive panel acts exactly like
+    /// a plain click there - it activates the panel and moves its cursor,
+    /// but marks nothing anywhere.
+    #[test]
+    fn shift_click_on_a_row_of_the_inactive_panel_only_activates_it_and_moves_its_cursor() {
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        app.state.right.cursor = 1; // "p"
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "r").expect("r's row should be painted");
+        let r_idx = app
+            .state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.name == "r")
+            .expect("r is listed");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(row_rect.center(), egui::Modifiers::SHIFT)),
+        );
+
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "F48.3: the clicked panel becomes active"
+        );
+        assert_eq!(app.state.right.cursor, r_idx);
+        assert!(
+            (0..app.state.right.entries.len()).all(|i| !app.state.right.is_marked(i)),
+            "F48.3: no marks change on activation alone"
+        );
+        assert!(
+            (0..app.state.left.entries.len()).all(|i| !app.state.left.is_marked(i)),
+            "nor in the other panel"
+        );
+    }
+
+    /// F48.4: Ctrl+Shift+click is Ctrl+click - it toggles one mark, exactly
+    /// as Ctrl+click alone does, and never marks a range.
+    #[test]
+    fn ctrl_shift_click_toggles_one_mark_ctrl_wins() {
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        app.state.left.cursor = 2; // a.txt
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "c").expect("c.JPG's row should be painted");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(
+                row_rect.center(),
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            )),
+        );
+
+        assert!(
+            app.state.left.is_marked(4),
+            "F48.4: Ctrl+Shift+click toggles the clicked row's mark"
+        );
+        for row in [0, 1, 2, 3, 5, 6] {
+            assert!(
+                !app.state.left.is_marked(row),
+                "row {row} must stay unmarked - Ctrl wins, no range is marked"
+            );
+        }
+        assert_eq!(
+            app.state.left.cursor, 2,
+            "F1.12: Ctrl+click never moves the cursor"
+        );
+    }
+
+    /// F48.4: a Shift+press that moves past the drag threshold starts a
+    /// drag instead of a click, which never marks.
+    #[test]
+    fn shift_press_that_moves_past_the_drag_threshold_marks_nothing() {
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        app.state.left.cursor = 2; // a.txt
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "d").expect("d.png's row should be painted");
+        let origin = row_rect.center();
+
+        // Shift is held throughout, via an explicit `ModifiersChanged` each
+        // frame (`click_events`'s own doc comment explains why that's
+        // needed instead of just the `PointerButton` events' own field).
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                press_event(origin, egui::Modifiers::SHIFT),
+            ]),
+        );
+        let moved = origin + egui::vec2(20.0, 0.0);
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::PointerMoved(moved),
+            ]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                release_event(moved, egui::Modifiers::SHIFT),
+            ]),
+        );
+
+        assert!(
+            (0..app.state.left.entries.len()).all(|i| !app.state.left.is_marked(i)),
+            "F48.4: a drag never marks"
+        );
+    }
+
+    // ---- T247 tester acceptance spot-checks --------------------------------
+
+    /// F47.4, through the real UI (distinct from the inactive-panel case
+    /// `left_click_in_the_empty_area_of_the_inactive_panel_activates_it_
+    /// without_moving_cursor_or_marks` already covers): a left click on the
+    /// empty area of the panel that is *already* active leaves it active
+    /// and changes nothing else - not the cursor, not the marks, in either
+    /// panel.
+    #[test]
+    fn left_click_on_the_empty_area_of_the_already_active_panel_changes_nothing() {
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        // f48_example_app's left panel starts active (F1.1's default).
+        assert_eq!(app.state.active, Side::Left, "sanity: left starts active");
+        app.state.left.cursor = 2; // a.txt
+        app.state.left.toggle_mark_at(3); // b.jpg, an arbitrary pre-existing mark
+        app.state.right.cursor = 1;
+        let cursor_before = app.state.left.cursor;
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let table_rect = table_area_rect(&out0.shapes, Side::Left);
+        let empty_pos = egui::pos2(table_rect.center().x, table_rect.bottom() - 5.0);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(empty_pos, egui::Modifiers::NONE)),
+        );
+
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "F47.4: the already-active panel stays active"
+        );
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "F47.2: the cursor never moves"
+        );
+        assert!(
+            app.state.left.is_marked(3),
+            "F47.2: marks never change on the clicked panel"
+        );
+        assert_eq!(
+            app.state.right.cursor, 1,
+            "the other, untouched panel is unaffected"
+        );
+        assert!(
+            (0..app.state.right.entries.len()).all(|i| !app.state.right.is_marked(i)),
+            "no mark appears anywhere"
+        );
+    }
+
+    /// F48.2, through the real UI driving two separate click events: after a
+    /// Shift+click on row 4, a second Shift+click on row 2 re-anchors from
+    /// row 4 (the cursor the first click left behind), not from row 1 (the
+    /// cursor before either click). Since F48.1's marking only ever adds
+    /// marks (`PanelState::mark_range` never unmarks), this exercises the
+    /// real risk for this task - that `apply_click`/`click_outcome` deliver
+    /// *each* click's own row through to `AppState::shift_click_row` rather
+    /// than some stale or swapped index - and confirms the end state matches
+    /// F48.8's own "Cursor 2, Shift+click d.png, then Shift+click b.jpg"
+    /// example's shape (nothing ends up unmarked, the cursor lands on the
+    /// row of the *second* click).
+    #[test]
+    fn two_sequential_shift_clicks_mark_from_the_row_just_clicked_each_time() {
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        app.state.left.cursor = 1; // docs
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row4_rect = text_rect(&out0.shapes, "c").expect("c.JPG's row should be painted");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(row4_rect.center(), egui::Modifiers::SHIFT)),
+        );
+        assert_eq!(
+            app.state.left.cursor, 4,
+            "sanity: first Shift+click moves the cursor to row 4"
+        );
+        for row in 1..=4 {
+            assert!(
+                app.state.left.is_marked(row),
+                "sanity: first click marks rows 1-4, row {row}"
+            );
+        }
+
+        let out1 = run_frame(&ctx, &mut app, windowed_input());
+        let row2_rect = text_rect(&out1.shapes, "a").expect("a.txt's row should be painted");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(row2_rect.center(), egui::Modifiers::SHIFT)),
+        );
+
+        assert_eq!(
+            app.state.left.cursor, 2,
+            "F48.1: the cursor moves to the row of the *second* click, not \
+             the first"
+        );
+        for row in 1..=4 {
+            assert!(
+                app.state.left.is_marked(row),
+                "F48.2: nothing marked by the first click is ever unmarked, \
+                 row {row}"
+            );
+        }
+        assert!(!app.state.left.is_marked(0), "[..] is never marked");
+        assert!(
+            !app.state.left.is_marked(5) && !app.state.left.is_marked(6),
+            "the second click's range (rows 2-4, re-anchored from the first \
+             click's cursor at row 4) must not reach past row 4"
+        );
+        assert_eq!(app.state.active, Side::Left);
+    }
+
+    /// F48.5, through the real UI wiring: in a share list, Shift+click acts
+    /// as a plain click - the panel becomes active and the cursor moves to
+    /// the clicked row, but nothing is (or even can be) marked. This is the
+    /// same guarantee `shift_click_row_in_a_share_list_acts_as_a_plain_click`
+    /// (`tests/app.rs`) already proves at the `AppState` level, re-run here
+    /// through `apply_click`/`click_outcome`/`panel_view::show`'s real empty-
+    /// area and row-click plumbing on top.
+    #[test]
+    fn shift_click_in_a_share_list_through_the_real_ui_acts_as_a_plain_click() {
+        use crate::net::share_entries;
+
+        let (_left_dir, _right_dir, mut app) = f48_example_app();
+        app.state.active = Side::Right; // the share list starts inactive
+        app.state.left.path = PathBuf::from(r"\\srv");
+        app.state.left.floor = Some(PathBuf::from(r"\\srv"));
+        app.state.left.entries =
+            share_entries(["music", "private", "share"].map(String::from).as_ref());
+        app.state.left.cursor = 0;
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect =
+            text_rect(&out0.shapes, "[private]").expect("private's row should be painted");
+        let row_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "private")
+            .expect("private is listed");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(click_events(row_rect.center(), egui::Modifiers::SHIFT)),
+        );
+
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "F48.5/F48.3: the share list becomes active"
+        );
+        assert_eq!(app.state.left.cursor, row_idx);
+        assert!(
+            (0..app.state.left.entries.len()).all(|i| !app.state.left.is_marked(i)),
+            "F48.5: nothing can be marked in a share list"
+        );
     }
 }
 

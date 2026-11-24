@@ -102,12 +102,18 @@ const DRAG_START_DISTANCE: f32 = 6.0;
 /// - a plain click moves the cursor there and activates the panel;
 /// - Ctrl+click toggles the mark there and activates the panel, without
 ///   moving the cursor;
-/// - a double-click acts like Enter.
+/// - Shift+click (F48) marks the range from the panel's cursor to the
+///   clicked row and moves the cursor there;
+/// - a double-click acts like Enter;
+/// - a click on the empty area below the last row (F47) only activates the
+///   panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelClick {
     Cursor(usize),
     CtrlMark(usize),
     Open(usize),
+    ShiftMark(usize),
+    Background,
 }
 
 /// F46.1/F46.5 (5.25, T243): a right-click release on this panel this frame -
@@ -910,9 +916,13 @@ pub fn show(
                             last_row_bottom
                                 .map_or(resp.rect.bottom(), |b| b.max(resp.rect.bottom())),
                         );
-                        if let Some(outcome) =
-                            click_outcome(idx, resp.double_clicked(), resp.clicked(), ctrl_held)
-                        {
+                        if let Some(outcome) = click_outcome(
+                            idx,
+                            resp.double_clicked(),
+                            resp.clicked(),
+                            ctrl_held,
+                            shift_held,
+                        ) {
                             click = Some(outcome);
                         }
 
@@ -1059,10 +1069,10 @@ pub fn show(
                     // adds `FOCUSABLE`, and table widgets must not become
                     // focus-traversal targets (the same 5.19 "Drag out" note
                     // the table's own `Sense::CLICK | Sense::DRAG` above
-                    // follows). Only `secondary_clicked()` is read below, so
-                    // a primary click here stays the no-op it already is
-                    // (F46.14): nothing reads this response for anything
-                    // else.
+                    // follows). F47 (5.26, T247): a primary click here no
+                    // longer stays the no-op F46.14 left it as - it now
+                    // reports `PanelClick::Background` below, same as
+                    // `secondary_clicked()` already reports a context click.
                     // `ui.id()` alone would be the same `Id` for both panels
                     // here (`show`'s own doc comment: "structurally
                     // identical code in the same order" for both sides, the
@@ -1074,6 +1084,13 @@ pub fn show(
                         Side::Right => "panel_right_context_empty_area",
                     });
                     let empty_resp = ui.interact(empty_rect, empty_id, egui::Sense::CLICK);
+                    // F47 (5.26): rows and the empty area never both report a
+                    // click in the same frame, because egui gives the press
+                    // to one widget - but guard with `click.is_none()` anyway
+                    // so a row's click always wins if that ever changed.
+                    if empty_resp.clicked() && click.is_none() {
+                        click = Some(PanelClick::Background);
+                    }
                     if empty_resp.secondary_clicked() {
                         context_click = Some(ContextClick {
                             target: ContextTarget::Background,
@@ -2898,18 +2915,22 @@ pub fn row_date_text(entry: &Entry) -> String {
 /// What a row's mouse response means this frame (Q3), or `None` if nothing
 /// happened. Takes plain booleans (rather than an `egui::Response`) so it is
 /// unit-testable without a window. Double-click takes priority over a plain
-/// click, since a double-click's second click also reports as `clicked()`.
+/// click, since a double-click's second click also reports as `clicked()`;
+/// among single clicks, Ctrl takes priority over Shift (F48.4: "Ctrl wins").
 pub fn click_outcome(
     idx: usize,
     double_clicked: bool,
     clicked: bool,
     ctrl_held: bool,
+    shift_held: bool,
 ) -> Option<PanelClick> {
     if double_clicked {
         Some(PanelClick::Open(idx))
     } else if clicked {
         Some(if ctrl_held {
             PanelClick::CtrlMark(idx)
+        } else if shift_held {
+            PanelClick::ShiftMark(idx)
         } else {
             PanelClick::Cursor(idx)
         })
@@ -3678,7 +3699,7 @@ mod tests {
     #[test]
     fn click_outcome_plain_click_moves_cursor() {
         assert_eq!(
-            click_outcome(3, false, true, false),
+            click_outcome(3, false, true, false, false),
             Some(PanelClick::Cursor(3))
         );
     }
@@ -3686,7 +3707,7 @@ mod tests {
     #[test]
     fn click_outcome_ctrl_click_toggles_mark() {
         assert_eq!(
-            click_outcome(3, false, true, true),
+            click_outcome(3, false, true, true, false),
             Some(PanelClick::CtrlMark(3))
         );
     }
@@ -3694,19 +3715,49 @@ mod tests {
     #[test]
     fn click_outcome_double_click_opens_regardless_of_ctrl() {
         assert_eq!(
-            click_outcome(3, true, true, false),
+            click_outcome(3, true, true, false, false),
             Some(PanelClick::Open(3))
         );
         assert_eq!(
-            click_outcome(3, true, true, true),
+            click_outcome(3, true, true, true, false),
             Some(PanelClick::Open(3))
         );
     }
 
     #[test]
     fn click_outcome_no_interaction_is_none() {
-        assert_eq!(click_outcome(3, false, false, false), None);
-        assert_eq!(click_outcome(3, false, false, true), None);
+        assert_eq!(click_outcome(3, false, false, false, false), None);
+        assert_eq!(click_outcome(3, false, false, true, false), None);
+    }
+
+    // ---- click_outcome: Shift (F48) ---------------------------------------
+
+    #[test]
+    fn click_outcome_shift_click_marks_range() {
+        assert_eq!(
+            click_outcome(3, false, true, false, true),
+            Some(PanelClick::ShiftMark(3))
+        );
+    }
+
+    #[test]
+    fn click_outcome_ctrl_shift_click_toggles_mark() {
+        // F48.4: Ctrl wins over Shift.
+        assert_eq!(
+            click_outcome(3, false, true, true, true),
+            Some(PanelClick::CtrlMark(3))
+        );
+    }
+
+    #[test]
+    fn click_outcome_shift_double_click_opens() {
+        // F48.4: the first click of a Shift+double-click marks the range
+        // (not tested here, that is `shift_click_row`'s own job); the
+        // double-click itself still opens like Enter, regardless of Shift.
+        assert_eq!(
+            click_outcome(3, true, true, false, true),
+            Some(PanelClick::Open(3))
+        );
     }
 
     // ---- drag_start_row (F39.6/Q199) --------------------------------------
