@@ -23500,7 +23500,7 @@ T257-T259 touch `src/ui/**`, so they also need the ux-reviewer's APPROVE alongsi
 T251-T259 may proceed on those assumptions. A change to any Q later is a follow-up task. **T260 (the
 hand check) needs the user's explicit permission, asked up front, before it starts (CLAUDE.md).**
 
-- [ ] T251 (F50): `textenc.rs` and the `encoding_rs` dependency (F50.10; Q295).
+- [x] T251 (F50): `textenc.rs` and the `encoding_rs` dependency (F50.10; Q295).
   - First run `cargo info encoding_rs` and report:
     - the version;
     - the MSRV;
@@ -23525,6 +23525,19 @@ hand check) needs the user's explicit permission, asked up front, before it star
     - `system_ansi()` is one of the table's encodings (Windows), or Windows-1252 (elsewhere).
   - No `src/ui/**` changes.
   Deps: none.
+  - **Done.** Dependency check passed before any code was written: `encoding_rs` 0.8.44,
+    MSRV 1.88 (well under this toolchain), actively maintained, every needed API name confirmed
+    against the downloaded crate source (not just docs). Added as a direct dependency.
+    `src/textenc.rs` implements F50.10's 4 rules in order (BOM, then the BOM-less UTF-16
+    NUL-pattern heuristic, then UTF-8 validity with `more_follows` handling, then the system
+    ANSI fallback via a minimal `#[cfg(windows)] GetACP` call). Review round 1: APPROVE, with 3
+    MINORs (a muddled test comment; the 40%/5% threshold tests only checked the "doesn't fire"
+    side, so a wrong cutoff could have slipped through - fixed by adding "just at/above the
+    cutoff" positive cases; and two new transitive dependencies, `core_detect` and
+    `multiversion_no_op`, that the first pass's report omitted - noted here now). All three
+    addressed. Tester independently re-verified every F50.10 rule and the exact 40%/5%
+    boundaries against the public API, plus confirmed `Cargo.lock` fully and correctly reflects
+    `encoding_rs`'s dependency tree. Reviewer: APPROVE. Tester: PASS.
 - [ ] T252 (F50): `findfiles/mask.rs`, name matching (F50.6, F50.7; Q292, Q293).
   - `pub mod findfiles;` (with an empty `mod.rs` shell if T254 has not landed), `NameMatcher`,
     `WildcardMask`.
