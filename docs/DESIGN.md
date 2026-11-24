@@ -23931,6 +23931,12 @@ hand check) needs the user's explicit permission, asked up front, before it star
   Light (versus 1.14:1 in the panels) - the highlighted row is only recognisable by its navy
   text, not by the fill itself. Paint only; no rect moves (F19.7). Needs ux-reviewer APPROVE.
   Deps: T258.
+  - **Done.** A single `rect_filled(list_rect, 0.0, palette.list_background)` before the rows,
+    matching the main panels' and F37.15's existing pattern exactly. Paint-only, confirmed by a
+    full shape-position diff against T259's pre-fix baseline (nothing moved, only the new fill
+    and T262's text-width change). Reviewer: APPROVE. Ux-reviewer: APPROVE, confirmed the Light
+    cursor row now reads at 1.14:1 (matching the panels) and nothing else regressed in either
+    theme across every T259 state/size. Tester: PASS.
 - [ ] T262 (F50): Inset the Find Files result row's text 4px on the right as well as the left
   (`text_rect`'s width = row width minus `2 * RESULTS_ROW_LEFT_INSET`, matching the existing
   left-inset constant), so a shortened row's `…` no longer almost touches the list's own focus
@@ -23938,6 +23944,12 @@ hand check) needs the user's explicit permission, asked up front, before it star
   the focus ring on the right (the `…` ends 2.1px from the list's edge). Text rect only; the row
   band, hit-testing and scroll math are unchanged. Needs ux-reviewer APPROVE.
   Deps: T258.
+  - **Done.** The text rect's width now subtracts `RESULTS_ROW_LEFT_INSET` on both sides instead
+    of once; `row_rect` (the click/highlight/scroll band) is untouched, confirmed by a dedicated
+    regression test clicking inside the row but outside the narrower text rect and asserting the
+    row still gets selected. Reviewer: APPROVE. Ux-reviewer: APPROVE, re-measured the ellipsis's
+    clearance from the focus ring on both sides (now roughly symmetric, was 0.6px vs 4px).
+    Tester: PASS.
 - [ ] T260 (F50): Hand check on real data (F50.10, F50.12, F50.13, F50.15, F50.16; Q295, Q302).
   - **Only with the user's explicit permission, asked up front for this check (CLAUDE.md).** It
     launches the real app. Use scratch folders and the user's own choice of real folders.
