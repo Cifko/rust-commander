@@ -31,6 +31,7 @@ pub mod remote;
 pub mod search;
 pub mod settings;
 pub mod shellmenu;
+pub mod teardown;
 pub mod textenc;
 pub mod theme;
 pub mod ui;

@@ -1642,6 +1642,9 @@ Not observed: the wording for several items or for directories, a permanent-dele
   - The crates: `russh` 0.65.2 with `ring`, `russh-sftp` 3.0.1, SCP done by hand over an SSH
     exec channel, and `suppaftp` 13.0.0 with its rustls+ring TLS. `tokio` 1.54.1 runs only
     inside the new remote module, and everything else stays synchronous.
+  - **F51 (2.44, 5.28) adds no new crate.** It uses the already-pinned `tokio` 1.54.1's
+    `lookup_host`, `select!`, `time::sleep` and `Runtime::shutdown_background`, so the
+    `macros` feature (for `select!`) may need enabling - checked in T268, not a new dependency.
   - Host keys use trust on first use (TOFU).
   - Credentials are kept for the session only.
 - **Under-documented, so assumed:**
@@ -2007,6 +2010,76 @@ Not observed: the wording for several items or for directories, a permanent-dele
   - editing while a search runs (Q308).
 - **Platforms.** Windows first (Q81). Only `textenc::system_ansi` is OS-specific (`GetACP`). Off
   Windows it uses Windows-1252, and everything else is plain `std`.
+
+### 2.44 The Connecting view (F51). Source: the user's request and our own code only
+
+Nothing in `reference/` covers this. The user asked for it directly, so every rule the user did not
+fix is a designer judgment call (Q315-Q326).
+
+**What exists today (read from the code, not assumed):**
+- Connecting already runs on a background thread. `net/worker.rs` (SMB: `NetJob::Open`,
+  `NetJob::Shares`) and `remote/worker.rs` (SFTP/SCP/FTPS: `RemoteJob::Open`, plus a lazy
+  reconnect inside `List`/`Mkdir`/`Download`/`CheckTarget`) each `std::thread::spawn` one detached
+  thread per request. That thread is never joined (Q90). The result comes back on
+  `net_rx`/`remote_rx` and is matched against `AppState::net_pending[slot].id`. A result with any
+  other id is stale and is dropped.
+- While a request is pending, the panel keeps its old listing and stays usable (F23.9). The status
+  line shows `Connecting to \\srv\share...` / `Connecting to sftp://srv...` (F23.3, F41.2). This
+  comes from `PendingNav::status` through `AppState::pending_status`. There is no Cancel. The only
+  ways to stop waiting are a new navigation of that panel (it replaces the pending request) or the
+  20-second `NET_TIMEOUT` (F23.9/F41.2's timeout error).
+- **The other panel is already fully interactive while one panel connects.** The network call never
+  runs on the UI thread. Nothing the other panel uses is locked across a network call: the two
+  `net_pending` slots are independent, `Sessions` only locks briefly, and the remote runtime's
+  blocking DNS work runs on tokio's blocking pool, not its one worker thread. So item 5 of the
+  request needs **no new mechanism**. F51 must keep it true, and T269/T270 prove it with tests.
+  - The known limit Q90 still applies (a few one-off checks run on the UI thread when a dialog is
+    confirmed). It is out of scope here and unchanged.
+- So the user's premise ("the UI blocks while connecting") is only half right. Nothing blocks, but
+  the user only sees one status-line text, has no idea what is happening, and has no way to give
+  up except waiting 20 s or navigating somewhere else.
+
+**What each backend can honestly report** (this is the log granularity, Q317):
+- SMB on Windows (`net/windows.rs`): a connect is **one** blocking OS call. Without credentials it
+  is `std::fs::metadata(\\srv\share\)`. With credentials it is `WNetAddConnection2W`. DNS, SMB
+  negotiation and sign-in all happen inside Windows. We can only log "before the call", "after the
+  call" and "now reading the folder". The OS call cannot be aborted.
+- SSH (`remote/ssh.rs`, `sftp://` and `scp://`): `russh::client::connect` does TCP plus key exchange
+  in one call. We observe the host key in `ClientHandler::check_server_key`, then each sign-in step
+  (`authenticate_none`, password, keyboard-interactive), then the SFTP subsystem or SCP's two shell
+  probes. All of it is `async` under one `tokio::time::timeout(NET_TIMEOUT, ..)`, so it **can** be
+  aborted by dropping the future. The exception is the DNS lookup, which tokio runs as a blocking
+  `getaddrinfo` on its blocking pool.
+- FTPS (`remote/ftps.rs`; there is no plain `ftp://` scheme, only `ftps://`): TCP connect plus
+  greeting, then `AUTH TLS` (explicit) or a TLS-first connect (implicit, port 990), then
+  `USER`/`PASS`, then `TYPE I` and `FEAT`. It is all `async` and can be aborted the same way.
+
+**The T263 follow-up finding this resolves.** T263's read-only check found two unbounded waits
+that can run on the UI thread while a dead `AppState` unwinds. Either one could hold up a T263
+panic-retry restart indefinitely, with no window on screen:
+1. `JobQueue::drop` (`src/jobs.rs`) signals cancel and then calls `JoinHandle::join()` with no
+   limit. A job stuck in blocking I/O that never checks its cancel flag (a hung SMB read) never
+   returns.
+2. `SystemRemoteConnector` (`src/remote/ssh.rs`) owns a `tokio::runtime::Runtime`. Its bounded
+   `shutdown(budget)` (`shutdown_timeout`) only runs on the normal exit path
+   (`AppState::disconnect_all`). On any other drop, including a panic unwind, the `Runtime` is
+   dropped by ordinary drop glue. Tokio documents that "dropping a `Runtime` will wait indefinitely
+   for all tasks to terminate", **including blocking-pool tasks**, and `tokio::net::lookup_host`
+   is exactly such a task. A stalled DNS lookup therefore stalls the drop.
+
+F51's Cancel needs the same thing those two fixes need: abandon work promptly, and never wait
+without a limit for something that cannot be interrupted. So F51 adds **one** shared primitive,
+`src/teardown.rs` (`TEARDOWN_BUDGET`, `join_within`, `spawn_detached`), and uses it for all three:
+the Cancel cleanup, `JobQueue::drop` and `SystemRemoteConnector`'s drop. T264 and T265 are the
+T263 follow-up fix. They are ordered first because they stand alone, are egui-free, and close an
+already-filed finding.
+
+**Things the request does not ask for and F51 does not add:**
+- No change to the 20 s timeout.
+- No change to the failure dialogs (F23.8, F41.4, F41.5, F41.8).
+- No Connecting view for archives (`Archive`/`Unpack` are not connections).
+- No progress bar or percentage.
+- No change to jobs (copy/move/delete). They have their own Queue window and cancel (F16).
 
 ## 3. Tech choices
 
@@ -3904,10 +3977,11 @@ Acceptance criteria:
   re-reading one after an operation (F1.16, F2.7) all run on a background thread.
   - While a read is pending, the panel keeps its old listing and stays usable: the cursor moves,
     marks work, Tab works, the other panel works, and dialogs and the Settings and Queue windows
-    open.
+    open - except while the panel shows F51's Connecting view, when the commands F51.8 lists do
+    nothing in that panel.
   - A new navigation in the same panel replaces the pending one: another `cd` or path-field
     entry, Enter on a row, Backspace, a drive choice. The earlier result is ignored when it
-    arrives.
+    arrives. Cancel (F51.4) ends a pending connect at once.
   - With no result after 20 seconds, the F23.8 timeout error is shown, and a later result is
     ignored.
   - A result that arrives while a modal dialog is open is applied when no dialog is open any
@@ -6949,6 +7023,7 @@ Acceptance criteria:
   F23.3's mechanism and F23.9's rules.
   - The status line shows `Connecting to sftp://srv...` in `muted_text`. The address is the
     scheme, the user when one is known and the host, plus `:<port>` when it is not the default.
+    After 300 ms, the table area shows F51's Connecting view, with its log and Cancel.
   - When the session is already open and only a folder is read, the status line shows
     `Reading sftp://bob@srv/home/bob/docs...`.
   - The `cd` text is cleared, and an open quick search and a Shift sweep end, as soon as the
@@ -9777,6 +9852,268 @@ answer:
   - The running search uses a snapshot of the form. Letting the fields change would show criteria
     that are not the ones producing the results.
   - *Alternatives:* leave the form enabled, with Start restarting the search.
+
+### F51 - The Connecting view: a live log and Cancel while a panel connects (user request, not in SPEC.md)
+
+Source: the user's request (2.44). The mechanism is in 5.28. The tasks are T264-T272.
+Q315-Q326 are the designer's judgment calls and are not yet confirmed by the user.
+
+While a panel waits for a request that is actually **opening a connection** (an SMB share, a
+server's share list, or an SFTP/SCP/FTPS server), its table area is replaced by a **Connecting
+view**. The view has a heading, a live log of the steps taken so far, and a `Cancel` button.
+Cancel returns the panel at once to exactly what it showed before. The abandoned attempt is cleaned
+up in the background. On success the panel shows the new listing, exactly as today.
+
+Acceptance criteria:
+- F51.1 **When the view is shown** (Q316).
+  - The view is shown only for a request that is non-silent (not a `Landing::Keep` refresh, F1.16)
+    and whose worker has reported at least one connect-log line (F51.3) for its own id. It appears
+    once at least `CONNECTING_VIEW_DELAY` (**300 ms**) has passed since the request started.
+  - A worker only reports lines when it really opens a connection. These requests therefore show
+    the view:
+    - SMB `Open` (a share not open yet) and SMB `Shares` (a server's share list);
+    - `RemoteOpen` with no open session;
+    - and `RemoteList`/`RemoteMkdir`/`RemoteDownload` when they have to reconnect a lost session
+      (F41.16).
+  - These requests never show it: an SMB `List` inside an open share, a remote request that
+    reuses an open session, an archive read or unpack, a silent refresh, and the Transfer dialog's
+    `CheckTarget` (it is not in `net_pending`).
+  - A connect that finishes in under 300 ms never shows the view. The old listing stays on screen
+    until the new one replaces it, as today.
+  - Example: `cd sftp://bob:pw@srv` with a fake server held for 2 s. At +299 ms the panel still
+    shows its old rows. At +300 ms it shows the view (driven by `poll_net(now)`, F51.10). At
+    +2 s, after the hold is released, it shows `sftp://bob@srv/`'s listing.
+- F51.2 **Layout** (draws only inside the panel's table area; Q324).
+  - The path header, the drive selector and the status line are unchanged. The path header keeps
+    showing the panel's *current* (old) folder. The status line keeps showing the pending status
+    text, for example `Connecting to sftp://srv...` (F23.3/F41.2, unchanged).
+  - The table area (the rect the column header and rows normally fill) is painted with
+    `palette.list_background`, with the same container rounding as the table (F19, T261). Inside
+    it, with a 12 px margin:
+    1. a heading: the same text as the status line (`PendingNav::status`), in `palette.text`,
+       strong;
+    2. 8 px below it, the log: one row per line, each `<elapsed>  <text>`. `<elapsed>` is
+       seconds since the request started, one decimal place, right-aligned in a column, with a
+       ` s` suffix (for example `0.4 s`, `12.0 s`), in `palette.muted_text`. `<text>` is in
+       `palette.text`. The log scrolls vertically and sticks to the bottom, so the newest line is
+       always visible;
+    3. 8 px below the log, a `Cancel` button, left-aligned, with the same widget style as the Find
+       Files window's `Stop` button (`ui/find_view.rs`).
+  - No old row, column header or cursor is drawn in the table area while the view is shown.
+- F51.3 **Log lines** (exact texts; Q317, Q318). Lines are only added, never rewritten. At most
+  `MAX_LOG_LINES` (100) are kept; older ones are dropped first.
+  - SMB (written by `net/worker.rs`, around the single OS call):
+    - `Open` without credentials: `Opening \\srv\share...`, then `Connected.`, then
+      `Reading \\srv\share\docs...` (the target folder, as F23.6 shows it).
+    - `Open` with credentials: `Signing in to \\srv\share as bob...`, then `Signed in.`, then
+      `Reading ...` as above.
+    - `Shares` without credentials: `Listing the shares of \\srv...`. With credentials:
+      `Signing in to \\srv as bob...`, then `Signed in.`, then `Listing the shares of \\srv...`.
+  - Remote, written by the real connector (`remote/ssh.rs`, `remote/ftps.rs`):
+    - Name lookup, skipped when the host is an IP literal: `Looking up srv...`, then
+      `srv is 192.0.2.10`, or `srv is 192.0.2.10 (and 1 more address)`, or
+      `srv is 192.0.2.10 (and 3 more addresses)`.
+    - SSH: `Opening a connection on port 22...`, then (from `check_server_key`)
+      `The server's host key is <type> <SHA256 fingerprint>.`, then `Signing in as bob...`, then
+      `Trying a password...` and/or `Trying keyboard-interactive sign-in...` (only for the methods
+      actually tried), then `Signed in.`. After that, `sftp://` logs `Starting SFTP...` and
+      `scp://` logs `Checking the server's shell...`.
+    - FTPS explicit: `Opening a connection on port 21...`, then `Connected. Asking for TLS (AUTH
+      TLS)...`, then `TLS is set up.`, then `Signing in as bob...`, then `Signed in.`.
+    - FTPS implicit (port 990): `Opening a TLS connection on port 990...`, then `TLS is set up.`,
+      then `Signing in as bob...`, then `Signed in.`.
+    - A step that fails writes no failure line. The result ends the request, and the existing
+      dialog or error shows the failure (F51.7).
+  - Remote, written by `remote/worker.rs`, only after a connect it made itself (never for a reused
+    session): `Finding the home folder...` (for a `Home`/`HomeRelative` target), then
+    `Reading /home/bob/docs...` (the resolved absolute path).
+  - No line ever contains a password (F41.5's rule).
+- F51.4 **Cancel** (Q319, Q322).
+  - Clicking `Cancel`, or pressing Esc while the active panel shows the view (F51.8), immediately,
+    in the same frame:
+    - removes the pending request;
+    - shows the old listing again, with the same path, rows, cursor row, marks and scroll
+      position as before the request started (the panel was never changed);
+    - shows the F1.14 status text again on the status line;
+    - opens no dialog and shows no error.
+  - The attempt is abandoned in the background (F51.5). The UI thread never waits for it.
+  - Cancel is a no-op when the panel has no request showing the view.
+- F51.5 **A result that arrives after Cancel** (Q320).
+  - It never changes either panel, never opens a dialog (no error, no host-key dialog, no
+    credentials dialog) and never starts another request.
+  - A remote session it carries is **not** put into `Sessions`. It is closed (`RemoteFs::close`)
+    on a detached thread.
+  - An SMB mount it carries is disconnected on a detached thread when all of these hold:
+    - the app made it (`owned`);
+    - no recorded mount for that share already exists;
+    - the other panel has no pending `Open`/`List` on that share.
+    Otherwise it is recorded exactly as today (F23.10), and closed at exit.
+  - A real remote connect stops at its next await point after Cancel (within about 50 ms). Only a
+    stalled DNS lookup cannot be stopped. It is left on tokio's blocking pool, and only bounded
+    teardown waits for it (F51.9).
+- F51.6 **Success** looks exactly as today. When the result lands without a Cancel, the view goes
+  away and the listing is applied by today's code (F23.3/F41.2: cursor on row 0, no marks; the
+  parent case lands on the folder just left). Nothing extra stays on screen and no log is kept.
+- F51.7 **Failure and timeout are unchanged** (Q323).
+  - A failed result removes the view and shows today's dialog or error (F23.5, F23.8, F41.4,
+    F41.5, F41.8). The log is discarded.
+  - After 20 s with no result, today's timeout error is shown (`The server "srv" did not respond
+    within 20 seconds.`), and the view goes away.
+- F51.8 **Keys and the other panel** (Q322).
+  - While a panel shows the view, the commands that act on that panel's listing, cursor or marks
+    do nothing when that panel is active: cursor and page moves, Home/End, marking
+    (Insert/Space/Shift sweeps/Num+/Num-/Num*/Shift+click), quick search, Enter/Ctrl+PageDown,
+    F3/F4/F5/F6/F8/Alt+F5, Shift+F2 and the right-click shell menu.
+  - These still work:
+    - Tab and clicking the other panel;
+    - every navigation that replaces the request (F23.9: `cd`, the path field, the drive
+      buttons/menu, Ctrl+D bookmarks, Ctrl+\, Ctrl+PageUp, Backspace). Each one cancels the
+      attempt the same way as F51.5, except that a late session or mount is cached as today
+      (Q320);
+    - global commands (Alt+F7, Settings, Queue, F1, closing the app);
+    - F5/F6 from the *other* panel, with this panel's current folder as the target.
+  - Esc, with the active panel showing the view, cancels (F51.4):
+    - when the command line is empty, whether or not it has focus;
+    - when the command line has text, Esc clears it first, as today, and a second Esc cancels.
+  - The other panel is fully usable the whole time (already true, see 2.44). Example: left shows
+    the view for a held server. Tab, then Down moves the right cursor. Enter on a right folder
+    lists it at once. Left still shows the view.
+- F51.9 **Bounded teardown** (the T263 follow-up; Q321).
+  - Dropping a `JobQueue` whose running job ignores cancel returns within `TEARDOWN_BUDGET`
+    (**2 s**) plus scheduling slack. The worker thread is then detached, not joined.
+  - Dropping a `SystemRemoteConnector` whose runtime has a stuck blocking task (a stalled DNS
+    lookup) returns within `TEARDOWN_BUDGET` plus slack.
+  - The normal exit path (`disconnect_all(2 s)`) is unchanged.
+  - Worst case for a T263 retry: about 4 s of teardown (2 s + 2 s) plus T263's 500 ms pause,
+    instead of no limit at all.
+- F51.10 **Time comes from the caller.**
+  - `AppState::poll_net(now)` decides when the 300 ms has passed and latches that decision, so
+    tests set the time and need no real clock.
+  - `net_repaint_after(now)` schedules a repaint for the moment the view is due, so it appears
+    with no input event.
+- F51.11 **F1 list.** `ui/key_help.rs::KEY_HELP` gains one row in the panels section:
+  `Esc` - `Cancel connecting (while a panel shows Connecting...)`. KEY_HELP's coverage test stays
+  green.
+
+Judgment calls. These are the designer's assumptions. None is confirmed by the user yet:
+- **Q315 - What state models "connecting" (the panel-state change).**
+  - *Assumption:* no new enum on `PanelState`. The state is the existing `PendingNav` in
+    `AppState::net_pending[slot]`, with three new fields (`connect_cancel`, `log`, `view_shown`),
+    exposed read-only as `AppState::connecting_view(side) -> Option<ConnectingView>`. This is the
+    same shape the Find Files window uses: `FindStatus::Running` plus a cancel-on-drop `FindJob`
+    that is never joined.
+  - Why:
+    - F23.9 already keeps the old listing intact under a pending request, so "go back to the
+      previous state" on Cancel is just dropping the pending, with nothing to snapshot or
+      restore;
+    - `PanelState` is used by every file operation and hundreds of tests, so changing it would be
+      far more churn for no gain.
+  - *Alternative:* `PanelState::body: PanelBody { Listing, Connecting {..} }`. Rejected: it
+    duplicates `net_pending`, and the two could disagree.
+- **Q316 - Which requests show the view, and when.**
+  - *Assumption:* any non-silent `net_pending` request whose worker reports a connect-log line
+    (that is, it really opens a connection), shown once 300 ms have passed since the request
+    started.
+  - Driving it from "a line arrived" keeps the workers honest: a reused session or an
+    already-open share reports nothing, so it never shows the view.
+  - 300 ms keeps a fast LAN connect from flashing the view for one or two frames. It is short
+    enough that a slow connect gets its view before the user wonders.
+  - *Alternatives:* show it at once (flashes on fast connects); show it for `Open`/`RemoteOpen`
+    kinds only (would show it for reused sessions too, and miss lazy reconnects).
+- **Q317 - Log granularity per connector.**
+  - *Assumption:* exactly F51.3's lines. Each one marks a boundary our own code really crosses:
+    - SMB is one opaque OS call, so it gets before-call, after-call and reading lines only. We do
+      not pretend to see Windows' DNS, SMB negotiation or NTLM/Kerberos steps;
+    - SSH: lookup, TCP plus key exchange, the host key (from `check_server_key`), each sign-in
+      method actually tried, then the subsystem or the shell probes;
+    - FTPS: lookup, TCP plus greeting, `AUTH TLS`/TLS, sign-in. `TYPE I` and `FEAT` are not
+      logged (they are quick and say nothing to the user).
+  - No failure lines (F51.7): the dialog or error that follows already says what failed.
+- **Q318 - A separate name-lookup step for remote connects.**
+  - *Assumption:* resolve the host ourselves with `tokio::net::lookup_host`, log it, and pass the
+    resolved addresses to the protocol crates, so "Looking up" is a real, separately visible step
+    (the user named it). The address order and fallback are unchanged, because tokio's connect
+    tries the addresses in the same order the resolver returns them.
+  - The only visible change is that a lookup failure's `Unreachable` reason is the lookup's own
+    OS text rather than whatever the protocol crate's wrapper added.
+  - *Fallback,* if a crate's connect does not take resolved addresses: no lookup lines for that
+    scheme (T268 reports it).
+  - *Alternative:* no lookup line at all.
+- **Q319 - Where the cancellation and timeout boundary lives.**
+  - *Assumption:* three layers (5.28):
+    1. the UI drops the pending at once and never waits;
+    2. the workers check the flag between steps;
+    3. the real async connect races the flag (polled every 50 ms) and stops at its next await
+       point.
+  - What cannot be aborted from safe Rust is left running detached, never joined: the SMB OS
+    call and tokio's blocking `getaddrinfo`.
+  - The only waits anywhere are in the two process-teardown paths, each bounded by
+    `TEARDOWN_BUDGET` (Q321).
+  - The existing 20 s `NET_TIMEOUT` stays the upper bound on the remote connect future itself.
+  - *Alternatives:* `tokio::sync::Notify` instead of polling (a wake-up within microseconds
+    instead of 50 ms, but it needs a notifier in the reporter and the UI to call it; 50 ms is far
+    below what a user notices); cancelling only in the UI and letting the attempt run to its 20 s
+    end (wastes a connection the user gave up on).
+- **Q320 - A connection attempt that completes late, after Cancel.**
+  - *Assumption:* F51.5.
+    - The panel and dialogs are never touched. This is already guaranteed by the stale-id rule.
+    - A fresh remote session is closed in the background, not cached.
+    - An SMB mount is disconnected in the background, but only when the app owns it and nothing
+      else could be using that share. Otherwise it is recorded as today and closed at exit,
+      because Windows keys connections by remote name, and tearing down a share the other panel
+      is using would break it.
+  - Only an explicit **Cancel** disposes of a late result. When a request is replaced by a new
+    navigation or times out, a late session or mount is cached as today (F41.16, F23.10), so a
+    retry to the same server can reuse it. Its connect is still aborted early when it can be,
+    because its cancel flag is set on drop.
+  - Nothing ever reconnects on its own.
+  - *Alternative:* treat a timeout like Cancel too. Not chosen: it would change F41.2's existing
+    behaviour, which nobody asked for.
+- **Q321 - The bounded teardown budget.**
+  - *Assumption:* one constant, `TEARDOWN_BUDGET = 2 s`, used for both `JobQueue::drop` and
+    `SystemRemoteConnector`'s drop. It matches the 2 s exit budget F23.10/F41.16 already use
+    (`disconnect_all(2 s)`) and FTPS's `CLOSE_TIMEOUT`.
+  - A job that honours its cancel flag normally stops at its next chunk well within 2 s.
+  - Trade-off: at a normal exit, a copy job that is still mid-chunk on a very slow share after
+    2 s is detached, and the process may end before its partial-file cleanup runs. Today the exit
+    would wait for it, possibly forever.
+  - Worst-case T263 retry delay: about 4 s plus 500 ms.
+  - *Alternatives:* 5 s (safer for slow shares, but a longer blank gap on a T263 retry); a shared
+    deadline across both drops (more plumbing for at most 2 s saved).
+- **Q322 - Keys while the view is shown.**
+  - *Assumption:* F51.8. The commands that act on the hidden listing are inert, so F8 cannot
+    delete marks the user cannot see. Navigation, Tab, the global commands and the other panel
+    are unaffected.
+  - Esc cancels. If the command line has text, the first Esc still clears it (F12.5), and the
+    next Esc cancels.
+  - This **amends F23.9's** "the cursor moves, marks work" for this one case. The amendment is
+    listed below.
+  - *Alternative:* keep every key live (as F23.9 says today), which is unsafe with the listing
+    hidden.
+- **Q323 - Failure and timeout.**
+  - *Assumption:* unchanged. On failure the view goes away and today's dialog or error shows, and
+    the log is not kept.
+  - *Alternative:* keep the view up with the failure as a last red line and a `Close` button. It
+    is useful for diagnosis, but it is a second failure UI next to F41.8's dialogs. Left for the
+    user to decide.
+- **Q324 - The path header and status line during the view.**
+  - *Assumption:* both are unchanged. The header shows the panel's current (old) folder, which is
+    where Cancel returns to and the folder an F5/F6 from the other panel would target. The status
+    line shows the same `Connecting to ...` text it shows today.
+  - *Alternative:* show the target address in the header (but the header is also the path
+    field's prefill, F23.2, and that would then point at a place the panel is not in).
+- **Q325 - The log's look.** *Assumption:*
+  - a time column with one decimal place (elapsed since the request started, measured on the
+    worker when the line is made);
+  - stick-to-bottom scrolling;
+  - at most 100 lines;
+  - no live elapsed counter (no repaint every frame while idle).
+- **Q326 - The other panel's interactivity.**
+  - *Finding, not an assumption:* it already holds (2.44).
+  - *Assumption:* no new mechanism, only tests (T269 test 10, T270's full-frame test) to keep it
+    true.
+
+F23.9 and F41.2 are amended in place (above and below) to cross-reference F51.
 
 ## 5. Architecture
 
@@ -14710,6 +15047,9 @@ pub struct AppState { /* ...existing... */
 
 ### Rules
 
+- **`RemoteConnector::connect_logged` is the call workers use (F51, 5.28).** `connect` stays the
+  entry point for every other caller (fork, the transfer pool, existing tests); the default
+  `connect_logged` body just forwards to it with no reporter.
 - **Where "remote" lives.** `PanelState::remote` is the parallel of F40's `archive`:
   - it is `Some` exactly while the panel shows a remote folder;
   - every listing the app applies sets it, to `Some(loc)` for a remote listing and to `None` for
@@ -16680,6 +17020,154 @@ Rules:
     no real input is sent.
   - Access-denied folders are made with an ACL deny on Windows (`icacls`, as `ops::scan`'s
     Windows-only tests use `Command`), and are skipped where that is not possible.
+
+### 5.28 Additions and rules for F51 (Connecting view, bounded teardown)
+
+#### Key interfaces
+
+```rust
+// src/teardown.rs (new; egui-free)
+pub const TEARDOWN_BUDGET: Duration = Duration::from_secs(2);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOutcome { Joined, Detached }
+/// Polls `handle.is_finished()` (std, stable) every <=10 ms until `budget`; joins only once
+/// finished (so `join` never blocks), otherwise drops the handle (detaches). A panicked thread
+/// counts as Joined; its payload is dropped, never re-raised.
+pub fn join_within(handle: JoinHandle<()>, budget: Duration) -> JoinOutcome;
+/// `std::thread::Builder::new().name(name).spawn(f)`, never joined. A spawn failure is ignored
+/// (the work is best-effort cleanup).
+pub fn spawn_detached(name: &str, f: impl FnOnce() + Send + 'static);
+
+// src/connecting.rs (new; egui-free)
+pub const CONNECTING_VIEW_DELAY: Duration = Duration::from_millis(300);
+pub const MAX_LOG_LINES: usize = 100;
+/// The `ConnectError::Other`/`NetError::Other` text of an attempt stopped by its cancel flag.
+/// Never shown: such a result is always stale (its pending is already gone).
+pub const CANCELLED_TEXT: &str = "cancelled";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectLine { pub at: Duration, pub text: String }
+#[derive(Debug)]
+pub struct ConnectLogEvent { pub id: u64, pub side: Side, pub line: ConnectLine }
+/// Cloneable sink plus cancel flag, handed to a worker and through it to the connector.
+#[derive(Clone)]
+pub struct ConnectReporter { /* Option<Arc<Inner{ id, side, start: Instant,
+                                tx: Sender<ConnectLogEvent>, cancel: Arc<AtomicBool>,
+                                repaint: Arc<dyn Fn() + Send + Sync> }>> */ }
+impl ConnectReporter {
+    pub fn new(id: u64, side: Side, cancel: Arc<AtomicBool>, tx: Sender<ConnectLogEvent>,
+               repaint: Arc<dyn Fn() + Send + Sync>) -> Self;
+    pub fn silent() -> Self;                      // no lines, never cancelled
+    pub fn line(&self, text: impl Into<String>);  // send (errors ignored) then repaint
+    pub fn is_cancelled(&self) -> bool;
+}
+/// ("0.4 s", text) - the two columns of one log row (F51.2).
+pub fn format_line(line: &ConnectLine) -> (String, &str);
+
+// src/remote/mod.rs - a provided method, so no existing `connect` caller/impl has to change
+pub trait RemoteConnector: Send + Sync + 'static {
+    fn connect(&self, server: &ServerKey, auth: &AuthInput, trust: &KnownHosts)
+        -> Result<Arc<dyn RemoteFs>, ConnectError>;
+    fn connect_logged(&self, server: &ServerKey, auth: &AuthInput, trust: &KnownHosts,
+                      reporter: &ConnectReporter) -> Result<Arc<dyn RemoteFs>, ConnectError> {
+        if reporter.is_cancelled() { return Err(ConnectError::Other(CANCELLED_TEXT.into())); }
+        self.connect(server, auth, trust)
+    }
+    fn shutdown(&self, budget: Duration);
+}
+
+// src/app.rs
+pub struct ConnectingView<'a> { pub title: &'a str, pub lines: &'a [ConnectLine] }
+impl AppState {
+    pub fn connecting_view(&self, side: Side) -> Option<ConnectingView<'_>>; // latched, no `now`
+    pub fn cancel_connect(&mut self, side: Side) -> bool;
+}
+// src/ui/panel_view.rs
+//   PanelChrome { .., pub connecting: Option<ConnectingView<'a>> }
+//   PanelOutput { .., pub cancel_connect: bool }
+```
+
+#### Rules
+- **No new panel-state enum** (Q315). `PanelState` is not touched. The connecting state is
+  `AppState::net_pending[slot]` (`PendingNav`) plus three new fields:
+  - `connect_cancel: Option<UnpackCancelGuard>` (the existing set-on-drop guard, reused as is);
+  - `log: Vec<ConnectLine>`;
+  - `view_shown: bool`.
+  "Return to the previous state" on Cancel is therefore just dropping the `PendingNav`. The
+  listing underneath was never touched.
+- **One cancel flag per request.** Every request spawned through `net::worker::spawn` or
+  `remote::worker::spawn` gets a fresh `Arc<AtomicBool>`:
+  - it is owned by `PendingNav::connect_cancel` and handed to the worker in its `ConnectReporter`;
+  - dropping the `PendingNav` for any reason (Cancel, a replacing navigation, the timeout,
+    `disconnect_all`, the whole `AppState` dropping during a T263 unwind) sets it;
+  - `RemoteDownload` keeps its existing `unpack_cancel` flag for the download loop. It also gets
+    `connect_cancel` for its reconnect step. The two may share one `Arc` - the programmer's choice.
+- **Where the cancellation boundary lives** (Q319). There are three layers, and none of them joins
+  anything:
+  1. UI (`AppState::cancel_connect`): synchronous, instant. It drops the pending and records its
+     id in `cancelled_ids: HashSet<u64>`.
+  2. Workers (`net/worker.rs`, `remote/worker.rs`): check `reporter.is_cancelled()` between steps.
+     The checks are after the connect and before the listing, and a cancelled worker returns at
+     once (keeping any fresh mount/session in its result, so F51.5 can dispose of it).
+  3. The real remote connector: `connect_logged` runs
+     `timeout(NET_TIMEOUT, select(connect_inner(..), wait_cancelled(reporter)))`. `wait_cancelled`
+     polls the flag every 50 ms with `tokio::time::sleep`, and is `std::future::pending()` for a
+     silent reporter. Dropping the losing `connect_inner` future aborts the TCP/TLS/SSH work.
+  - The SMB OS call and tokio's blocking `getaddrinfo` cannot be aborted. They are left running
+    detached, and only bounded teardown (T264/T265) ever waits for them.
+- **Log events travel on their own channel**, `connect_log_tx`/`connect_log_rx` in `AppState`.
+  `poll_net(now)` drains it **first, unconditionally**, even while a modal dialog is open: a log
+  line changes no panel and opens nothing, so F23.9's "wait for the dialog" rule does not apply.
+  - A line is appended only when its id matches `net_pending[slot].id` and that pending is not
+    silent. Any other line is dropped.
+  - Lines beyond `MAX_LOG_LINES` drop the oldest.
+  - Then `view_shown` is latched: it becomes `true` for each non-silent pending with a non-empty
+    log once `now >= started + CONNECTING_VIEW_DELAY`.
+- **Late results** (Q320).
+  - `poll_net`'s `net_rx` loop: before today's `mounts.add`, `if self.cancelled_ids.remove(&id)`
+    applies F51.5's mount rule, then `continue`s.
+  - `apply_remote_result`: before today's `sessions.insert`, `if self.cancelled_ids.remove(&id)`
+    sends a fresh `session` to `teardown::spawn_detached("commander-late-close", move ||
+    fs.close())` and returns.
+  - `cancelled_ids` only grows by explicit Cancels. An id whose result never arrives stays in it
+    (a few bytes each). `disconnect_all` clears it.
+- **The `Command` guard** (Q322).
+  - `Command::reads_listing(&self) -> bool` in `src/command.rs` lists F51.8's inert commands.
+  - `AppState::dispatch` returns early, doing nothing, when the active side's
+    `connecting_view(..)` is `Some` and `reads_listing()` is true.
+  - `context_click` gets the same guard.
+  - New `Command::CancelConnect` calls `cancel_connect(active)`.
+- **Bounded teardown** (Q321).
+  - `JobQueue::drop` keeps every existing signal (shutdown flag under the queue lock, cancel
+    flags, dropping the conflict senders), then calls `teardown::join_within(handle,
+    self.drop_budget)` instead of `join()`. `drop_budget` is a private field, `TEARDOWN_BUDGET` by
+    default, and can be lowered by a `#[cfg(test)]` constructor.
+  - A detached job thread keeps its own `Arc<Inner>` and event sender. Its sends fail silently
+    (the receiver is gone), and its repaint calls are harmless.
+  - `impl Drop for SystemRemoteConnector`:
+    - set `shut_down`;
+    - `take()` the runtime (a no-op if `shutdown(budget)` already ran);
+    - then `runtime.shutdown_timeout(self.drop_budget)`. Use `runtime.shutdown_background()`
+      instead when `tokio::runtime::Handle::try_current().is_ok()`, because tokio panics on a
+      blocking shutdown inside an async context, and a panic inside a `Drop` during an unwind
+      aborts the process;
+    - `drop_budget` is a private field, `TEARDOWN_BUDGET` by default, with a `#[cfg(test)]`
+      setter.
+  - A `block_on` that is still running on a detached worker thread when the runtime shuts down
+    may panic *that* thread ("being shutdown"). This is the same race the existing `shut_down`
+    flag comment already accepts on the normal exit path. That thread is never joined, so the panic
+    cannot end the process. T231's hook logs it to crash.log.
+- **Repaint.**
+  - `ConnectReporter::line` calls `repaint` after every send. There are only about 10 lines per
+    connect.
+  - `net_repaint_after(now)` also returns `started + CONNECTING_VIEW_DELAY - now` for every
+    non-silent pending with a non-empty log and `view_shown == false`, when no dialog is open.
+- **Headless tests only.**
+  - Remote: `FakeConnector` gains a hold gate and log lines (T266).
+  - SMB: a test `NetBackend` gated on an `mpsc` channel, the `HangingSmb` pattern from
+    `tests/remote_t206_acceptance.rs`.
+  - No test opens a real socket, resolves a real name or shows a window.
+- **`RemoteConnector::connect_logged` is the call workers use** (5.21); `connect` stays for every
+  other caller (fork, the transfer pool, existing tests).
 
 ## 6. Tasks
 
@@ -24242,6 +24730,358 @@ answer):
     or remote operation stuck in uncancellable blocking I/O (a hung network/SMB read, a stalled DNS
     lookup) could therefore hold up a T263 retry indefinitely, with no window on screen. Both
     `FindJob` and `UnpackCancelGuard` were checked too and are fine (cancel-flag only, no join).
+    Resolved by T264 (`JobQueue::drop`, bounded by `teardown::join_within`) and T265
+    (`SystemRemoteConnector`'s `Drop`, bounded by `shutdown_timeout`/`shutdown_background`).
+
+### Tasks for F51 (Connecting view, bounded teardown) (T264-T272)
+
+A user request, not in SPEC.md. **T264 and T265 are the fix for T263's filed follow-up finding**
+(the unbounded `JobQueue` join and the unbounded tokio `Runtime` drop). They come first because
+they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
+- T264-T269 touch no `src/ui/**` file.
+- T270 and T271 do, so they also need the ux-reviewer's APPROVE alongside the code review
+  (CLAUDE.md).
+- No new crate: `tokio` (already a dependency) provides `lookup_host`, `select!`/`sleep` and
+  `shutdown_background`. The programmer confirms that the `macros` feature (for `select!`) is
+  already on, or uses `futures`-free `tokio::select!` via the existing features. If neither works,
+  they use a hand-written `poll_fn` race and report it.
+- Q315-Q326 (2.44/5.28) are not yet confirmed by the user. T264-T271 may proceed on them.
+- **T272 (the hand check) needs the user's explicit permission, asked up front (CLAUDE.md).**
+
+- [x] T264 (F51; T263 follow-up): `src/teardown.rs` and a bounded `JobQueue::drop` (F51.9; Q321).
+  - Files to change, and no others:
+    - `src/teardown.rs` (new);
+    - `src/lib.rs` (`pub mod teardown;`);
+    - `src/jobs.rs`.
+  - `teardown.rs`: `TEARDOWN_BUDGET`, `JoinOutcome`, `join_within`, `spawn_detached`, as 5.28.
+    No `unsafe`, no `unwrap`/`expect` on runtime paths.
+  - `jobs.rs`:
+    - add a private `drop_budget: Duration` (`TEARDOWN_BUDGET` from `new`) and a `#[cfg(test)]
+      fn new_with_drop_budget(repaint, budget)`;
+    - in `Drop`, replace `handle.join()` with `teardown::join_within(handle, self.drop_budget)`;
+    - update the `Drop` doc comment: the "can't help a job that ignores both signals" paragraph
+      becomes "detaches it after `drop_budget`".
+  - Tests (unit, in `teardown.rs` and `jobs.rs`; real threads, no network, no window):
+    - `join_within`:
+      - a thread that sleeps 20 ms -> `Joined`, returns in < 1 s;
+      - a thread blocked on `rx.recv()` while the test holds `tx`, with a 200 ms budget ->
+        `Detached`. Elapsed is >= 200 ms and < 1.2 s. Then the test sends on `tx` so the thread
+        ends;
+      - a thread that panics -> `Joined`, and `join_within` itself does not panic;
+      - budget `Duration::ZERO` on a blocked thread -> `Detached` at once.
+    - `spawn_detached` runs its closure (observed through a channel within 1 s).
+    - `JobQueue` with a 200 ms drop budget whose running job blocks on a gate and never checks
+      cancel:
+      - the drop runs on a helper thread, and the helper reports back through
+        `recv_timeout(3 s)`. Drop returned within 1.2 s. The test never hangs, even on a
+        regression;
+      - then the gate is released.
+    - `JobQueue` whose job checks `is_cancelled()` and sets an `AtomicBool` on exit: right after
+      `drop` returns, that flag is already `true`. This proves the job was joined, not detached.
+    - The existing `drop_does_not_hang*` tests pass unchanged.
+  - Reviewer notes:
+    - the shutdown/cancel/conflict-sender signalling order in `Drop` is unchanged;
+    - only the join became bounded.
+  Deps: none.
+  - **Done.** Implemented exactly as designed: `src/teardown.rs` (new; `TEARDOWN_BUDGET`,
+    `JoinOutcome`, `join_within`, `spawn_detached`), `src/lib.rs` (`pub mod teardown;`),
+    `src/jobs.rs` (`drop_budget` field, `new_with_drop_budget` test constructor, `Drop` now calls
+    `teardown::join_within` instead of `handle.join()`). `cargo build`/`test`/`clippy -D
+    warnings`/`fmt --check` all clean; no new crate. Reviewer: APPROVE (signalling order
+    unchanged, no `unsafe`/`unwrap`/`expect` on a runtime path). Tester: PASS, including an
+    independent throwaway probe (since removed) that proved from outside the module that a job
+    stuck forever in blocking I/O no longer hangs `JobQueue::drop` - the probe was confirmed to
+    actually catch the regression by reverting the fix and watching it fail first.
+
+- [ ] T265 (F51; T263 follow-up): bounded drop of `SystemRemoteConnector`'s runtime (F51.9; Q321).
+  - Files: `src/remote/ssh.rs` only.
+  - Add the private `drop_budget` field (`TEARDOWN_BUDGET` in `new`, with a `#[cfg(test)]`
+    setter) and `impl Drop for SystemRemoteConnector`, exactly as 5.28 "Bounded teardown" says.
+    `shutdown(budget)` is unchanged. The drop is a no-op after it has run.
+  - Update the module doc comment's "The runtime (Q219)" paragraph: the runtime is torn down
+    within a budget on every path, not only at exit.
+  - Tests (unit, in `ssh.rs`; a tokio runtime but no socket and no name lookup):
+    - built runtime plus a stuck blocking task:
+      - set up a connector with a 300 ms drop budget, call `ensure_handle()`, then
+        `handle.spawn_blocking(move || { let _ = gate_rx.recv(); })` with the test holding
+        `gate_tx`;
+      - the connector is dropped on a helper thread, which reports through
+        `recv_timeout(4 s)`. Drop returned within 1.3 s;
+      - then `gate_tx.send(())`. Without the fix this test fails at `recv_timeout` instead of
+        hanging;
+    - a connector whose runtime was never built: drop is instant (< 100 ms);
+    - after `shutdown(Duration::from_millis(100))`, drop is instant and does not panic;
+    - drop inside an async context: inside a separate test-local current-thread runtime's
+      `block_on`, drop a connector whose runtime was built. It does not panic (the
+      `shutdown_background` branch);
+    - the existing `connect`-after-`shutdown` test still passes.
+  Deps: T264.
+
+- [ ] T266 (F51): `src/connecting.rs`, `connect_logged`, and `FakeConnector` support (F51.3,
+  F51.5; Q317, Q319).
+  - Files to change, and no others:
+    - `src/connecting.rs` (new);
+    - `src/lib.rs` (`pub mod connecting;`);
+    - `src/remote/mod.rs` (the provided `connect_logged` method, 5.28);
+    - `src/remote/localdir.rs` (`FakeConnector` only).
+  - `connecting.rs`: everything 5.28 lists. `ConnectLine::at` = `start.elapsed()` at the moment
+    of `line`. `format_line` gives `format!("{:.1} s", at.as_secs_f64())`.
+  - `FakeConnector`:
+    - override `connect_logged`. It records the `ConnectCall` and emits
+      `Connecting to <host> (fake)...`;
+    - then, if the endpoint is **held** (`pub fn hold(&self, key: &Endpoint) -> FakeHold`; a
+      `FakeHold::release(&self)` lets it continue; dropping a `FakeHold` also releases), it waits
+      **without holding `state`'s lock**. It polls every 5 ms for the release, and also for
+      `reporter.is_cancelled()` unless the endpoint is marked
+      `set_uncancellable(&Endpoint, bool)`. A cancel returns `Err(Other(CANCELLED_TEXT))`. It
+      also sets a per-endpoint `unblocked` flag that tests can read (`pub fn
+      was_unblocked(&Endpoint) -> bool`);
+    - then today's `connect` logic runs unchanged, and `Signed in (fake).` is emitted on success;
+    - `connect` becomes `connect_logged(.., &ConnectReporter::silent())`. All existing
+      `FakeConnector` tests pass unchanged.
+  - Tests (unit):
+    - a reporter's lines arrive on its receiver in order, with the right `id`/`side`, and
+      non-decreasing `at`. `repaint` is called once per line;
+    - `ConnectReporter::silent()`: `line` sends nothing, and `is_cancelled()` is always `false`;
+    - `line` after the receiver has been dropped does not panic;
+    - `format_line`: 400 ms -> `0.4 s`, 12 s -> `12.0 s`, 0 -> `0.0 s`;
+    - the default `connect_logged` with an already-cancelled reporter -> `Other(CANCELLED_TEXT)`
+      without calling `connect` (checked with `NoRemoteConnector`'s text never appearing);
+    - `FakeConnector`:
+      - not held: the two lines, then `Ok`;
+      - held: still blocked after 100 ms, and `Ok` within 1 s of `release`;
+      - held and then cancelled: `Err(Other(CANCELLED_TEXT))` within 200 ms, and
+        `was_unblocked` is true;
+      - held and uncancellable: cancel has no effect until `release`;
+      - a scripted error while held: still the scripted error after `release`.
+  Deps: none (can run in parallel with T264/T265).
+
+- [ ] T267 (F51): Worker plumbing: lines and cancel checks in both workers (F51.3, F51.5; Q317,
+  Q319).
+  - Files:
+    - `src/net/worker.rs`;
+    - `src/remote/worker.rs`;
+    - in `src/app.rs`, only the call sites of the two `spawn` functions and the one
+      `WorkerContext` built in `reconnect_then_upload_job`, each passing
+      `ConnectReporter::silent()` (the real reporters come in T269);
+    - every test file that calls either `spawn` or builds a `WorkerContext` (find them with
+      Grep, e.g. `tests/net_worker.rs`), passing `ConnectReporter::silent()`.
+  - `net::worker::spawn` gains a `reporter: ConnectReporter` parameter, passed to `run`:
+    - `NetJob::Open` and `NetJob::Shares` emit F51.3's SMB lines (the user name from
+      `creds.user`, never the password);
+    - after a successful connect, if `reporter.is_cancelled()`, return at once with the mount and
+      `Err(NetFailure::Net(NetError::Other(CANCELLED_TEXT.into())))`, without listing;
+    - `NetJob::List` emits nothing.
+  - `remote::worker::WorkerContext` gains `pub reporter: ConnectReporter`:
+    - `get_or_connect` calls `connector.connect_logged(.., &ctx.reporter)`;
+    - after a **fresh** connect only (`is_new`), `open` emits `Finding the home folder...` (for
+      `Home`/`HomeRelative`) and `Reading <absolute path>...`. `list_or_check`/`mkdir` emit
+      `Reading <path>...`;
+    - after a fresh connect, if cancelled, every job returns at once with `session: Some(..)` and
+      `OpenFailed(ConnectError::Other(CANCELLED_TEXT.into()))`. `Download` returns
+      `Downloaded(Err(RemoteError::ConnectionLost(CANCELLED_TEXT.into())))` instead.
+  - Tests (unit, in both worker files; fakes only):
+    - SMB `Open` with no credentials over a fake backend: lines are exactly `Opening
+      \\srv\share...`, `Connected.`, `Reading \\srv\share\docs...`. With credentials:
+      `Signing in to \\srv\share as bob...`, `Signed in.`, `Reading ...`. No line contains the
+      password;
+    - SMB `Shares` with and without credentials: F51.3's lines;
+    - SMB `List`: no lines;
+    - SMB `Open` whose reporter is cancelled from inside the fake's `connect` (the fake sets the
+      flag before returning `Ok(mount)`): the result has `mount: Some`, the outcome is the
+      cancelled error, and the listing never ran (target a path that does not exist, and assert
+      the outcome is the cancelled error, not `NotFound`);
+    - remote `Open` with no session: fake lines, then `Reading /`. With a reused session: no
+      lines at all, and `connects()` is empty;
+    - remote `Open` with a pre-cancelled reporter: `OpenFailed(Other(CANCELLED_TEXT))`,
+      `session: None`;
+    - remote `Open` cancelled after a fresh connect (cancel inside a fake hold, then release with
+      the endpoint marked uncancellable): `session: Some`, outcome `OpenFailed(Other(CANCELLED_TEXT))`;
+    - all existing worker tests pass with `ConnectReporter::silent()`.
+  Deps: T266.
+
+- [ ] T268 (F51): The real connectors' lines and cancellable connect (F51.3, F51.5; Q317, Q318,
+  Q319).
+  - Files: `src/remote/ssh.rs`, `src/remote/ftps.rs`.
+  - `SystemRemoteConnector::connect_logged`:
+    - keeps the `shut_down` check;
+    - `block_on(timeout(NET_TIMEOUT, select { connect_inner(.., reporter) , wait_cancelled(reporter) }))`.
+      Cancelled -> `Err(Other(CANCELLED_TEXT))`. Timeout -> `Err(Timeout)`, as today;
+    - `connect` becomes `connect_logged(.., &ConnectReporter::silent())`;
+    - the reporter is threaded through `connect_inner`, `ssh_connect`, `connect_sftp`,
+      `connect_scp` and `connect_ftps`. `ClientHandler` gets a reporter clone for the host-key
+      line. `open_session`, which is also used by `fork` and the transfer pool, takes
+      `&ConnectReporter` and is given `silent()` from those other callers.
+  - Name lookup (Q318):
+    - a helper `resolve(host, port, reporter) -> Result<Vec<SocketAddr>, ConnectError>`. An IP
+      literal (`host.parse::<IpAddr>()`) gives no lines and no lookup. Otherwise it logs
+      `Looking up <host>...`, calls `tokio::net::lookup_host((host, port))`, maps an error or an
+      empty result to `ConnectError::Unreachable(<io text>)`, and logs `describe_addresses(host,
+      &addrs)`;
+    - the `&[SocketAddr]` is then passed to `russh::client::connect` and to `suppaftp`'s connect
+      functions in place of `(host, port)`. TLS server names and host-key checks keep using
+      `server.host`, as today;
+    - **first confirm, from each crate's published docs/source, that the connect functions accept
+      `tokio::net::ToSocketAddrs` (implemented for `&[SocketAddr]`).** If one does not, keep
+      `(host, port)` for that crate, drop the two lookup lines for it, and report it. Do not add a
+      crate.
+  - The other F51.3 lines, at the points 2.44 lists. `describe_addresses` and the line texts are
+    plain functions, so they can be unit-tested.
+  - Tests (unit; no socket and no lookup: the real-network behaviour is T272):
+    - `describe_addresses`: 1, 2 and 4 addresses give `srv is 192.0.2.10`,
+      `... (and 1 more address)` and `... (and 3 more addresses)`;
+    - `resolve` on `192.0.2.10` and on `::1` returns at once with no lines (no lookup happens;
+      it is an IP literal);
+    - `wait_cancelled` (on a test-local current-thread runtime): resolves within 200 ms of the
+      flag being set from another thread, and never resolves for `silent()` (raced against a
+      300 ms sleep that must win);
+    - the select race: `select(std::future::pending::<Result<..>>(), wait_cancelled(r))` with
+      `r` cancelled after 50 ms -> `Other(CANCELLED_TEXT)` within 300 ms;
+    - `connect_logged` after `shutdown`: still the "app is exiting" error, with no lines emitted;
+    - no line-building function ever receives the password (code review, plus one test that runs
+      the SSH sign-in line helpers with a password-bearing `AuthInput` and checks the password is
+      not in any line).
+  Deps: T266, T265.
+
+- [ ] T269 (F51): The `AppState` side: state, log channel, Cancel, late results, key guard
+  (F51.1, F51.3-F51.8, F51.10; Q315, Q316, Q319, Q320, Q322, Q323).
+  - Files:
+    - `src/app.rs`;
+    - `src/command.rs` (`Command::CancelConnect`, `Command::reads_listing`);
+    - `tests/app.rs` (new integration tests may also go in a new `tests/connecting.rs`).
+  - Implement 5.28's rules:
+    - the three `PendingNav` fields;
+    - `connect_log_tx`/`connect_log_rx` and `cancelled_ids` on `AppState`;
+    - real `ConnectReporter`s at every `net::worker::spawn`/`remote::worker::spawn` site (id =
+      the pending's own id, side, a fresh flag owned by `connect_cancel`, and the app's repaint
+      callback);
+    - the drain and latch at the start of `poll_net`;
+    - `connecting_view`, `cancel_connect`, the late-result rules, `net_repaint_after`;
+    - the `dispatch`/`context_click` guard and `Command::CancelConnect`;
+    - `disconnect_all` clears `cancelled_ids`.
+  - `Command::reads_listing` covers exactly F51.8's inert list. Its doc comment says that a new
+    `Command` must be classified there. Add a test that matches every variant exhaustively, so
+    adding a variant without classifying it fails to compile (a `match` with no `_` arm).
+  - Tests (headless `AppState`, `FakeConnector` with `hold`, and a gated test `NetBackend`;
+    `poll_net` driven with explicit `Instant`s built from the pending's start, as the F23.9
+    timeout tests are):
+    1. Show delay:
+       - remote `Open` on a held server; wait for the first line (repaint counter);
+       - `poll_net(start + 299 ms)` -> `connecting_view(Left)` is `None`;
+       - `poll_net(start + 300 ms)` -> `Some`, with `title == "Connecting to sftp://srv..."` and
+         `lines[0].text == "Connecting to srv (fake)..."`;
+       - between the two, `net_repaint_after(start + 100 ms) <= 200 ms`.
+    2. Cancel restores everything:
+       - take a snapshot of the left panel (path, entry names, cursor, marks) first;
+       - `cancel_connect(Left)` -> `true`. `connecting_view` and `pending_status` are `None`,
+         the snapshot is identical, and `dialog` is `None`;
+       - then `release` the hold and poll for up to 2 s. There is still no dialog, the panel is
+         unchanged, `sessions.is_open(server)` is false, and the fake `LocalDirFs`'s calls
+         include `Call::Close` (polled with a deadline, since it is closed on a detached
+         thread);
+       - `connects().len() == 1`, so nothing reconnected.
+    3. Cancel makes a cancellable fake return early: after `cancel_connect`, `was_unblocked`
+       becomes true within 500 ms, with no `release`.
+    4. Uncancellable fake, then a scripted `ConnectError::AuthFailed` after release: no dialog,
+       no credentials prompt.
+    5. SMB, where the gated backend returns an owned mount after Cancel: `disconnect` is called
+       exactly once (polled with a deadline), and `mounts.by_share` is `None`.
+    6. SMB, the same but with the right panel already having a mount for that share recorded:
+       the mount is recorded (`mounts.add`), and `disconnect` is never called.
+    7. Success with no Cancel: the listing is applied exactly as F41.2's existing tests expect
+       (remote path, cursor row 0, no marks), and `connecting_view` is `None` afterwards.
+    8. A reused session: no lines, so `connecting_view` stays `None` even after
+       `poll_net(start + 5 s)`.
+    9. A silent refresh never gets a view (its lines are dropped).
+    10. The other panel is interactive:
+        - with Left showing the view: `dispatch(Tab)`, then `CursorDown` moves Right's cursor;
+        - navigating Right into a local temp folder applies at once;
+        - Left still shows the view.
+    11. The key guard:
+        - with Left active and showing the view, `CursorDown`, `ToggleMark`, `Delete` (F8),
+          `Copy` (F5) and `QuickSearch` input do nothing: cursor and marks are unchanged, there
+          is no dialog, and no job is queued;
+        - `cd C:\` (or a temp folder) through `run_command_line` replaces the request.
+    12. `Command::CancelConnect` with no view -> no-op. With a view -> same as test 2.
+    13. Timeout: `poll_net(start + 20 s)` shows today's timeout error text, and `connecting_view`
+        is `None`.
+    14. Log cap: 150 lines for the current id -> 100 kept, the last one being line 150. A line
+        for a stale id is dropped.
+    15. With a modal dialog open, lines are still appended (`connecting_view(..).lines.len()`
+        grows), and the result itself still waits (F23.9).
+    16. Dropping the whole `AppState` while a cancellable held connect is running:
+        `was_unblocked` becomes true within 500 ms.
+  Deps: T267.
+
+- [ ] T270 (F51): The Connecting view in the panel, the Cancel button, Esc, and KEY_HELP (F51.2,
+  F51.4, F51.8, F51.11; Q322, Q324, Q325).
+  - Files:
+    - `src/ui/panel_view.rs` (`PanelChrome::connecting`, `PanelOutput::cancel_connect`, a private
+      `connecting_view(ui, view, palette, rect) -> bool`);
+    - `src/ui/mod.rs` (pass `self.state.connecting_view(side)`; on `output.cancel_connect` call
+      `cancel_connect(side)`; Esc in the command-line path, F51.8);
+    - `src/ui/keys.rs` (Esc -> `Command::CancelConnect` when the panels have the keyboard and the
+      active side's view is shown; otherwise Esc is unchanged);
+    - `src/ui/key_help.rs` (F51.11's row).
+  - Inside `show`, the table cell draws the Connecting view instead of the `TableBuilder` when
+    `connecting` is `Some`, in exactly the rect the table area takes. F51.2's layout and colours
+    apply. The status line and path header code is untouched. `page_rows` keeps its last value
+    (nothing reads it while the guard is on).
+  - Tests (headless egui, `egui::Context::run` with synthetic `RawInput`, the existing `headless
+    UI` test pattern; fakes as in T269; no window, no screen capture):
+    - Left with the view shown:
+      - the painted shapes inside Left's table-area rect contain the heading text, a log line's
+        text, its `0.0 s`-style time and `Cancel`;
+      - they contain none of Left's old file names;
+      - Right's table area still contains Right's file names;
+    - the view's background rect equals the table-area rect from a normal render of the same
+      panel size (it is the same rect, not an overlay of a different size);
+    - a synthetic click on the `Cancel` button's rect -> on the next frame, Left's old file names
+      are painted again, and `pending_status(Left)` is `None`;
+    - Esc with an empty command line cancels. Esc with command-line text `abc` only clears the
+      text, and the view is still shown. A second Esc cancels;
+    - Esc with no view: existing behaviour (the existing Esc tests pass unchanged);
+    - 100 log lines: every shape stays inside Left's panel rect (clipped), and the last line's
+      text is painted (stick-to-bottom);
+    - full frames: Tab, then ArrowDown, moves Right's cursor while Left shows the view;
+    - both built-in themes: the heading uses `palette.text` and the times use
+      `palette.muted_text` (colour check on the painted text shapes);
+    - KEY_HELP's coverage test passes with the new row.
+  - Needs the ux-reviewer's `VERDICT: APPROVE`.
+  Deps: T269.
+
+- [ ] T271 (F51): Rendering check of the Connecting view (F51.2; Q324, Q325).
+  - Render offscreen to PNG files under the scratchpad (a headless GPU context or a software
+    rasterizer, the T259 method; never a real window or screen capture):
+    - the view with 3 lines and with 100 lines;
+    - each in the Light and Dark presets;
+    - a narrow panel (the window at its minimum width) and a wide one;
+    - a long heading (`Connecting to sftp://a-very-long-user@a-very-long-host.example:2222...`).
+  - The ux-reviewer checks:
+    - alignment of the time column;
+    - that the heading elides or wraps without overflowing;
+    - the Cancel button's position;
+    - the rounding matches the table area's.
+  - File any problem as a follow-up task (as T261/T262 were) rather than fixing it here.
+  Deps: T270.
+
+- [ ] T272 (F51): Hand check against real servers (F51.1-F51.9). **Needs the user's explicit
+  permission, asked up front, before anything real is launched (CLAUDE.md).** Not required for
+  T264-T271 to be done. Confirm:
+  - `cd sftp://<real host>`: the lines appear in F51.3's order with plausible times, and the
+    listing then replaces the view;
+  - a black-holed address (for example `sftp://10.255.255.1`): the view shows `Opening a
+    connection on port 22...`, and Cancel returns the panel at once;
+  - a name that does not resolve: `Looking up ...`, then today's error;
+  - FTPS explicit and implicit (port 990);
+  - an SMB share with credentials, Cancelled while `Signing in to ...` is shown: if it later
+    connects, `net use` shows no leftover connection a few seconds later;
+  - quit during a stuck connect: the process is gone within about 2 s;
+  - optionally, with a temporary uncommitted injected panic during a stuck connect: the T263
+    retry window reappears within about 5 s.
+  - Record the results here. If any check fails, file a follow-up task rather than marking T272
+    done.
+  Deps: T268, T270.
 
 ## 7. Open questions (resolved)
 

@@ -62,6 +62,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::teardown;
+
 /// Identifies one submitted job. Returned by [`JobQueue::submit`] and used
 /// to target [`JobQueue::cancel`] / [`JobQueue::answer_conflict`], and to
 /// match a [`JobEvent`] to the job it belongs to.
@@ -235,6 +237,11 @@ pub struct JobQueue {
     events_rx: Receiver<JobEvent>,
     next_id: AtomicU64,
     worker: Option<JoinHandle<()>>,
+    /// How long [`Drop`] waits for the worker thread before detaching it
+    /// instead of joining it (F51.9; Q321). `TEARDOWN_BUDGET` outside tests;
+    /// lowered by [`JobQueue::new_with_drop_budget`] so the regression tests
+    /// for a stuck job don't have to wait 2 real seconds.
+    drop_budget: Duration,
 }
 
 impl JobQueue {
@@ -246,6 +253,19 @@ impl JobQueue {
     /// Note: DESIGN.md also has this take a `Box<dyn Trasher>`; that's added
     /// once T19 introduces `ops::delete::Trasher` (see the module doc).
     pub fn new(repaint: Box<dyn Fn() + Send>) -> Self {
+        Self::new_with_budget(repaint, teardown::TEARDOWN_BUDGET)
+    }
+
+    /// As [`JobQueue::new`], but with a `drop_budget` other than
+    /// [`teardown::TEARDOWN_BUDGET`] - only tests need a shorter one, so a
+    /// test blocking a job on purpose doesn't also have to wait out the real
+    /// 2 s budget before `Drop` gives up on it.
+    #[cfg(test)]
+    fn new_with_drop_budget(repaint: Box<dyn Fn() + Send>, budget: Duration) -> Self {
+        Self::new_with_budget(repaint, budget)
+    }
+
+    fn new_with_budget(repaint: Box<dyn Fn() + Send>, drop_budget: Duration) -> Self {
         let inner = Arc::new(Inner {
             queue: Mutex::new(VecDeque::new()),
             not_empty_or_shutdown: Condvar::new(),
@@ -264,6 +284,7 @@ impl JobQueue {
             events_rx,
             next_id: AtomicU64::new(0),
             worker: Some(worker),
+            drop_budget,
         }
     }
 
@@ -377,10 +398,12 @@ impl Drop for JobQueue {
     ///   (as that method's doc already promises) instead of blocking
     ///   forever with nobody left to call `answer_conflict`.
     ///
-    /// The one thing this still can't help is a job whose own body ignores
-    /// both of those signals entirely (e.g. blocked in some unrelated,
-    /// uncancellable blocking I/O) - `join()` still waits for that job's
-    /// `run` closure to actually return.
+    /// The one thing this still can't fully help is a job whose own body
+    /// ignores both of those signals entirely (e.g. blocked in some
+    /// unrelated, uncancellable blocking I/O): `drop` no longer waits for it
+    /// forever (F51.9, the T263 follow-up fix) - [`teardown::join_within`]
+    /// detaches it after `drop_budget` instead, so the `JobQueue` itself is
+    /// always dropped promptly either way.
     fn drop(&mut self) {
         {
             let mut guard = lock(&self.inner.queue);
@@ -395,7 +418,7 @@ impl Drop for JobQueue {
         lock(&self.inner.conflict_senders).clear();
 
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let _ = teardown::join_within(handle, self.drop_budget);
         }
     }
 }
@@ -1169,5 +1192,79 @@ mod tests {
         if done_rx.recv_timeout(Duration::from_secs(10)).is_err() {
             panic!("JobQueue::drop hung while a job was looping on is_cancelled()");
         }
+    }
+
+    #[test]
+    fn drop_detaches_a_job_that_never_checks_cancel_instead_of_hanging() {
+        // F51.9 (T263 follow-up): a job stuck in some uncancellable blocking
+        // call (never polling `is_cancelled()`) must not hold up `Drop`
+        // forever. With a short drop budget, `Drop` must give up on it and
+        // return promptly - bounded by an outer `recv_timeout` so a real
+        // regression (an unbounded join) fails the test instead of hanging
+        // the whole suite.
+        let (done_tx, done_rx) = channel::<Duration>();
+        let (gate_tx, gate_rx) = channel::<()>();
+        thread::spawn(move || {
+            let queue = JobQueue::new_with_drop_budget(noop_repaint(), Duration::from_millis(200));
+            let id = queue.submit(Box::new(move |_ctx| {
+                // Blocks on a gate forever, never looking at is_cancelled().
+                let _ = gate_rx.recv();
+                empty_outcome()
+            }));
+            wait_for(
+                &queue,
+                |e| matches!(e, JobEvent::Started(sid) if *sid == id),
+                Duration::from_secs(5),
+            );
+
+            let start = Instant::now();
+            drop(queue);
+            let elapsed = start.elapsed();
+            let _ = done_tx.send(elapsed);
+        });
+
+        let elapsed = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("JobQueue::drop hung on a job that never checks is_cancelled()");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "drop took {elapsed:?}, far longer than its 200 ms drop_budget"
+        );
+
+        // Let the now-detached job thread actually finish.
+        let _ = gate_tx.send(());
+    }
+
+    #[test]
+    fn drop_still_joins_a_job_that_promptly_honors_cancel() {
+        // The flip side of the test above: a job that *does* check
+        // is_cancelled() must still be properly joined (not detached) by
+        // Drop, even though the join is now bounded. Right after `drop`
+        // returns, the job's own "I was cancelled and am exiting" side
+        // effect must already be visible.
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_in_job = exited.clone();
+
+        let queue = JobQueue::new_with_drop_budget(noop_repaint(), Duration::from_millis(200));
+        let id = queue.submit(Box::new(move |ctx| {
+            while !ctx.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            exited_in_job.store(true, Ordering::SeqCst);
+            empty_outcome()
+        }));
+        wait_for(
+            &queue,
+            |e| matches!(e, JobEvent::Started(sid) if *sid == id),
+            Duration::from_secs(5),
+        );
+
+        drop(queue);
+
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "Drop must join (not detach) a job that honors cancel, so its own \
+             exit side effect is already visible once Drop returns"
+        );
     }
 }
