@@ -44,9 +44,14 @@
 //! `tokio::runtime::Handle` (kept in a lock-free `OnceLock`), so concurrent
 //! requests on different sessions never contend on a connector-wide lock;
 //! the owned `Runtime` itself sits in a `Mutex` touched only once at build
-//! time and once at [`SystemRemoteConnector::shutdown`], which takes it back
-//! by value so `Runtime::shutdown_timeout` can bound its own teardown by
-//! `budget`.
+//! time, and once more whenever it is torn down. Tearing it down is bounded
+//! on every path, not only at exit: the normal exit path
+//! ([`SystemRemoteConnector::shutdown`]) takes the `Runtime` back by value so
+//! `Runtime::shutdown_timeout` can bound its own teardown by the caller's
+//! `budget`, and `impl Drop for SystemRemoteConnector` (F51.9, the T263
+//! follow-up fix) does the same with `drop_budget` on every other path -
+//! including a panic unwind - so a stalled DNS lookup left on tokio's
+//! blocking pool can never hang teardown indefinitely (T265).
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -71,6 +76,7 @@ use super::{
     ServerKey, SkipKind, Trust,
 };
 use crate::net::NET_TIMEOUT;
+use crate::teardown;
 
 /// Best-effort text for an application-initiated disconnect (F41.4/F41.5's
 /// own "the connection is closed"/sign-in failure paths): never shown to the
@@ -117,6 +123,12 @@ pub struct SystemRemoteConnector {
     /// so each one can check it and fail cleanly instead of ever reaching
     /// the dead runtime.
     shut_down: Arc<AtomicBool>,
+    /// How long `impl Drop` waits for the runtime to shut down before
+    /// giving up on it (F51.9; Q321) - see that impl's own doc comment.
+    /// `teardown::TEARDOWN_BUDGET` outside tests; lowered by
+    /// [`Self::set_drop_budget_for_test`] so a test blocking the runtime on
+    /// purpose doesn't also have to wait out the real 2 s budget.
+    drop_budget: Duration,
 }
 
 impl Default for SystemRemoteConnector {
@@ -131,7 +143,14 @@ impl SystemRemoteConnector {
             handle: OnceLock::new(),
             runtime: Mutex::new(None),
             shut_down: Arc::new(AtomicBool::new(false)),
+            drop_budget: teardown::TEARDOWN_BUDGET,
         }
+    }
+
+    /// Lowers `drop_budget` below `TEARDOWN_BUDGET`; tests only.
+    #[cfg(test)]
+    fn set_drop_budget_for_test(&mut self, budget: Duration) {
+        self.drop_budget = budget;
     }
 
     fn ensure_handle(&self) -> Result<tokio::runtime::Handle, ConnectError> {
@@ -196,6 +215,43 @@ impl RemoteConnector for SystemRemoteConnector {
         self.shut_down.store(true, Ordering::SeqCst);
         if let Some(runtime) = lock(&self.runtime).take() {
             runtime.shutdown_timeout(budget);
+        }
+    }
+}
+
+impl Drop for SystemRemoteConnector {
+    /// Bounded teardown on every path other than the normal exit's own
+    /// explicit [`Self::shutdown`] call (F51.9, the T263 follow-up fix;
+    /// Q321): a `SystemRemoteConnector` dropped any other way - including
+    /// during a panic unwind - used to hand its `Runtime` to ordinary drop
+    /// glue, which Tokio documents as waiting *indefinitely* for every task
+    /// to finish, including blocking-pool tasks such as a stalled DNS
+    /// lookup (`tokio::net::lookup_host`). This bounds that wait by
+    /// `drop_budget` instead, the same way [`Self::shutdown`] already
+    /// bounds it by its own caller-supplied `budget`.
+    ///
+    /// This is a no-op if [`Self::shutdown`] already ran: `shut_down` is
+    /// already `true` and `runtime` is already `None`, so `take()` finds
+    /// nothing to tear down here.
+    ///
+    /// `Runtime::shutdown_timeout` (the blocking, non-zero-timeout form)
+    /// panics if called from inside a running async context ("Cannot drop
+    /// a runtime in a context where blocking is not allowed"), and a panic
+    /// inside `Drop` during an unwind would abort the process - so when
+    /// `tokio::runtime::Handle::try_current()` says we're already inside
+    /// one (e.g. this connector is being dropped from within some other
+    /// runtime's `block_on`), this uses `shutdown_background` instead,
+    /// which returns immediately without waiting for the runtime's threads
+    /// to finish, which is exactly why it's safe to call from inside
+    /// another async context.
+    fn drop(&mut self) {
+        self.shut_down.store(true, Ordering::SeqCst);
+        if let Some(runtime) = lock(&self.runtime).take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
+            } else {
+                runtime.shutdown_timeout(self.drop_budget);
+            }
         }
     }
 }
@@ -1436,5 +1492,99 @@ mod tests {
     #[test]
     fn method_names_success_is_empty() {
         assert_eq!(method_names(&AuthResult::Success), Vec::<String>::new());
+    }
+
+    // ---- impl Drop for SystemRemoteConnector: bounded teardown (F51.9,
+    // the T263 follow-up fix; T265) ------------------------------------------
+
+    #[test]
+    fn drop_does_not_hang_on_a_stuck_blocking_task() {
+        use std::sync::mpsc::channel;
+        use std::thread;
+        use std::time::Instant;
+
+        let mut connector = SystemRemoteConnector::new();
+        connector.set_drop_budget_for_test(Duration::from_millis(300));
+        let handle = connector
+            .ensure_handle()
+            .expect("the runtime must build in a test environment");
+
+        let (gate_tx, gate_rx) = channel::<()>();
+        handle.spawn_blocking(move || {
+            let _ = gate_rx.recv();
+        });
+
+        let (done_tx, done_rx) = channel::<()>();
+        let start = Instant::now();
+        thread::spawn(move || {
+            drop(connector);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("drop hung instead of giving up after its drop_budget");
+        assert!(
+            start.elapsed() < Duration::from_millis(1300),
+            "drop took {:?}, far longer than its 300 ms drop_budget",
+            start.elapsed()
+        );
+
+        // Let the now-detached blocking task actually end, so it doesn't
+        // outlive the test process as a dangling resource.
+        let _ = gate_tx.send(());
+    }
+
+    #[test]
+    fn drop_is_instant_when_the_runtime_was_never_built() {
+        use std::time::Instant;
+
+        let connector = SystemRemoteConnector::new();
+
+        let start = Instant::now();
+        drop(connector);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "dropping a connector with no runtime took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn drop_after_shutdown_is_instant_and_does_not_panic() {
+        use std::time::Instant;
+
+        let connector = SystemRemoteConnector::new();
+        connector.ensure_handle().expect("runtime builds");
+        connector.shutdown(Duration::from_millis(100));
+
+        let start = Instant::now();
+        drop(connector);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "dropping an already-shut-down connector took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn drop_inside_an_async_context_does_not_panic() {
+        let connector = SystemRemoteConnector::new();
+        connector.ensure_handle().expect("runtime builds");
+
+        // A separate, test-local current-thread runtime: `try_current`
+        // inside its `block_on` reports *some* runtime context is active,
+        // which is exactly the case this `Drop` impl must detect and use
+        // `shutdown_background` for, instead of the panicking
+        // `shutdown_timeout`.
+        let local = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the local runtime must build in a test environment");
+        local.block_on(async move {
+            drop(connector);
+        });
     }
 }

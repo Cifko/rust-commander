@@ -24793,7 +24793,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     stuck forever in blocking I/O no longer hangs `JobQueue::drop` - the probe was confirmed to
     actually catch the regression by reverting the fix and watching it fail first.
 
-- [ ] T265 (F51; T263 follow-up): bounded drop of `SystemRemoteConnector`'s runtime (F51.9; Q321).
+- [x] T265 (F51; T263 follow-up): bounded drop of `SystemRemoteConnector`'s runtime (F51.9; Q321).
   - Files: `src/remote/ssh.rs` only.
   - Add the private `drop_budget` field (`TEARDOWN_BUDGET` in `new`, with a `#[cfg(test)]`
     setter) and `impl Drop for SystemRemoteConnector`, exactly as 5.28 "Bounded teardown" says.
@@ -24816,6 +24816,17 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
       `shutdown_background` branch);
     - the existing `connect`-after-`shutdown` test still passes.
   Deps: T264.
+  - **Done.** Implemented exactly as designed in `src/remote/ssh.rs` only: a private
+    `drop_budget` field (`TEARDOWN_BUDGET` default, `#[cfg(test)]` setter) and `impl Drop for
+    SystemRemoteConnector` (sets `shut_down`, `take()`s the runtime, `shutdown_background()`
+    inside an async context else `shutdown_timeout(drop_budget)`). `cargo build`/`test`/`clippy
+    -D warnings`/`fmt --check` clean; no new crate. Reviewer: APPROVE, with two MINOR doc-comment
+    wording findings (fixed). Tester: PASS, including two independent throwaway probes (since
+    removed) that (a) proved a stuck blocking-pool task no longer hangs drop - confirmed by
+    reverting the fix and watching the probe fail fast instead of hanging - and (b) proved the
+    `shutdown_background` async-context branch is load-bearing, not dead code - confirmed by
+    removing it and watching the existing async-context test panic with exactly the Tokio message
+    the design predicts. This closes T263's filed follow-up finding together with T264.
 
 - [ ] T266 (F51): `src/connecting.rs`, `connect_logged`, and `FakeConnector` support (F51.3,
   F51.5; Q317, Q319).
