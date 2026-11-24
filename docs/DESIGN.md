@@ -23597,7 +23597,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     API, confirming the anchor is genuinely load-bearing (anchored vs. unanchored A/B test) and
     that invalid-regex errors never leak the underlying `regex` crate's own message. Reviewer:
     APPROVE. Tester: PASS.
-- [ ] T253 (F50): `findfiles/content.rs`, the content matcher (F50.9-F50.11; Q296-Q298).
+- [x] T253 (F50): `findfiles/content.rs`, the content matcher (F50.9-F50.11; Q296-Q298).
   - `ContentNeedle`, `parse_hex`, `ContentMatcher`, `ContentError`, as 5.27 describes.
   - Unit tests over in-memory readers (`std::io::Cursor`, plus a reader that returns 1-7 bytes
     per call to shake out boundary bugs):
@@ -23617,6 +23617,26 @@ hand check) needs the user's explicit permission, asked up front, before it star
       read. A reader returning an I/O error gives `Err(Io)`.
   - No `src/ui/**` changes.
   Deps: T251.
+  - **Done.** `ContentNeedle`, `parse_hex`, `ContentMatcher`, `ContentError` implemented as 5.27
+    describes, with every listed test. Review round 1 found 1 MAJOR: `ContentMatcher::new` had
+    two `.expect("always a valid regex")` calls that could actually panic on a long search
+    needle (the `regex` crate's 10 MiB compiled-size limit, reproduced by the reviewer against
+    the pinned `regex` version for both Hex and Text needles well under 1 MB) - nothing bounds
+    the needle's length yet (that belongs to the not-yet-built Find Files form). Fixed by
+    replacing Hex mode's regex approach entirely with `memchr::memmem::Finder` (a new direct
+    dependency, `memchr`, already present transitively through `regex` at the same version, so
+    no new crate was compiled) - this also fully removes T253's own earlier `(?-u)`
+    Unicode-vs-raw-byte workaround; Text mode kept `regex::Regex` but with an explicit
+    `size_limit(usize::MAX)`, safe here because the pattern is always an escaped literal, never
+    adversarial syntax. 3 MINORs also fixed: an EOF flush that reserved no output capacity and
+    so silently dropped a trailing U+FFFD; a misleadingly-named test; a missing negative
+    hex-vs-UTF8-encoding test. The reviewer reproduced the original panic against the fix and
+    confirmed it's gone, and separately confirmed (not a finding, a carried-forward note) that
+    very long *repetitive* needles can still be slow to **match** (not panic) under `regex` -
+    whoever builds the Find Files form should cap the content-search field's length regardless.
+    5.27's own interface sketch still says Hex uses `regex::bytes::Regex`; note here that it
+    actually uses `memchr::memmem::Finder` now - a private-internals correction, not a design
+    violation. Reviewer: APPROVE (round 2). Tester: PASS.
 - [ ] T254 (F50): `findfiles/mod.rs` and `walk.rs` for real folders (F50.5, F50.8, F50.13 for
   folders, F50.15's texts; Q291, Q294, Q302, Q305).
   - Every `findfiles/mod.rs` item of 5.27 except `FindWindow`'s `job` type, which may be a

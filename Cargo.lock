@@ -860,6 +860,7 @@ dependencies = [
  "egui_extras",
  "encoding_rs",
  "jiff",
+ "memchr",
  "raw-window-handle",
  "regex",
  "russh",
