@@ -23538,7 +23538,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     addressed. Tester independently re-verified every F50.10 rule and the exact 40%/5%
     boundaries against the public API, plus confirmed `Cargo.lock` fully and correctly reflects
     `encoding_rs`'s dependency tree. Reviewer: APPROVE. Tester: PASS.
-- [ ] T252 (F50): `findfiles/mask.rs`, name matching (F50.6, F50.7; Q292, Q293).
+- [x] T252 (F50): `findfiles/mask.rs`, name matching (F50.6, F50.7; Q292, Q293).
   - `pub mod findfiles;` (with an empty `mod.rs` shell if T254 has not landed), `NameMatcher`,
     `WildcardMask`.
   - Unit tests, F50.6's and F50.7's examples as name lists:
@@ -23553,6 +23553,19 @@ hand check) needs the user's explicit permission, asked up front, before it star
     - `?` matches one non-ASCII character (`ž.txt` with `?.txt`).
   - No `src/ui/**` changes.
   Deps: none.
+  - **Done.** `findfiles/mod.rs` added as a documented empty shell (filled in by T254).
+    `findfiles/mask.rs`'s `NameMatcher`/`WildcardMask` compile the mask to one anchored,
+    case-insensitive regex per F50.6 (`*.*` -> everything; a bare word with no `*`/`?` ->
+    substring match; everything else `regex::escape`d), reusing `search::Matcher` unchanged for
+    F50.7's regex mode. Deliberately a separate, richer dialect from the sibling F49 feature's
+    own hand-written `src/mask.rs` (T248) - not unified, per the design's own numbering note.
+    Review round 1: APPROVE, with 2 MINORs (a test named for the bare-word substring rule that
+    actually used a `*`-containing mask and so never exercised it; an anchoring test whose
+    negative case failed for an unrelated reason, not because of the anchor) - both fixed and
+    re-verified. Tester independently wrote a separate acceptance test file against the public
+    API, confirming the anchor is genuinely load-bearing (anchored vs. unanchored A/B test) and
+    that invalid-regex errors never leak the underlying `regex` crate's own message. Reviewer:
+    APPROVE. Tester: PASS.
 - [ ] T253 (F50): `findfiles/content.rs`, the content matcher (F50.9-F50.11; Q296-Q298).
   - `ContentNeedle`, `parse_hex`, `ContentMatcher`, `ContentError`, as 5.27 describes.
   - Unit tests over in-memory readers (`std::io::Cursor`, plus a reader that returns 1-7 bytes

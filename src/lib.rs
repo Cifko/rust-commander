@@ -16,6 +16,7 @@ pub mod command;
 pub mod compare;
 pub mod crash_log;
 pub mod dnd;
+pub mod findfiles;
 pub mod format;
 pub mod fs;
 pub mod icons;
