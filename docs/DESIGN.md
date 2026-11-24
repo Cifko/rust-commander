@@ -23924,7 +23924,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     just trusted from T257/T258's own review history); text contrast is readable in both
     themes. 2 MINOR, paint-only findings filed as follow-up tasks (T261, T262) rather than
     fixed here, per this task's own "no code changes unless the review asks for them" rule.
-- [ ] T261 (F50): Paint the Find Files results list's area with `palette.list_background`
+- [x] T261 (F50): Paint the Find Files results list's area with `palette.list_background`
   (as the main panels' table area and F37.15's compare panes already do), so the cursor row's
   `cursor_background` fill reads at the same contrast the main panels get. Found by T259: the
   list currently paints straight onto the window background, giving only 1.04:1 contrast in
@@ -23937,7 +23937,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     and T262's text-width change). Reviewer: APPROVE. Ux-reviewer: APPROVE, confirmed the Light
     cursor row now reads at 1.14:1 (matching the panels) and nothing else regressed in either
     theme across every T259 state/size. Tester: PASS.
-- [ ] T262 (F50): Inset the Find Files result row's text 4px on the right as well as the left
+- [x] T262 (F50): Inset the Find Files result row's text 4px on the right as well as the left
   (`text_rect`'s width = row width minus `2 * RESULTS_ROW_LEFT_INSET`, matching the existing
   left-inset constant), so a shortened row's `…` no longer almost touches the list's own focus
   ring. Found by T259: currently the text has 4px clearance on the left but only ~0.6px from
