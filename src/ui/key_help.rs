@@ -119,6 +119,8 @@ pub enum HelpContext {
     Viewer,
     /// `ui/keys.rs::map_compare_key`.
     Compare,
+    /// `ui/keys.rs::map_find_key` (`Modifiers::NONE` only, F50.4).
+    FindFiles,
     /// `ui/keys.rs::map_key_help_key`.
     KeyHelp,
 }
@@ -816,6 +818,37 @@ pub const KEY_HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "Find Files window (Alt+F7)",
+        context: HelpContext::FindFiles,
+        rows: &[
+            HelpRow {
+                keys: "Enter",
+                action: "Start the search (in a field) / go to the file (in the results list)",
+                chords: Keys(&[(Key::Enter, NoMods)]),
+            },
+            HelpRow {
+                keys: "Up / Down",
+                action: "Move in the results list",
+                chords: Keys(&[(Key::ArrowUp, NoMods), (Key::ArrowDown, NoMods)]),
+            },
+            HelpRow {
+                keys: "PageUp / PageDown",
+                action: "Move one page in the results list",
+                chords: Keys(&[(Key::PageUp, NoMods), (Key::PageDown, NoMods)]),
+            },
+            HelpRow {
+                keys: "Home / End",
+                action: "First / last result",
+                chords: Keys(&[(Key::Home, NoMods), (Key::End, NoMods)]),
+            },
+            HelpRow {
+                keys: "Esc",
+                action: "Close (stops a running search)",
+                chords: Keys(&[(Key::Escape, NoMods)]),
+            },
+        ],
+    },
+    HelpSection {
         title: "This window",
         context: HelpContext::KeyHelp,
         rows: &[
@@ -906,6 +939,7 @@ mod tests {
             HelpContext::Queue => keys::map_queue_key(key, mods).is_some(),
             HelpContext::Viewer => keys::map_viewer_key(key, mods).is_some(),
             HelpContext::Compare => keys::map_compare_key(key, mods).is_some(),
+            HelpContext::FindFiles => keys::map_find_key(key, mods).is_some(),
             HelpContext::KeyHelp => keys::map_key_help_key(key, mods).is_some(),
             HelpContext::Everywhere => {
                 unreachable!("{:?} has no mapper - check has_mapper first", context)
@@ -991,7 +1025,9 @@ mod tests {
             // (b): every (key, mods) the mapper maps to `Some`, across the
             // keys and modifier sets F44.8 tries, is listed here or in
             // `Everywhere`.
-            let modifier_sets: Vec<Modifiers> = if section.context == HelpContext::QuickSearch {
+            let modifier_sets: Vec<Modifiers> = if section.context == HelpContext::QuickSearch
+                || section.context == HelpContext::FindFiles
+            {
                 vec![Modifiers::NONE]
             } else {
                 all_modifier_sets().to_vec()
@@ -1057,6 +1093,7 @@ mod tests {
                 "Queue window",
                 "Viewer (F3)",
                 "Compare (Shift+F2)",
+                "Find Files window (Alt+F7)",
                 "This window",
             ]
         );

@@ -8,6 +8,11 @@
 //! is wired to `Dialog::MkDir` (T11, F2), `Command::Copy`/`Command::Move` are
 //! both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2), and
 //! `Command::Delete` is wired to `Dialog::ConfirmDelete` (T20, F5.1-F5.5).
+//!
+//! T258/F50.4 is the one deliberate exception: `AppState::find_move_cursor`
+//! takes `ui::keys::FindAction`, per DESIGN.md 5.27's own interface sketch -
+//! a plain data enum with no `egui::Context`/window of its own, so this is
+//! still unit-tested the same way, with no real window ever created.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
@@ -77,6 +82,7 @@ use crate::settings::{
 };
 use crate::shellmenu::{menu_items, ContextTarget, MenuOutcome, MenuRequest, ShellMenuError};
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
+use crate::ui::keys::FindAction;
 use crate::viewer::embed::{
     is_embeddable_name, EmbedSession, ExternalAppHost, HostError, HostWindow, LaunchedApp,
     NoAppHost,
@@ -8493,6 +8499,7 @@ session only."
             status: FindStatus::Idle,
             job: None,
             focus_mask: true,
+            list_page_rows: 1,
         });
     }
 
@@ -8557,6 +8564,52 @@ session only."
         if let FindStatus::Running { stopping, .. } = &mut find.status {
             *stopping = true;
         }
+    }
+
+    /// F50.4: moves the results list's cursor, per `action`
+    /// (`ui/keys.rs::FindAction`) - `ui/find_view.rs::show_window` calls
+    /// this only while the list itself has focus, with `page_rows` taken
+    /// from the list's own visible row count (`FindWindow::list_page_rows`,
+    /// measured earlier the very same frame, once the list has actually
+    /// been laid out once - unlike `AppState::page_rows`'s own one-frame
+    /// lag for the main panels, `show_window` can afford to apply this
+    /// move only after that frame's own `show_content` call, so there is
+    /// no lag here). With no cursor yet, every action
+    /// puts it on row 0 (F50.4: "With no cursor yet, any of these keys puts
+    /// it on row 0"); otherwise Up/Down move one row, PageUp/PageDown move
+    /// `page_rows` (at least one row, even if `page_rows` is 0 on an
+    /// unmeasured first frame), and Home/End jump to the first/last row -
+    /// every move clamped to the results list's own bounds, with no
+    /// wrap-around (`PanelState::move_cursor`'s own F1.8 shape). Also sets
+    /// `scroll_to_cursor` so the list scrolls to keep it visible
+    /// (`ui/find_view.rs`'s own doc comment on that field). A no-op on an
+    /// empty list (clears `cursor` back to `None`, since there is nothing to
+    /// put a cursor on). `Enter`/`Close` never reach here - `show_window`
+    /// handles those itself - so they are a no-op if they ever did.
+    pub fn find_move_cursor(&mut self, action: FindAction, page_rows: usize) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        if find.results.is_empty() {
+            find.cursor = None;
+            return;
+        }
+        let max = find.results.len() - 1;
+        let page = page_rows.max(1);
+        let new_cursor = match find.cursor {
+            None => 0,
+            Some(cursor) => match action {
+                FindAction::Up => cursor.saturating_sub(1),
+                FindAction::Down => (cursor + 1).min(max),
+                FindAction::PageUp => cursor.saturating_sub(page),
+                FindAction::PageDown => cursor.saturating_add(page).min(max),
+                FindAction::Home => 0,
+                FindAction::End => max,
+                FindAction::Enter | FindAction::Close => return,
+            },
+        };
+        find.cursor = Some(new_cursor);
+        find.scroll_to_cursor = true;
     }
 
     /// Drains the running job, if any, and applies its messages in order

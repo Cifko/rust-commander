@@ -811,6 +811,56 @@ pub fn map_compare_key(key: Key, mods: Modifiers) -> Option<CompareAction> {
     }
 }
 
+/// What a plain (`Modifiers::NONE`) key press means in the Find Files
+/// window (F50.4), per DESIGN.md 5.27's `ui/keys.rs` interface sketch:
+/// `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` are the results list's own
+/// moves (`AppState::find_move_cursor`, only applied while the list itself
+/// has focus - `ui/find_view.rs::show_window` decides that, not this
+/// function); `Enter` means Start or Go to depending on what has focus in
+/// the window (also `show_window`'s own call); `Close` is Esc, read
+/// regardless of focus (F50.4: "Esc closes the window from anywhere in
+/// it").
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindAction {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Enter,
+    Close,
+}
+
+/// Maps one key press to a [`FindAction`] for the Find Files window (F50.4),
+/// read from that window's own input exactly as [`map_viewer_key`]/
+/// [`map_compare_key`] are (DESIGN.md 5.27: "Keys ... read from this
+/// viewport's own input, before widgets are built"). Plain (`Modifiers::
+/// NONE`) only, per 5.27's own `map_find_key` rule - every modified
+/// combination gives `None`.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+pub fn map_find_key(key: Key, mods: Modifiers) -> Option<FindAction> {
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::ArrowUp => Some(FindAction::Up),
+        Key::ArrowDown => Some(FindAction::Down),
+        Key::PageUp => Some(FindAction::PageUp),
+        Key::PageDown => Some(FindAction::PageDown),
+        Key::Home => Some(FindAction::Home),
+        Key::End => Some(FindAction::End),
+        Key::Enter => Some(FindAction::Enter),
+        Key::Escape => Some(FindAction::Close),
+        _ => None,
+    }
+}
+
 /// Maps one key press to a [`Command`] while a quick search (F8) is open, per
 /// DESIGN.md section 5.1's signature comment: Alt is ignored (F8.2's "this
 /// applies with or without Alt held" - typing can keep Alt held down the
@@ -2156,6 +2206,47 @@ mod tests {
             assert_eq!(map_key_help_key(key, Modifiers::SHIFT), None);
             assert_eq!(map_key_help_key(key, Modifiers::CTRL), None);
             assert_eq!(map_key_help_key(key, Modifiers::ALT), None);
+        }
+    }
+
+    /// F50.4/T258: the full `map_find_key` table - plain Up/Down/PageUp/
+    /// PageDown/Home/End/Enter/Esc.
+    #[test]
+    fn map_find_key_table() {
+        let none = Modifiers::NONE;
+        assert_eq!(map_find_key(Key::ArrowUp, none), Some(FindAction::Up));
+        assert_eq!(map_find_key(Key::ArrowDown, none), Some(FindAction::Down));
+        assert_eq!(map_find_key(Key::PageUp, none), Some(FindAction::PageUp));
+        assert_eq!(
+            map_find_key(Key::PageDown, none),
+            Some(FindAction::PageDown)
+        );
+        assert_eq!(map_find_key(Key::Home, none), Some(FindAction::Home));
+        assert_eq!(map_find_key(Key::End, none), Some(FindAction::End));
+        assert_eq!(map_find_key(Key::Enter, none), Some(FindAction::Enter));
+        assert_eq!(map_find_key(Key::Escape, none), Some(FindAction::Close));
+    }
+
+    /// F50.4: "plain keys only" - every one of `map_find_key`'s keys gives
+    /// `None` once Shift, Ctrl or Alt is held, and an unrelated plain key
+    /// (Tab, F1) also gives `None`.
+    #[test]
+    fn map_find_key_gives_none_for_modified_or_unrelated_keys() {
+        assert_eq!(map_find_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_find_key(Key::F1, Modifiers::NONE), None);
+        for key in [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Home,
+            Key::End,
+            Key::Enter,
+            Key::Escape,
+        ] {
+            assert_eq!(map_find_key(key, Modifiers::SHIFT), None);
+            assert_eq!(map_find_key(key, Modifiers::CTRL), None);
+            assert_eq!(map_find_key(key, Modifiers::ALT), None);
         }
     }
 

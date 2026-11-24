@@ -318,6 +318,17 @@ pub struct FindWindow {
     pub job: Option<worker::FindJob>,
     /// The first frame: focus and select-all the mask field (F50.3).
     pub focus_mask: bool,
+    /// T258: the results list's own page size (`find_move_cursor`'s
+    /// `page_rows` for `FindAction::PageUp`/`PageDown`), measured by
+    /// `ui/find_view.rs::show_content` from the list's actual visible
+    /// height every frame it is rendered (`ui/panel_view.rs::
+    /// compute_page_rows`) - `ui/find_view.rs::show_window` applies a
+    /// pending move only *after* that same frame's `show_content` call, so
+    /// (unlike `AppState::page_rows`'s own one-frame lag for the main
+    /// panels) this value is never stale by the time `find_move_cursor`
+    /// reads it. Starts at 1 (`compute_page_rows`'s own degenerate-input
+    /// fallback) before the window has ever been laid out.
+    pub list_page_rows: usize,
 }
 
 #[cfg(test)]

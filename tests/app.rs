@@ -30,6 +30,11 @@ use commander::archive::{
 use commander::command::Command;
 use commander::dnd::{DragError, DragOut};
 use commander::findfiles::{FindEnd, FindStatus, FoundItem};
+// T258 (F50.4): `AppState::find_move_cursor` itself takes `FindAction` (per
+// DESIGN.md 5.27's own interface sketch) - a plain data enum, not a
+// `ui::keys::map_*` *mapping call* (the thing this file's own doc comment
+// above says to avoid), so importing just the enum here is consistent with
+// every other `Command`-direct test in this file.
 use commander::format::format_status;
 use commander::fs::{EntryKind, SortColumn, SortDirection, SortOrder};
 use commander::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobRun};
@@ -47,6 +52,7 @@ use commander::settings::{
 };
 use commander::shellmenu::{ContextTarget, MenuOutcome, MenuRequest, ShellMenuError};
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel, WARM_PAPER};
+use commander::ui::keys::FindAction;
 use commander::ui::CommanderApp;
 use commander::viewer::ViewMode;
 
@@ -22984,4 +22990,109 @@ fn find_go_to_on_a_folder_deleted_since_shows_f1_11s_error() {
         }
         other => panic!("expected Dialog::Error, got {other:?}"),
     }
+}
+
+/// `found_items` for `find_move_cursor`'s own tests below - names only
+/// matter for `FoundItem::name`/`shown`; the folder is never navigated to
+/// (`find_move_cursor` itself never touches the panels, unlike `find_go_to`
+/// above).
+fn found_items(names: &[&str]) -> Vec<FoundItem> {
+    names
+        .iter()
+        .map(|name| FoundItem {
+            folder: PathBuf::from(r"C:\t"),
+            name: name.to_string(),
+            is_dir: false,
+            shown: name.to_string(),
+        })
+        .collect()
+}
+
+/// T258 (F50.4): "With no cursor yet, any of these keys puts it on row 0" -
+/// true for every one of the list's six moves, not just `Down` (which `ui/
+/// find_view.rs`'s own `down_with_no_cursor_yet_goes_to_row_0` already
+/// covers at the UI level).
+#[test]
+fn find_move_cursor_with_no_cursor_yet_always_lands_on_row_0() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    for action in [
+        FindAction::Up,
+        FindAction::Down,
+        FindAction::PageUp,
+        FindAction::PageDown,
+        FindAction::Home,
+        FindAction::End,
+    ] {
+        open_find_with_results(&mut state, found_items(&["a.txt", "b.txt", "c.txt"]));
+        assert!(state.find.as_ref().unwrap().cursor.is_none(), "sanity");
+
+        state.find_move_cursor(action, 1);
+
+        assert_eq!(
+            state.find.as_ref().unwrap().cursor,
+            Some(0),
+            "{action:?} with no cursor yet should land on row 0"
+        );
+        state.close_find();
+    }
+}
+
+/// T258 (F50.4): with an existing cursor, Up/Down move one row (clamped at
+/// both ends, no wrap-around), PageUp/PageDown move `page_rows` (also
+/// clamped), and Home/End jump straight to the first/last row - all on one
+/// 10-row list, `page_rows = 3`.
+#[test]
+fn find_move_cursor_moves_with_an_existing_cursor() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let names: Vec<String> = (0..10).map(|i| format!("f{i}.txt")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    let move_from = |state: &mut AppState, start: usize, action: FindAction| -> Option<usize> {
+        open_find_with_results(state, found_items(&name_refs));
+        state.find.as_mut().unwrap().cursor = Some(start);
+        state.find_move_cursor(action, 3);
+        let cursor = state.find.as_ref().unwrap().cursor;
+        state.close_find();
+        cursor
+    };
+
+    assert_eq!(move_from(&mut state, 4, FindAction::Up), Some(3));
+    assert_eq!(
+        move_from(&mut state, 0, FindAction::Up),
+        Some(0),
+        "Up at row 0 stays there (no wrap-around)"
+    );
+    assert_eq!(move_from(&mut state, 4, FindAction::Down), Some(5));
+    assert_eq!(
+        move_from(&mut state, 9, FindAction::Down),
+        Some(9),
+        "Down at the last row stays there (no wrap-around)"
+    );
+    assert_eq!(move_from(&mut state, 5, FindAction::PageUp), Some(2));
+    assert_eq!(
+        move_from(&mut state, 1, FindAction::PageUp),
+        Some(0),
+        "PageUp clamps to row 0, not a negative row"
+    );
+    assert_eq!(move_from(&mut state, 5, FindAction::PageDown), Some(8));
+    assert_eq!(
+        move_from(&mut state, 8, FindAction::PageDown),
+        Some(9),
+        "PageDown clamps to the last row"
+    );
+    assert_eq!(move_from(&mut state, 5, FindAction::Home), Some(0));
+    assert_eq!(move_from(&mut state, 5, FindAction::End), Some(9));
+}
+
+/// T258 (F50.4): every move is a no-op on an empty results list, other
+/// than clearing a stale cursor back to `None` (there is nothing to put
+/// one on).
+#[test]
+fn find_move_cursor_on_an_empty_list_clears_the_cursor() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    open_find_with_results(&mut state, Vec::new());
+
+    state.find_move_cursor(FindAction::Down, 1);
+
+    assert_eq!(state.find.as_ref().unwrap().cursor, None);
 }

@@ -1,8 +1,8 @@
 //! Renders the Find Files window (F50, Alt+F7): the form (F50.3), its
-//! inline validation error (F50.5), the Start/Stop/Close buttons and the
-//! status line(s) (F50.15). The results area is a read-only placeholder in
-//! this module - T258 gives it its own focusable widget, keyboard/mouse
-//! interaction, scroll-to-cursor and Go to (F50.4/F50.14/F50.16).
+//! inline validation error (F50.5), the Start/Stop/Close buttons, the
+//! status line(s) (F50.15) and the results list, including its own
+//! keyboard/mouse interaction, scroll-to-cursor and Go to
+//! (F50.4/F50.14/F50.16, T258).
 //!
 //! [`show_window`] follows `ui/key_help_view.rs::show_window`'s shape
 //! (DESIGN.md section 5.27, `ui/find_view.rs::show_window`): an egui
@@ -26,23 +26,23 @@
 //!
 //! Enter follows F50.4: with one of the form's own text fields focused, or
 //! nothing focused at all, Enter means Start (a no-op while a search is
-//! already running - `AppState::find_start` itself guards that). With
-//! anything else focused (a checkbox, a radio, or the Start/Stop/Close
-//! button itself), the Enter key event is left untouched in this viewport's
-//! own input: egui's own `ui.interact` already turns a focused, click-
-//! sensing widget's Enter/Space press into a "fake primary click" (see
-//! `egui::Context::interact`), so a focused button "presses" on Enter with
-//! no code of this module's own needed to reproduce it (F50.4: "on a
-//! focused button: presses that button (F32)").
+//! already running - `AppState::find_start` itself guards that); with the
+//! results list focused, Enter instead means Go to (F50.16) on the result
+//! under its cursor, if any. With anything else focused (a checkbox, a
+//! radio, or the Start/Stop/Close button itself), the Enter key event is
+//! left untouched in this viewport's own input: egui's own `ui.interact`
+//! already turns a focused, click-sensing widget's Enter/Space press into a
+//! "fake primary click" (see `egui::Context::interact`), so a focused
+//! button "presses" on Enter with no code of this module's own needed to
+//! reproduce it (F50.4: "on a focused button: presses that button (F32)").
 //!
-//! `ui/keys.rs::map_find_key`/`FindAction` - the results list's own
-//! Up/Down/PageUp/PageDown/Home/End/Enter/Close keys - are T258's job per
-//! DESIGN.md's own task split (T257 is "without the results list's own
-//! interaction yet"); this module's Esc/Enter handling is therefore local
-//! and ad hoc for now, the same way `settings_view`'s `SettingsKeyAction`/
-//! `queue_view`'s `QueueKeyAction` are each scoped to their own window -
-//! T258 is expected to fold Esc here into `FindAction::Close` once
-//! `map_find_key` exists.
+//! `ui/keys.rs::map_find_key`/`FindAction` (T258) map the results list's
+//! own Up/Down/PageUp/PageDown/Home/End/Enter/Esc keys: the five movement
+//! keys only act while the results list itself has focus, routed through
+//! `AppState::find_move_cursor`; Esc (`FindAction::Close`) always closes
+//! the window, regardless of focus; Enter's meaning depends on what has
+//! focus - this module's own job, not `map_find_key`'s, since the mapper
+//! has no notion of which widget currently has it.
 
 use eframe::egui;
 
@@ -50,9 +50,9 @@ use crate::app::AppState;
 use crate::findfiles::{self, FindWindow};
 use crate::format::elide_path_front;
 use crate::ui::dialogs::store_select_all;
-use crate::ui::keys::consume_key_help_key;
+use crate::ui::keys::{consume_key_help_key, map_find_key, FindAction};
 use crate::ui::palette::{set_text_field_selection, Palette, ThemeSync};
-use crate::ui::panel_view::measure_text;
+use crate::ui::panel_view::{compute_page_rows, measure_text};
 
 /// F50.3's hint bar (criterion 9's exact text) - `go to file` names F50.16's
 /// behaviour even though T257 doesn't wire it up yet (T258 does); the text
@@ -68,6 +68,10 @@ enum FindViewAction {
     StartClicked,
     StopClicked,
     CloseClicked,
+    /// A double-click on this result row (F50.16) - `show_window` applies
+    /// it after this frame's borrow of `find` returns, the same way it
+    /// already defers `StartClicked`/`StopClicked`.
+    GoTo(usize),
 }
 
 /// The mask field's fixed `egui::Id` (F50.3's first control) - there is at
@@ -88,6 +92,47 @@ fn root_field_id() -> egui::Id {
 fn needle_field_id() -> egui::Id {
     egui::Id::new("find_files_window").with("needle_field")
 }
+
+/// The results list's own fixed `egui::Id` (F50.3's eighth/last control) -
+/// the one [`egui::Ui::interact`] widget covering the whole list (5.27
+/// "Results list": "One focusable widget over the list's rect"). Also what
+/// [`show_window`]'s own key/focus handling checks focus against, the same
+/// way it already does for the three text fields above.
+fn results_list_id() -> egui::Id {
+    egui::Id::new("find_files_window").with("results_list")
+}
+
+/// Review fix (MINOR, ux-reviewer): a one-shot retry flag, persisted in
+/// `egui`'s own temporary memory (not on [`crate::findfiles::FindWindow`]
+/// itself - this is pure `show_content`-local plumbing), for the one-frame
+/// lag described on [`show_content`]'s own `scroll_to_rect` call below.
+fn results_scroll_retry_id() -> egui::Id {
+    egui::Id::new("find_files_window").with("results_scroll_retry")
+}
+
+/// The results list's own `egui::ScrollArea` id salt - fixed, since this
+/// module's doc comment already explains why one `Id` per field is enough
+/// (there is at most one Find Files window). Passed to `egui::ScrollArea::
+/// id_salt`, the only place that reads it (review fix, MAJOR: an earlier
+/// revision also re-derived an `egui::Id` from this same salt, via
+/// `ui.id().with(RESULTS_SCROLL_ID_SALT)`, to `egui::scroll_area::
+/// State::load` the scroll offset for the off-screen-cursor fallback below.
+/// That never worked, though: `ScrollArea::id_salt` itself wraps the salt in
+/// `egui::containers::scroll_area::IdSalt::new` before hashing it in, so
+/// that plain `ui.id().with(..)` never matched the real, persisted id;
+/// `State::load` therefore always returned `None`, silently making every
+/// fallback computation behave as if the list were still scrolled to the
+/// very top. [`show_content`]'s own `show_rows` closure no longer needs any
+/// persisted scroll state at all - see its own comments).
+const RESULTS_SCROLL_ID_SALT: &str = "find_results_scroll";
+
+/// The results list's own left inset for a row's text, inside its full
+/// row-height band (review fix, MINOR/ux-reviewer: "~4px left inset",
+/// consistent with the main panels' own cursor row) - `ui/panel_view.rs`
+/// has no separate *horizontal* inset constant of its own to reuse here
+/// (its `ROW_PADDING` is the row's own *vertical* padding), so this reuses
+/// that same 4.0 magnitude rather than inventing an unrelated number.
+const RESULTS_ROW_LEFT_INSET: f32 = 4.0;
 
 /// DESIGN.md section 5.27 "`ui/find_view.rs::show_window`": shows the Find
 /// Files window as an egui immediate viewport, following
@@ -140,10 +185,53 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
             || focused == Some(mask_field_id())
             || focused == Some(root_field_id())
             || focused == Some(needle_field_id());
+        // T258/F50.4: "Go to when the list widget has focus and `cursor` is
+        // `Some`" - checked against the *previous* frame's focus, same
+        // reasoning as `enter_targets_a_field_or_nothing` above.
+        let list_focused = focused == Some(results_list_id());
 
-        let (esc, enter) = child_ctx.input_mut(|input| {
+        // T258: egui's own spatial arrow-key focus navigation (`Memory::
+        // find_widget_in_direction`, used for gamepad/keyboard-only
+        // accessibility) would otherwise *also* react to a plain Up/Down
+        // press while the list has focus - moving keyboard focus itself to
+        // whatever focusable control sits above/below the list (one of the
+        // form's own checkboxes/radios/buttons) - *in addition to*
+        // `find_move_cursor`'s own, correct row move below, since that
+        // mechanism reads the pass's raw input directly and is entirely
+        // unaffected by this module's own `events.retain` a few lines
+        // down. A `vertical_arrows` focus-lock (`EventFilter`, only once
+        // the list has actually held focus for a full pass - "You must
+        // first give focus to the widget before calling this",
+        // `Memory::set_focus_lock_filter`'s own doc comment) tells egui
+        // that plain Up/Down "act on the widget" instead, so focus itself
+        // never silently moves off the list. PageUp/PageDown/Home/End are
+        // not part of `EventFilter` at all (only Tab and the four arrows
+        // are), so they were never at risk here.
+        child_ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                results_list_id(),
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+
+        // T258: `map_find_key`/`FindAction` (5.27's own "Keys" rules) - Esc
+        // always means `Close`, regardless of focus; Enter means Start
+        // while a field (or nothing) has focus, or Go to while the list
+        // has it (a focused button's own Enter is deliberately left
+        // unconsumed, falling through to egui - see this module's own doc
+        // comment); every other `FindAction` (the list's five moves) is
+        // consumed only while the list has focus, and left for egui/the
+        // panels otherwise. All of this reads from this viewport's own
+        // input *before* this frame's widgets are built, per 5.27's "Keys"
+        // rule.
+        let (esc, start_enter, go_to_requested, move_action) = child_ctx.input_mut(|input| {
             let mut esc = false;
-            let mut enter = false;
+            let mut start_enter = false;
+            let mut go_to_requested = false;
+            let mut move_action = None;
             input.events.retain(|event| {
                 let egui::Event::Key {
                     key,
@@ -154,18 +242,31 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
                 else {
                     return true;
                 };
-                if *key == egui::Key::Escape && !modifiers.any() {
-                    esc = true;
-                    return false;
+                let Some(action) = map_find_key(*key, *modifiers) else {
+                    return true;
+                };
+                match action {
+                    FindAction::Close => {
+                        esc = true;
+                        false
+                    }
+                    FindAction::Enter if enter_targets_a_field_or_nothing => {
+                        start_enter = true;
+                        false
+                    }
+                    FindAction::Enter if list_focused => {
+                        go_to_requested = true;
+                        false
+                    }
+                    FindAction::Enter => true,
+                    _ if list_focused => {
+                        move_action = Some(action);
+                        false
+                    }
+                    _ => true,
                 }
-                if *key == egui::Key::Enter && !modifiers.any() && enter_targets_a_field_or_nothing
-                {
-                    enter = true;
-                    return false;
-                }
-                true
             });
-            (esc, enter)
+            (esc, start_enter, go_to_requested, move_action)
         });
 
         // See `settings_view::show_window`'s doc comment for exactly why
@@ -198,14 +299,35 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
         match action {
             FindViewAction::StartClicked => state.find_start(),
             FindViewAction::StopClicked => state.find_stop(),
+            // F50.16: a double-click on a result (`show_content`'s own row
+            // hit-testing) goes through the same `find_go_to` the Enter
+            // handling below does.
+            FindViewAction::GoTo(index) => state.find_go_to(index),
             FindViewAction::CloseClicked | FindViewAction::None => {}
         }
         // F50.4: "Ignored while a search runs" - `find_start` itself is
         // already a no-op then (`AppState::find_start`'s own guard), so this
         // reads as belt-and-suspenders rather than a second, independent
         // check of `running`.
-        if enter && !running {
+        if start_enter && !running {
             state.find_start();
+        }
+        // T258/F50.4: Enter with the list focused and a result under its
+        // cursor - the mirror image of a double-click, above.
+        if go_to_requested {
+            if let Some(cursor) = state.find.as_ref().and_then(|find| find.cursor) {
+                state.find_go_to(cursor);
+            }
+        }
+        // T258/F50.4: the list's own Up/Down/PageUp/PageDown/Home/End,
+        // consumed above only while it has focus - `page_rows` is read
+        // *after* `draw_content` (just above) has already measured this
+        // very frame's own visible row count into `FindWindow::
+        // list_page_rows`, so the key that moved the cursor and the
+        // `page_rows` it moves by always agree.
+        if let Some(move_action) = move_action {
+            let page_rows = state.find.as_ref().map_or(1, |find| find.list_page_rows);
+            state.find_move_cursor(move_action, page_rows);
         }
 
         // F50.17: Esc, the native close button or `Close` close only this
@@ -233,13 +355,14 @@ fn show_hint_bar(ui: &mut egui::Ui, palette: &Palette) {
     });
 }
 
-/// The Find Files window's whole content (F50.3-F50.5, F50.15): the form
-/// grid, the subfolders/archives checkboxes, the `Containing:` group, the
-/// inline error line, the Start/Stop + Close buttons, the status line(s)
-/// and the (read-only, for now - T258) results area. Mutates `find`
-/// in place (the form fields, and `focus_mask` once consumed) and reports
-/// a button click back to [`show_window`], which applies it after this
-/// function (and its borrow of `find`) returns.
+/// The Find Files window's whole content (F50.3-F50.5, F50.14, F50.15): the
+/// form grid, the subfolders/archives checkboxes, the `Containing:` group,
+/// the inline error line, the Start/Stop + Close buttons, the status
+/// line(s) and the results list. Mutates `find` in place (the form fields,
+/// `focus_mask` once consumed, the results list's `cursor`/
+/// `scroll_to_cursor`/`list_page_rows`) and reports a button click or a
+/// double-click on a result back to [`show_window`], which applies it
+/// after this function (and its borrow of `find`) returns.
 fn show_content(
     ui: &mut egui::Ui,
     find: &mut FindWindow,
@@ -469,20 +592,297 @@ fn show_content(
         }
     });
 
-    // F50.3 criterion 8: the results list, filling the rest of the window.
-    // Read-only for now (T258 gives it its own focusable widget, cursor,
-    // scroll-to-cursor and Go to) - a plain, non-interactive scroll area is
-    // enough to show something sensible without crashing once results
-    // exist.
+    // F50.3 criterion 8 / F50.4/F50.14 "Results list" (T258): one focusable
+    // widget over the whole list's rect (`Sense::click()` adds `FOCUSABLE`
+    // - wanted here, unlike the main panels' own rows; see `ui/panel_
+    // view.rs`'s own `Sense::CLICK` comment, next to its empty-area
+    // interact call, for why it is the other way there), virtualised with
+    // `ScrollArea::show_rows` so a 100,000-row list only ever lays out the
+    // rows actually in view.
     ui.separator();
-    egui::ScrollArea::vertical()
-        .id_salt("find_results_scroll")
+    let list_rect = ui.available_rect_before_wrap();
+    let list_response = ui.interact(list_rect, results_list_id(), egui::Sense::click());
+    let row_height = line_height;
+    let row_spacing = ui.spacing().item_spacing.y;
+    let row_height_with_spacing = row_height + row_spacing;
+    // T258: this frame's own visible row count, for a pending
+    // PageUp/PageDown this same frame (`show_window` applies it only
+    // *after* this `show_content` call returns - `FindWindow::
+    // list_page_rows`'s own doc comment has why that keeps it from ever
+    // being stale, unlike `AppState::page_rows`'s own one-frame lag for
+    // the main panels).
+    find.list_page_rows = compute_page_rows(list_rect.height(), row_height, row_spacing);
+
+    // F50.4: "scrolls to keep the cursor visible" - read and cleared here,
+    // *before* `show_rows` runs, so the closure below only ever sees its
+    // own local copy (`FindWindow::scroll_to_cursor`'s own doc comment:
+    // "cleared after").
+    //
+    // Review fix (MINOR, ux-reviewer): also honours a pending retry left
+    // over from a *previous* frame (`results_scroll_retry_id`, read and
+    // cleared right below; re-armed further down for as long as the
+    // cursor row still isn't fully visible). `ui.scroll_to_rect`'s own
+    // animation doesn't move `egui::ScrollArea::show_rows`'s offset to its
+    // final value in one pass (it eases in/out over `style::
+    // ScrollAnimation`'s own 0.1-0.3s), and that offset is itself what
+    // decides which rows this same `show_rows` pass actually lays out -
+    // which in turn is what grows `show_rows`'s own virtual content height
+    // past its initial, smaller `row_height`-based estimate far enough to
+    // *stop* clamping the scroll short. So a single, one-shot request can
+    // get permanently clamped a `row_spacing` or so short of where it
+    // should land, mid-animation, before the content height has caught up
+    // to the rows it's now revealing - for the very last row, that's
+    // exactly the "last row's band/text clipped by a couple of px at the
+    // bottom after End" bug (scrolling further with the mouse wheel shows
+    // it fully, because by then the content height has caught up).
+    // Re-checking every frame below, and re-requesting for as long as the
+    // cursor row isn't fully inside the list's own clip rect yet, rides
+    // out that lag; it is a harmless no-op once the row is already fully
+    // visible (`scroll_to_rect`'s own delta comes out `0.0`), and the
+    // generous-but-bounded retry cap (`MAX_SCROLL_SETTLE_RETRIES`) means a
+    // one-row list can never spin forever even if some future egui change
+    // makes it never fully settle.
+    let stored_retries = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<u8>(results_scroll_retry_id()))
+        .unwrap_or(0);
+    let fresh_scroll_request = find.scroll_to_cursor;
+    let want_scroll_to_cursor = fresh_scroll_request || stored_retries > 0;
+    find.scroll_to_cursor = false;
+
+    let mut clicked_row = None;
+    let mut double_clicked_row = None;
+    let scroll_output = egui::ScrollArea::vertical()
+        .id_salt(RESULTS_SCROLL_ID_SALT)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for item in &find.results {
-                ui.add(egui::Label::new(&item.shown).truncate());
+        .show_rows(ui, row_height, find.results.len(), |ui, row_range| {
+            // Review fix (MAJOR, both reviewers, independently confirmed):
+            // this closure's own `ui` (the `show_rows` "viewport" `Ui`, a
+            // slice of the full, virtual list) already sits with
+            // `ui.max_rect().top()` at exactly `row_range.start`'s own top
+            // - `egui::ScrollArea::show_rows`'s own implementation
+            // positions it there (`y_min = outer_ui.max_rect().top() +
+            // min_row as f32 * row_height_with_spacing`). Anchoring the
+            // off-screen scroll target to *that*, captured before the
+            // row-painting loop below consumes `row_range`, needs no
+            // persisted scroll state at all - unlike an earlier revision,
+            // which instead re-derived an `egui::Id` from `RESULTS_SCROLL_
+            // ID_SALT` (`ui.id().with(RESULTS_SCROLL_ID_SALT)`) to `egui::
+            // scroll_area::State::load` the scroll offset. That never
+            // worked: `ScrollArea::id_salt` wraps the salt in `egui::
+            // containers::scroll_area::IdSalt::new` before hashing it into
+            // the area's real id, so the plain hash used here never
+            // matched it - `State::load` always returned `None`, silently
+            // making the fallback behave as if the list were still
+            // scrolled to the very top (the one existing test this slipped
+            // past: End-from-the-top, where the offset really is 0).
+            // Anchoring to this closure's own `ui` instead is correct for
+            // *every* row, not just whichever ones this pass happens to
+            // paint, so there is no separate "already painted" fast path
+            // to keep in sync with it either.
+            let start_row = row_range.start;
+            let closure_top = ui.max_rect().top();
+
+            // Review fix (MINOR, ux-reviewer): zeroed so each row below can
+            // allocate its own *full* `row_height_with_spacing` band in one
+            // rect (`row_rect`) instead of a `row_height`-tall `Label` plus
+            // an automatic trailing `item_spacing` gap - the cursor fill
+            // and the hit-test band further down then both cover the whole
+            // pitch, with none of it left as a click-through gap between
+            // rows.
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            for row in row_range {
+                let item = &find.results[row];
+                let is_cursor = find.cursor == Some(row);
+                let row_rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.max_rect().left(), ui.cursor().top()),
+                    egui::vec2(ui.available_width(), row_height_with_spacing),
+                );
+                if is_cursor {
+                    ui.painter()
+                        .rect_filled(row_rect, 0.0, palette.cursor_background);
+                }
+                let text = if is_cursor {
+                    egui::RichText::new(item.shown.as_str()).color(palette.cursor_text)
+                } else {
+                    egui::RichText::new(item.shown.as_str())
+                };
+                // Review fix (MINOR, ux-reviewer): the text sits in an
+                // inset (`RESULTS_ROW_LEFT_INSET`), vertically-centred
+                // sub-rect of the row's own full band, not flush against
+                // its tight bounding box.
+                let text_rect = egui::Rect::from_min_size(
+                    egui::pos2(row_rect.left() + RESULTS_ROW_LEFT_INSET, row_rect.top()),
+                    egui::vec2(
+                        (row_rect.width() - RESULTS_ROW_LEFT_INSET).max(0.0),
+                        row_rect.height(),
+                    ),
+                );
+                // Review fix (MAJOR, both reviewers, independently
+                // confirmed): reserve the row's full band with
+                // `allocate_rect` so the outer layout cursor still advances
+                // by exactly one `row_height_with_spacing` pitch (unchanged
+                // scroll/hit-test math above and below), then paint the
+                // text in a child `Ui` scoped to `text_rect` with an
+                // explicit `Layout::left_to_right(Align::Center)`. The
+                // previous revision instead used `ui.put(text_rect, ...)`,
+                // but `ui.put` always runs its child through `Layout::
+                // centered_and_justified` - that centres the label on
+                // *both* axes, not just vertically as intended, so every
+                // short (non-truncated) path floated horizontally centred
+                // in its row instead of starting at the left inset; only
+                // paths long enough to fill `text_rect`'s width happened to
+                // look left-aligned. A child `Ui` with an explicit
+                // left-aligned layout keeps the vertical centring and the
+                // truncation width (`Label::truncate()` still truncates
+                // against the child's own `max_rect` width) while anchoring
+                // the text to the left inset, matching every other list in
+                // this app.
+                ui.allocate_rect(row_rect, egui::Sense::hover());
+                let mut text_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                // `.selectable(false)`: a plain `Label` senses click-and-
+                // drag too when `Style::interaction.selectable_labels` is
+                // on (egui's own default; `main.rs` turns it off app-wide,
+                // the same reason `ui/panel_view.rs`'s own row cells rely
+                // on it being off) - left at its default here would let
+                // this row steal the click/hover arbitration away from
+                // `list_response`'s own, much bigger `Sense::click()`
+                // rect for any click landing on the row's own (narrow)
+                // text, since a smaller, later-registered widget wins ties
+                // over a larger, earlier one. Forcing it off here keeps
+                // this window's own hit-testing correct regardless of that
+                // global setting.
+                //
+                // Review fix (MAJOR, both reviewers): no explicit
+                // `.on_hover_text(item.shown)` here any more -
+                // `Label::truncate()` already shows the full, untruncated
+                // text as its own hover tooltip whenever the text is
+                // actually elided (`show_tooltip_when_elided`'s own
+                // default), so the old explicit call on top of it painted
+                // two stacked, identical tooltips on a genuinely truncated
+                // row, and a spurious one (repeating text that's already
+                // fully visible) on a short, untruncated row.
+                text_ui.add(egui::Label::new(text).truncate().selectable(false));
+            }
+
+            // Review fix (MINOR, ux-reviewer): a row index straight from
+            // the pointer's own y position and the row pitch
+            // (`row_height_with_spacing`), rather than matching each row's
+            // own (narrower) `Label` rect - a click landing in what used to
+            // be "the gap" (`item_spacing`, confirmed to cover ~17% of the
+            // list's own total height) now lands on the row it visually
+            // looks like it's part of, instead of silently focusing the
+            // list with no cursor move.
+            if let Some(pos) = list_response.interact_pointer_pos() {
+                let relative = (pos.y - closure_top) / row_height_with_spacing;
+                if relative >= 0.0 {
+                    let row = start_row + relative.floor() as usize;
+                    if row < find.results.len() {
+                        clicked_row = Some(row);
+                        if list_response.double_clicked() {
+                            double_clicked_row = Some(row);
+                        }
+                    }
+                }
+            }
+
+            // `ui.scroll_to_rect`'s target is only picked up by whichever
+            // `ScrollArea` is still inside its own `add_contents` (egui's
+            // own `end()`, called right after this closure returns, is
+            // what actually consumes it) - called from *inside* this
+            // closure for exactly that reason, not after `show_rows`
+            // returns below.
+            if want_scroll_to_cursor {
+                if let Some(cursor) = find.cursor {
+                    let top =
+                        closure_top + (cursor as f32 - start_row as f32) * row_height_with_spacing;
+                    // Review fix (MINOR, ux-reviewer): the target's height
+                    // is the *full* row pitch (`row_height_with_spacing`,
+                    // the same band the cursor fill and hit-test above both
+                    // use), not just the text's own `row_height` - rows
+                    // are painted centred within that taller band (see the
+                    // horizontal-alignment fix above), so a `row_height`
+                    // tall target left the last ~`row_spacing` of the final
+                    // row's own band (and its text, by a smaller amount)
+                    // clipped below the list's clip rect after e.g. `End`,
+                    // even though the list could still scroll further.
+                    let target = egui::Rect::from_min_size(
+                        egui::pos2(list_rect.left(), top),
+                        egui::vec2(list_rect.width(), row_height_with_spacing),
+                    );
+                    ui.scroll_to_rect(target, None);
+                }
             }
         });
+
+    // Review fix (MINOR, ux-reviewer): re-arms the retry above for next
+    // frame for as long as the cursor row isn't *fully* inside the list's
+    // own clip rect yet (`results_scroll_retry_id`'s own doc comment above
+    // has why) - computed from `scroll_output` alone (the row pitch, this
+    // pass's own final, post-clamp `state.offset`, and `inner_rect`, all
+    // independent of which rows this particular pass happened to lay
+    // out), capped well under `MAX_SCROLL_SETTLE_RETRIES` so a one-row
+    // list can never spin forever.
+    const MAX_SCROLL_SETTLE_RETRIES: u8 = 60;
+    if want_scroll_to_cursor {
+        if let Some(cursor) = find.cursor {
+            let cursor_top = scroll_output.inner_rect.top() - scroll_output.state.offset.y
+                + cursor as f32 * row_height_with_spacing;
+            let cursor_bottom = cursor_top + row_height_with_spacing;
+            let fully_visible = cursor_top >= scroll_output.inner_rect.top() - 0.5
+                && cursor_bottom <= scroll_output.inner_rect.bottom() + 0.5;
+            if !fully_visible {
+                let remaining = if fresh_scroll_request {
+                    MAX_SCROLL_SETTLE_RETRIES
+                } else {
+                    stored_retries.saturating_sub(1)
+                };
+                if remaining > 0 {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(results_scroll_retry_id(), remaining));
+                }
+            }
+        }
+    }
+
+    // F50.4: "A click sets `cursor` and focuses the list. A double-click
+    // calls Go to" - applied after `show_rows` returns, same as the
+    // Start/Stop/Close buttons above, so there is only ever one place that
+    // writes `find.cursor`/`action` per frame.
+    if let Some(row) = clicked_row {
+        find.cursor = Some(row);
+    }
+    if list_response.clicked() {
+        list_response.request_focus();
+    }
+    if let Some(row) = double_clicked_row {
+        action = FindViewAction::GoTo(row);
+    }
+
+    // MINOR (ux-reviewer): a thin focus-stroke border around the whole
+    // list, drawn only while it actually has focus - otherwise the list
+    // looked identical whether the mask field, Close or the list itself
+    // had focus, including while the list was focused but had no results
+    // yet (so no cursor row to even hint at it). Mirrors `ui/settings_
+    // view.rs::show_tab_row`'s own `accent`-coloured focus ring (T113) -
+    // this app's established way of drawing a focus indicator a themed
+    // background would otherwise make invisible. Read *after* the click
+    // handling just above (not off the pre-click `list_response` moment it
+    // was created), so a click that focuses the list shows the ring on
+    // that same frame rather than one frame late.
+    if list_response.has_focus() {
+        ui.painter().rect_stroke(
+            list_rect,
+            0.0,
+            egui::Stroke::new(1.5, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     action
 }
@@ -587,6 +987,28 @@ mod tests {
             }
         }
         shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The painted rect of the first `Shape::Rect` filled with exactly
+    /// `color` (the cursor row's own `rect_filled(row_rect, 0.0, palette.
+    /// cursor_background)` call above, for these tests' purposes), paired
+    /// with the `egui::epaint::ClippedShape::clip_rect` it was actually
+    /// clipped against - used by the regression tests below to check the
+    /// full row band (not just its text) against the list's own clip rect.
+    fn filled_rect_with_clip(
+        shapes: &[egui::epaint::ClippedShape],
+        color: egui::Color32,
+    ) -> Option<(egui::Rect, egui::Rect)> {
+        fn walk(shape: &egui::Shape, color: egui::Color32) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(rect) if rect.fill == color => Some(rect.rect),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, color)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, color).map(|rect| (rect, clipped.clip_rect)))
     }
 
     /// A synthetic press-and-release of the primary pointer button at
@@ -1221,6 +1643,9 @@ mod tests {
         if id == needle_field_id() {
             return "needle".to_string();
         }
+        if id == results_list_id() {
+            return "results_list".to_string();
+        }
         if let Some(rect) = ctx.read_response(id).map(|response| response.rect) {
             for label in UNLABELED_CONTROLS {
                 if text_rect(shapes, label).is_some_and(|label_rect| rect.contains_rect(label_rect))
@@ -1384,6 +1809,10 @@ mod tests {
         // thing is one strict chain - every control named, in exactly this
         // order - closes that gap outright, as the reviewer's own note
         // suggested.
+        // T258/F50.4: "ending with the results list" - the list's own
+        // focusable widget (`ui.interact(.., Sense::click())`) joins the
+        // chain right after `Close`, the last of F50.3's own form/button
+        // controls.
         let expected_chain: Vec<&str> = vec![
             "mask",
             "Regular expression",
@@ -1397,6 +1826,7 @@ mod tests {
             "Case sensitive",
             "Start",
             "Close",
+            "results_list",
         ];
         assert_eq!(
             named, expected_chain,
@@ -1608,6 +2038,955 @@ mod tests {
             (idle_again_y - idle_y).abs() < 0.5,
             "idle={idle_y}, idle again (zero status lines shown)={idle_again_y}: the \
              results area should not move"
+        );
+    }
+
+    /// `FoundItem`s for the given shown names, all in a fake folder - for
+    /// tests that only care about the results list's own interaction, not
+    /// about `find_go_to`'s navigation (which needs real files/folders;
+    /// see the Enter/double-click tests below, which build their own
+    /// `FoundItem`s on a real tempdir instead of using this helper).
+    fn found_items(names: &[&str]) -> Vec<FoundItem> {
+        names
+            .iter()
+            .map(|name| FoundItem {
+                folder: std::path::PathBuf::from(r"C:\t"),
+                name: name.to_string(),
+                is_dir: false,
+                shown: name.to_string(),
+            })
+            .collect()
+    }
+
+    /// Settles a pending `scroll_to_cursor` the same way `click_down_up_
+    /// pagedown_end_move_the_cursor_and_end_scrolls_into_view`'s own inline
+    /// loop does: one frame, then several more with no new events, each
+    /// advancing the clock by `RawInput::predicted_dt` (`windowed_input()`
+    /// leaves `RawInput::time` at `None`), comfortably past `style::
+    /// ScrollAnimation`'s default 0.1-0.3 s duration - shared by the MAJOR
+    /// scroll-to-cursor regression tests below, each of which settles more
+    /// than once.
+    fn settle_scroll(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        theme_sync: &mut ThemeSync,
+    ) -> egui::FullOutput {
+        let mut out = frame(ctx, state, theme_sync);
+        for _ in 0..40 {
+            out = frame(ctx, state, theme_sync);
+        }
+        out
+    }
+
+    /// T258/F50.14: rows stream in while a search still runs, and the list
+    /// does not jump (the already-painted first row stays exactly where it
+    /// was) as more of them are appended - a large/slow enough tree (the
+    /// same 50-subfolder/50,000-file magnitude `stop_while_running_
+    /// reaches_stopping_then_stopped` above uses, for the same reason: real
+    /// wall-clock time to observe more than one state) that the search is
+    /// still running well after the first batch of results has landed.
+    #[test]
+    fn rows_appear_while_running_and_the_list_does_not_jump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for sub in 0..50 {
+            let subdir = dir.path().join(format!("sub{sub}"));
+            std::fs::create_dir(&subdir).expect("mkdir sub");
+            for i in 0..1_000 {
+                File::create(subdir.join(format!("f{i}.txt"))).expect("create");
+            }
+        }
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        state.find_start();
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Wait for the first results to land while the search is still
+        // running, and note the first row's own painted top.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (first_name, first_top) = loop {
+            state.poll_find();
+            let out = frame(&ctx, &mut state, &mut theme_sync);
+            let find = state.find.as_ref().unwrap();
+            if find.job.is_some() {
+                if let Some(first) = find.results.first() {
+                    if let Some(rect) = text_rect(&out.shapes, &first.shown) {
+                        break (first.shown.clone(), rect.top());
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no results arrived while the search was still running"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        // Keep polling/rendering - still running - until well more results
+        // have arrived, then check that very first row is still painted at
+        // the same position (F50.14: "does not jump while rows are added").
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let out = loop {
+            state.poll_find();
+            let out = frame(&ctx, &mut state, &mut theme_sync);
+            let find = state.find.as_ref().unwrap();
+            if find.job.is_some() && find.results.len() > 500 {
+                break out;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not enough rows arrived while the search was still running"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(
+            state.find.as_ref().unwrap().job.is_some(),
+            "sanity: the search should still be running"
+        );
+        let later_top = text_rect(&out.shapes, &first_name)
+            .expect("the first row should still be painted")
+            .top();
+        assert!(
+            (later_top - first_top).abs() < 0.5,
+            "the first row moved from {first_top} to {later_top} as more rows \
+             were appended"
+        );
+    }
+
+    /// F50.4: a click on a result row puts the cursor there and focuses the
+    /// list.
+    #[test]
+    fn click_on_a_row_sets_the_cursor_and_focuses_the_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        state.find.as_mut().unwrap().results = found_items(&["a.txt", "b.txt", "c.txt"]);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row_rect = text_rect(&out.shapes, "b.txt").expect("b.txt should be painted");
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            click_events(row_rect.center()),
+        );
+
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(1));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(results_list_id()));
+    }
+
+    /// Review fix (MINOR, ux-reviewer): a click landing in what used to be
+    /// a dead `item_spacing` gap *between* two rows' own painted text now
+    /// selects one of them (the row its full pitch band belongs to),
+    /// instead of silently focusing the list with no cursor move.
+    #[test]
+    fn click_in_the_gap_between_rows_selects_a_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        state.find.as_mut().unwrap().results = found_items(&["a.txt", "b.txt", "c.txt"]);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let a_rect = text_rect(&out.shapes, "a.txt").expect("a.txt should be painted");
+        let b_rect = text_rect(&out.shapes, "b.txt").expect("b.txt should be painted");
+        let gap_top = a_rect.bottom();
+        let gap_bottom = b_rect.top();
+        assert!(
+            gap_bottom > gap_top,
+            "sanity: expected a real gap between a.txt ({gap_top}) and \
+             b.txt ({gap_bottom})"
+        );
+        let gap_pos = egui::pos2(a_rect.center().x, (gap_top + gap_bottom) / 2.0);
+
+        frame_with_events(&ctx, &mut state, &mut theme_sync, click_events(gap_pos));
+
+        assert!(
+            state.find.as_ref().unwrap().cursor.is_some(),
+            "a click in the gap between two rows should select one of them, \
+             not miss every row"
+        );
+    }
+
+    /// Review fix (MINOR, ux-reviewer): the results list draws a thin
+    /// focus-stroke border around its own rect only while it actually has
+    /// keyboard focus - absent before any interaction, present once a
+    /// click focuses the list.
+    #[test]
+    fn the_list_draws_a_focus_border_only_once_it_has_focus() {
+        fn has_accent_ring(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> bool {
+            fn walk(shape: &egui::Shape, color: egui::Color32) -> bool {
+                match shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == egui::Color32::TRANSPARENT && rect.stroke.color == color
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, color)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|clipped| walk(&clipped.shape, color))
+        }
+
+        // Driven straight against `show_content` (not through the whole
+        // `show_window` viewport machinery, unlike most of this file's
+        // other tests) - the same reason `stop_while_running_reaches_
+        // stopping_then_stopped`/`containing_off_disables_needle_radios_
+        // and_case_sensitive` do it this way: the Find Files window's own
+        // *separate, immediate* viewport is painted with its own
+        // `ViewportInfo::focused` (distinct from `RawInput::focused`, true
+        // by default), which this test's own synthetic `RawInput` never
+        // populates for that child viewport, so every colour painted
+        // through the real `show_window` comes back dimmed by egui's own
+        // "unfocused native window" treatment - including `palette.accent`
+        // itself, breaking a plain colour-equality check against it.
+        // Calling `show_content` directly, the same way the tests above
+        // do, renders straight into the *root* context instead, which this
+        // test's own `windowed_input()` (built on `RawInput::default()`,
+        // `focused: true`) does leave undimmed.
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let mut find = state.find.take().unwrap();
+        find.results = found_items(&["a.txt", "b.txt", "c.txt"]);
+
+        let ctx = egui::Context::default();
+        let render = |find: &mut FindWindow, events: Vec<egui::Event>| {
+            let mut input = windowed_input();
+            input.events = events;
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = show_content(ui, find, false, &palette);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        let shapes = render(&mut find, vec![]);
+        assert!(
+            !has_accent_ring(&shapes, palette.accent),
+            "the list should not draw a focus ring before it has focus"
+        );
+        let row_rect = text_rect(&shapes, "b.txt").expect("b.txt should be painted");
+
+        let shapes = render(&mut find, click_events(row_rect.center()));
+        assert_eq!(
+            find.cursor,
+            Some(1),
+            "sanity: the click should have set the cursor"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(results_list_id()),
+            "sanity: the click should have focused the list"
+        );
+        assert!(
+            has_accent_ring(&shapes, palette.accent),
+            "the list should draw a focus ring once it actually has focus"
+        );
+    }
+
+    /// Review fix (MAJOR, both reviewers, independently confirmed): a
+    /// short, non-truncated row's painted text starts at the row's own
+    /// left inset (`RESULTS_ROW_LEFT_INSET`), not centred horizontally in
+    /// the row. The old `ui.put(text_rect, Label::new(text).truncate()...)`
+    /// ran its child through `Layout::centered_and_justified`, which
+    /// centres on *both* axes - that happened to look correct for paths
+    /// long enough to fill the row's own width (truncated and thus already
+    /// spanning it), but floated every short path to the middle of the
+    /// row instead of its left edge. Confirmed against the pre-fix code
+    /// (temporarily restoring the `ui.put` call) that this assertion fails
+    /// there: for `short_name` the centred text's left edge sits tens of
+    /// pixels right of the row's own left inset, not within 1px of it.
+    #[test]
+    fn a_short_row_paints_its_text_left_aligned_not_centered() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let mut find = state.find.take().unwrap();
+        let short_name = "b.txt";
+        find.results = found_items(&["a.txt", short_name, "c.txt"]);
+        // A cursor on the short row paints its full highlight band
+        // (`row_rect`, filled with `palette.cursor_background`) so this
+        // test can read the row's own left edge straight from that rect,
+        // rather than guessing it from the list's own padding.
+        find.cursor = Some(1);
+
+        let ctx = egui::Context::default();
+        let input = windowed_input();
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = show_content(ui, &mut find, false, &palette);
+        });
+        out.textures_delta.clear();
+
+        let (row_rect, _clip_rect) = filled_rect_with_clip(&out.shapes, palette.cursor_background)
+            .expect("the cursor row's highlight band should be painted");
+        let text_pos = text_rect(&out.shapes, short_name).expect("b.txt should be painted");
+
+        let expected_left = row_rect.left() + RESULTS_ROW_LEFT_INSET;
+        assert!(
+            (text_pos.left() - expected_left).abs() < 1.0,
+            "expected the short row's text to start at the row's left \
+             inset ({expected_left}), not centred in the row - got left \
+             edge {} (row {row_rect:?})",
+            text_pos.left()
+        );
+    }
+
+    /// Review fix (MINOR, ux-reviewer): pressing End (or anything that
+    /// scrolls the cursor into view) brings the *whole* last row - its
+    /// full `row_height_with_spacing` highlight band, not just its
+    /// `row_height`-tall text - inside the list's own clip rect, with no
+    /// clipping at the bottom. The old scroll target used `row_height` as
+    /// its height, which under-asked by exactly `row_spacing` now that
+    /// rows are painted centred within the taller band (the horizontal-
+    /// alignment fix above), clipping the last row's band (and, by a
+    /// smaller amount, its text) by a few px even though the list could
+    /// still scroll further (confirmed by the ux reviewer: scrolling with
+    /// the mouse wheel showed the row fully).
+    #[test]
+    fn end_scrolls_the_full_last_row_band_into_view_with_no_clipping() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let mut find = state.find.take().unwrap();
+        let names: Vec<String> = (0..300).map(|i| format!("f{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        find.results = found_items(&name_refs);
+        find.cursor = Some(299);
+        find.scroll_to_cursor = true;
+
+        let ctx = egui::Context::default();
+        let render = |find: &mut FindWindow, time: f64| {
+            let mut input = windowed_input();
+            input.time = Some(time);
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = show_content(ui, find, false, &palette);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // Several frames with no new events, advancing the clock past
+        // `style::ScrollAnimation`'s default duration - the same way
+        // `click_down_up_pagedown_end_move_the_cursor_and_end_scrolls_
+        // into_view` settles a pending scroll.
+        let mut shapes = render(&mut find, 0.0);
+        for step in 0..40 {
+            shapes = render(&mut find, 1.0 + step as f64 * 0.1);
+        }
+
+        let (row_rect, clip_rect) = filled_rect_with_clip(&shapes, palette.cursor_background)
+            .expect("the last row's own highlight band should be painted");
+        assert!(
+            row_rect.bottom() <= clip_rect.bottom() + 0.5,
+            "expected the last row's full band ({row_rect:?}) to fit \
+             inside the list's own clip rect ({clip_rect:?}) after End, \
+             not be clipped at the bottom"
+        );
+        assert!(
+            row_rect.top() >= clip_rect.top() - 0.5,
+            "expected the last row's full band ({row_rect:?}) to fit \
+             inside the list's own clip rect ({clip_rect:?}) after End, \
+             not be clipped at the top"
+        );
+
+        let text_pos = text_rect(&shapes, &names[299]).expect("the last row's text");
+        assert!(
+            text_pos.bottom() <= clip_rect.bottom() + 0.5,
+            "expected the last row's own text ({text_pos:?}) to fit \
+             inside the list's clip rect ({clip_rect:?}) after End"
+        );
+    }
+
+    /// F50.4: with no cursor yet, Down (like every other list move) puts
+    /// it on row 0, not row 1 - proven with a real click *below* every row
+    /// (inside the list's own otherwise-empty rect), which focuses the
+    /// list without setting a cursor, the same way a click in the panels'
+    /// own empty area moves no cursor there either.
+    #[test]
+    fn down_with_no_cursor_yet_goes_to_row_0() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        state.find.as_mut().unwrap().results = found_items(&["a.txt", "b.txt", "c.txt"]);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let last_row_rect = text_rect(&out.shapes, "c.txt").expect("c.txt should be painted");
+        let empty_pos = egui::pos2(last_row_rect.center().x, last_row_rect.bottom() + 60.0);
+
+        frame_with_events(&ctx, &mut state, &mut theme_sync, click_events(empty_pos));
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(results_list_id()),
+            "sanity: the list should now have focus"
+        );
+        assert!(
+            state.find.as_ref().unwrap().cursor.is_none(),
+            "sanity: the click missed every row, so no cursor yet"
+        );
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(0));
+    }
+
+    /// F50.4: a click sets the cursor on row 0, then Down/Up/PageDown each
+    /// move it as documented, and End jumps to the last row and scrolls it
+    /// into view.
+    #[test]
+    fn click_down_up_pagedown_end_move_the_cursor_and_end_scrolls_into_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let names: Vec<String> = (0..300).map(|i| format!("f{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        state.find.as_mut().unwrap().results = found_items(&name_refs);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row0_rect = text_rect(&out.shapes, &names[0]).expect("row 0 should be painted");
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            click_events(row0_rect.center()),
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(0));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(results_list_id()));
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(1));
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(0));
+
+        let page_rows = state.find.as_ref().unwrap().list_page_rows;
+        assert!(
+            (1..100).contains(&page_rows),
+            "sanity: expected a measured page size well short of 300 rows, got {page_rows}"
+        );
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::PageDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(page_rows));
+
+        // End jumps to the last row - not painted on the very frame the key
+        // is pressed (the scroll only starts the *next* frame,
+        // `FindWindow::scroll_to_cursor`'s own "cleared after" contract), so
+        // settle it the same way `ui/panel_view.rs`'s own `show_until_
+        // scroll_settles` does: several more frames with no new events,
+        // each advancing the clock by `RawInput::predicted_dt` (since
+        // `windowed_input()` leaves `RawInput::time` at `None`), comfortably
+        // past `style::ScrollAnimation`'s default 0.1-0.3 s duration.
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(299));
+        let mut out = frame(&ctx, &mut state, &mut theme_sync);
+        for _ in 0..40 {
+            out = frame(&ctx, &mut state, &mut theme_sync);
+        }
+        assert!(
+            text_rect(&out.shapes, &names[299]).is_some(),
+            "End should have scrolled the last row into view, got {:?}",
+            collect_texts(&out.shapes)
+        );
+    }
+
+    /// Review fix (MAJOR, both reviewers, independently confirmed): Home
+    /// pressed while the list is genuinely scrolled down (not at offset 0)
+    /// must scroll row 0 back into view. The bug: the old off-screen
+    /// fallback math re-derived an `egui::Id` from `RESULTS_SCROLL_ID_SALT`
+    /// that never matched the real, persisted `ScrollArea` id (`ScrollArea
+    /// ::id_salt` wraps it in `IdSalt::new` first), so `State::load`
+    /// always returned `None` and the fallback always computed as if
+    /// still scrolled to the very top - the one case that slipped through
+    /// (`click_down_up_pagedown_end_move_the_cursor_and_end_scrolls_into_
+    /// view`, just above) was End *from* the top, where the offset really
+    /// was 0. This test starts from a real, non-zero offset instead (End
+    /// first), the same way the reviewers reproduced it.
+    #[test]
+    fn home_after_end_scrolls_back_to_show_row_0() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let names: Vec<String> = (0..300).map(|i| format!("f{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        state.find.as_mut().unwrap().results = found_items(&name_refs);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row0_rect = text_rect(&out.shapes, &names[0]).expect("row 0 should be painted");
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            click_events(row0_rect.center()),
+        );
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(299));
+        let out = settle_scroll(&ctx, &mut state, &mut theme_sync);
+        assert!(
+            text_rect(&out.shapes, &names[299]).is_some(),
+            "sanity: End should have scrolled the last row into view first, \
+             got {:?}",
+            collect_texts(&out.shapes)
+        );
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::Home, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(0));
+        let out = settle_scroll(&ctx, &mut state, &mut theme_sync);
+        assert!(
+            text_rect(&out.shapes, &names[0]).is_some(),
+            "Home should have scrolled row 0 back into view, got {:?}",
+            collect_texts(&out.shapes)
+        );
+    }
+
+    /// Review fix (MAJOR, both reviewers): PageUp pressed right after End
+    /// (so the list is scrolled to the very bottom) must scroll *up*, not
+    /// the wrong direction - the same broken-offset bug as the Home test
+    /// above, just with a different move. Proven by checking the
+    /// *direction*, not just "some row is visible": the previously-visible
+    /// last row must have scrolled *out* of view (not still be there, as
+    /// it would be if the fallback scrolled further down or not at all),
+    /// while the new cursor row has scrolled in.
+    #[test]
+    fn page_up_after_end_scrolls_in_the_right_direction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let names: Vec<String> = (0..300).map(|i| format!("f{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        state.find.as_mut().unwrap().results = found_items(&name_refs);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row0_rect = text_rect(&out.shapes, &names[0]).expect("row 0 should be painted");
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            click_events(row0_rect.center()),
+        );
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(299));
+        settle_scroll(&ctx, &mut state, &mut theme_sync);
+
+        let page_rows = state.find.as_ref().unwrap().list_page_rows;
+        assert!(
+            (1..100).contains(&page_rows),
+            "sanity: expected a measured page size well short of 300 rows, \
+             got {page_rows}"
+        );
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::PageUp, egui::Modifiers::NONE)],
+        );
+        let expected_cursor = 299 - page_rows;
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(expected_cursor));
+        let out = settle_scroll(&ctx, &mut state, &mut theme_sync);
+        assert!(
+            text_rect(&out.shapes, &names[expected_cursor]).is_some(),
+            "PageUp's own new cursor row ({expected_cursor}) should have \
+             scrolled into view, got {:?}",
+            collect_texts(&out.shapes)
+        );
+        assert!(
+            text_rect(&out.shapes, &names[299]).is_none(),
+            "PageUp should have scrolled up, away from the last row \
+             (still visible would mean it scrolled the wrong way, or not \
+             at all), got {:?}",
+            collect_texts(&out.shapes)
+        );
+    }
+
+    /// Review fix (MAJOR, both reviewers): several PageDowns pressed one
+    /// after another - each one settled before the next is pressed, the
+    /// same way held-Down repeat presses were found to eventually leave
+    /// the cursor off-screen - must each keep the cursor visible once
+    /// settled, all the way until the list bottoms out.
+    #[test]
+    fn several_pagedowns_in_a_row_each_keep_the_cursor_visible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let names: Vec<String> = (0..300).map(|i| format!("f{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        state.find.as_mut().unwrap().results = found_items(&name_refs);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row0_rect = text_rect(&out.shapes, &names[0]).expect("row 0 should be painted");
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            click_events(row0_rect.center()),
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(0));
+
+        for _ in 0..5 {
+            frame_with_events(
+                &ctx,
+                &mut state,
+                &mut theme_sync,
+                vec![key_press(egui::Key::PageDown, egui::Modifiers::NONE)],
+            );
+            let cursor = state
+                .find
+                .as_ref()
+                .unwrap()
+                .cursor
+                .expect("a move key should always leave a cursor set");
+            let out = settle_scroll(&ctx, &mut state, &mut theme_sync);
+            assert!(
+                text_rect(&out.shapes, &names[cursor]).is_some(),
+                "cursor row {cursor} should still be visible once settled, \
+                 got {:?}",
+                collect_texts(&out.shapes)
+            );
+        }
+    }
+
+    /// F50.16/T258: Enter, with the results list focused and a result
+    /// under its cursor, reaches `find_go_to` with that *cursor's* index,
+    /// not row 0 - proven on real files so the navigation outcome itself
+    /// (not just `main_focus_request`) pins down which index was used.
+    #[test]
+    fn enter_with_the_list_focused_calls_find_go_to_on_the_cursor_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        File::create(dir.path().join("a.txt")).expect("create a.txt");
+        File::create(dir.path().join("b.txt")).expect("create b.txt");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        state.find.as_mut().unwrap().results = vec![
+            FoundItem {
+                folder: dir.path().to_path_buf(),
+                name: "a.txt".to_string(),
+                is_dir: false,
+                shown: "a.txt".to_string(),
+            },
+            FoundItem {
+                folder: dir.path().to_path_buf(),
+                name: "b.txt".to_string(),
+                is_dir: false,
+                shown: "b.txt".to_string(),
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Click row 1 ("b.txt") to focus the list and put the cursor there.
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row1_rect = text_rect(&out.shapes, "b.txt").expect("b.txt should be painted");
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            click_events(row1_rect.center()),
+        );
+        assert_eq!(state.find.as_ref().unwrap().cursor, Some(1), "sanity");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(results_list_id()),
+            "sanity"
+        );
+
+        frame_with_events(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            state.main_focus_request,
+            "Enter with the list focused should have reached find_go_to"
+        );
+        assert_eq!(state.left.path, dir.path());
+        assert_eq!(
+            state.left.entries[state.left.cursor].name, "b.txt",
+            "the right index (1, not 0) should have been used"
+        );
+    }
+
+    /// F50.16/T258: a double-click on a row reaches `find_go_to` with
+    /// *that* row's index, proven the same way as the Enter test above.
+    #[test]
+    fn double_click_on_a_row_calls_find_go_to_with_that_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        File::create(dir.path().join("a.txt")).expect("create a.txt");
+        File::create(dir.path().join("b.txt")).expect("create b.txt");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        state.find.as_mut().unwrap().results = vec![
+            FoundItem {
+                folder: dir.path().to_path_buf(),
+                name: "a.txt".to_string(),
+                is_dir: false,
+                shown: "a.txt".to_string(),
+            },
+            FoundItem {
+                folder: dir.path().to_path_buf(),
+                name: "b.txt".to_string(),
+                is_dir: false,
+                shown: "b.txt".to_string(),
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+        let row_rect = text_rect(&out.shapes, "b.txt").expect("b.txt should be painted");
+        let pos = row_rect.center();
+
+        // Two clicks at the same spot, well inside egui's own
+        // `max_double_click_delay` (0.3 s) - the same `RawInput::time`
+        // technique `ui/panel_view.rs`'s own `click_input_at` uses for its
+        // icon-slot double-click test.
+        let start_time = ctx.input(|i| i.time);
+        let mut input1 = windowed_input();
+        input1.time = Some(start_time);
+        input1.events = click_events(pos);
+        frame_with_input(&ctx, &mut state, &mut theme_sync, input1);
+        assert_eq!(
+            state.find.as_ref().unwrap().cursor,
+            Some(1),
+            "sanity: the first click should set the cursor"
+        );
+
+        let mut input2 = windowed_input();
+        input2.time = Some(start_time + 0.1);
+        input2.events = click_events(pos);
+        frame_with_input(&ctx, &mut state, &mut theme_sync, input2);
+
+        assert!(
+            state.main_focus_request,
+            "a double-click should have reached find_go_to"
+        );
+        assert_eq!(
+            state.left.entries[state.left.cursor].name, "b.txt",
+            "the right index (1) should have been used"
+        );
+    }
+
+    /// F50.14: a 100,000-row list only lays out the rows actually in view -
+    /// counted from the painted row labels themselves, not just trusted
+    /// from `ScrollArea::show_rows`'s own doc comment.
+    #[test]
+    fn a_100_000_row_list_only_lays_out_the_visible_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let items: Vec<FoundItem> = (0..100_000)
+            .map(|i| FoundItem {
+                folder: dir.path().to_path_buf(),
+                name: format!("f{i:06}.txt"),
+                is_dir: false,
+                shown: format!("f{i:06}.txt"),
+            })
+            .collect();
+        state.find.as_mut().unwrap().results = items;
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let out = frame(&ctx, &mut state, &mut theme_sync);
+
+        let painted_rows = collect_texts(&out.shapes)
+            .iter()
+            .filter(|t| t.starts_with('f') && t.ends_with(".txt"))
+            .count();
+        assert!(
+            (1..200).contains(&painted_rows),
+            "expected only the visible rows of a 100,000-row list to be laid \
+             out, got {painted_rows}"
+        );
+    }
+
+    /// F50.14: the full path shows as a tooltip on hover for a truncated
+    /// row - the same hover/time-advance sequence `ui/panel_view.rs`'s own
+    /// `path_header_shows_a_full_path_tooltip_only_when_hovered_and_front_
+    /// elided` uses. `egui::Label::truncate` only shortens what is *drawn*
+    /// (cut short with an ellipsis glyph) - the painted `Shape::Text`'s own
+    /// `galley.job.text` (what `text_rect`/`collect_texts` read) still
+    /// holds the *full*, untruncated string either way, unlike `ui/panel_
+    /// view.rs`'s own front-elision, which bakes a shortened string (with
+    /// a literal `format::ELLIPSIS`) into the text itself - so this counts
+    /// occurrences of the full path instead of looking for a shortened
+    /// one: one (the row's own label) before any hover, at least two (the
+    /// row, plus this module's own `on_hover_text` tooltip - and possibly
+    /// a second, separate one from `Label::truncate`'s own default
+    /// `show_tooltip_when_elided`) once hovered and settled.
+    ///
+    /// Review fix (MAJOR, both reviewers): the settle loop below needs
+    /// *strictly increasing* `RawInput::time` across several frames, not
+    /// just two frames at the same timestamp (`ui/panel_view.rs`'s own
+    /// `path_header_shows_a_full_path_tooltip_only_when_hovered_and_front_
+    /// elided` gets away with the latter only because its tooltip comes
+    /// from an explicit, unconditional `.on_hover_text` call, not one
+    /// gated on `response.hovered()` staying `true` for consecutive,
+    /// genuinely-advancing frames the way `Label::truncate`'s own
+    /// automatic elided-tooltip is - confirmed empirically: with a fixed
+    /// timestamp repeated across the settle frames, `response.hovered()`
+    /// itself was observed to flicker back to `false` for one frame before
+    /// settling, which otherwise needs more real frames than two identical
+    /// ones to resolve into `egui::Response::is_tooltip_open() == true`.
+    fn hover_and_settle(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        theme_sync: &mut ThemeSync,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let mut hover_input = windowed_input();
+        hover_input.time = Some(0.0);
+        hover_input.events.push(egui::Event::PointerMoved(pos));
+        frame_with_input(ctx, state, theme_sync, hover_input);
+
+        // No new `PointerMoved` from here on, so the pointer stays right
+        // where the frame above left it - only `RawInput::time` advances,
+        // several genuinely distinct frames past `tooltip_delay`.
+        let mut out = None;
+        for step in 0..8 {
+            let mut input = windowed_input();
+            input.time = Some(1.0 + step as f64 * 0.1);
+            out = Some(frame_with_input(ctx, state, theme_sync, input));
+        }
+        out.expect("sanity: the loop above always runs at least once")
+    }
+
+    #[test]
+    fn a_truncated_row_shows_the_full_path_as_a_tooltip_on_hover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        // Long enough (a few hundred characters) to be truncated regardless
+        // of font metrics, well past the 760x600 window's own list width.
+        let long_path = format!(
+            r"C:\{}\file.txt",
+            "very-long-nested-directory-name".repeat(20)
+        );
+        state.find.as_mut().unwrap().results = vec![FoundItem {
+            folder: dir.path().to_path_buf(),
+            name: "file.txt".to_string(),
+            is_dir: false,
+            shown: long_path.clone(),
+        }];
+        let long_path = long_path.as_str();
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Pass 0: find the row's own painted rect, and confirm there is
+        // exactly one copy of the full path (the row itself) before any
+        // hover.
+        let out0 = frame(&ctx, &mut state, &mut theme_sync);
+        let texts0 = collect_texts(&out0.shapes);
+        assert_eq!(
+            texts0.iter().filter(|t| t.as_str() == long_path).count(),
+            1,
+            "sanity: just the row's own label before any hover, got {texts0:?}"
+        );
+        let row_rect = text_rect(&out0.shapes, long_path).expect("the row should be painted");
+
+        let out = hover_and_settle(&ctx, &mut state, &mut theme_sync, row_rect.center());
+        let texts = collect_texts(&out.shapes);
+        // Review fix (MAJOR, both reviewers): exactly 2 - the row's own
+        // label, plus exactly *one* hover tooltip (`Label::truncate`'s own
+        // automatic one) - not the old `>= 2`, which would have let a
+        // regression back to two *stacked* tooltips (the bug this file's
+        // own `show_content` doc comment now explains) slip through
+        // unnoticed.
+        assert_eq!(
+            texts.iter().filter(|t| t.as_str() == long_path).count(),
+            2,
+            "expected the row's own label plus exactly one hover tooltip \
+             (not two stacked ones) once the pointer rests on a genuinely \
+             truncated row, got {texts:?}"
+        );
+    }
+
+    /// Review fix (MAJOR, both reviewers): a short row whose text was never
+    /// truncated must show no tooltip at all - unlike the old code's
+    /// explicit, unconditional `.on_hover_text(item.shown)`, which would
+    /// have repeated text that's already fully visible.
+    #[test]
+    fn a_short_untruncated_row_shows_no_tooltip_on_hover() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = state_over_dir(dir.path());
+        state.dispatch(Command::FindFiles);
+        let short_name = "short.txt";
+        state.find.as_mut().unwrap().results = found_items(&[short_name]);
+
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out0 = frame(&ctx, &mut state, &mut theme_sync);
+        let row_rect = text_rect(&out0.shapes, short_name).expect("the row should be painted");
+
+        let out = hover_and_settle(&ctx, &mut state, &mut theme_sync, row_rect.center());
+        let texts = collect_texts(&out.shapes);
+        assert_eq!(
+            texts.iter().filter(|t| t.as_str() == short_name).count(),
+            1,
+            "a short, never-truncated row should show no tooltip at all \
+             once hovered and settled, got {texts:?}"
         );
     }
 }

@@ -8050,7 +8050,8 @@ Acceptance criteria:
   11. `Queue window`
   12. `Viewer (F3)`
   13. `Compare (Shift+F2)`
-  14. `This window`
+  14. `Find Files window (Alt+F7)`
+  15. `This window`
 
   Each row is a key label and what it does. The exact texts are 5.23's table. Key labels use
   `Ctrl+`, `Shift+` and `Alt+` prefixes and the key names `Up`, `Down`, `Left`, `Right`,
@@ -15560,7 +15561,16 @@ Rules:
   | `Left` / `Right` | Scroll sideways (Hex) | `(ArrowLeft, None)`, `(ArrowRight, None)` |
   | `Esc` | Close the compare window | `(Escape, None)` |
 
-  **14. `This window`** (`map_key_help_key`):
+  **14. `Find Files window (Alt+F7)`** (`map_find_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Enter` | Start the search (in a field) / go to the file (in the results list) | `(Enter, None)` |
+  | `Up` / `Down` | Move in the results list | `(ArrowUp, None)`, `(ArrowDown, None)` |
+  | `PageUp` / `PageDown` | Move one page in the results list | `(PageUp, None)`, `(PageDown, None)` |
+  | `Home` / `End` | First / last result | `(Home, None)`, `(End, None)` |
+  | `Esc` | Close (stops a running search) | `(Escape, None)` |
+
+  **15. `This window`** (`map_key_help_key`):
   | Keys | Action | Chords |
   |---|---|---|
   | `Up` / `Down` | Scroll | `(ArrowUp, None)`, `(ArrowDown, None)` |
@@ -23843,7 +23853,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
       test-strengthening note (the Tab-order test proved two separate chains rather than one
       full strict sequence) closed by the tester.
     Reviewer: APPROVE (round 3). Ux-reviewer: APPROVE (round 3). Tester: PASS.
-- [ ] T258 (F50): The results list, its keys, Go to, and KEY_HELP (F50.4, F50.14, F50.16, F50.18).
+- [x] T258 (F50): The results list, its keys, Go to, and KEY_HELP (F50.4, F50.14, F50.16, F50.18).
   - The focusable list widget, `show_rows`, the cursor, scroll-to-cursor, tooltips,
     `map_find_key` + `FindAction`, `find_move_cursor`, and the `Find Files window (Alt+F7)`
     KEY_HELP section with `HelpContext::FindFiles` and the coverage-test addition.
@@ -23860,6 +23870,39 @@ hand check) needs the user's explicit permission, asked up front, before it star
     - KEY_HELP's coverage test passes, and the section sits before `This window`.
   - Needs ux-reviewer APPROVE.
   Deps: T257.
+  - **Done.** This completes F50's implementation (T251-T258); only T259 (rendering check) and
+    T260 (the real hand check) remain. `FindAction`/`map_find_key`, `AppState::find_move_cursor`
+    (deliberately deferred from T256 since it needs `FindAction`, which didn't exist yet),
+    and the real interactive results list (focusable, virtualized via `show_rows`, click/
+    double-click/Enter/arrow-key handling, scroll-to-cursor, tooltips) all implemented per 5.27.
+    Went through 3 rounds of both code review and ux-reviewer review:
+    - Round 1 (both CHANGES_REQUESTED, independently converging): 2 MAJORs - the scroll-to-cursor
+      math used a scroll-area id that didn't actually match `ScrollArea`'s real persisted id
+      (`ui.id().with(str)` vs. the real `ui.id().with(IdSalt::new(str))`), so it silently never
+      scrolled to an off-screen cursor once the list had any offset at all (PageUp/PageDown/Home
+      after scrolling, held-key repeats); and a truncated row showed two stacked, identical
+      tooltips (`Label::truncate()`'s own built-in elision tooltip, plus a redundant explicit
+      `on_hover_text` on top of it). Fixed by computing the scroll target purely from
+      `show_rows`'s own `row_range`/closure-top (no persisted state needed) and by removing the
+      redundant tooltip call. Also fixed real dead click-gaps between rows and a missing
+      focus indicator, both ux findings.
+    - Round 2 (both CHANGES_REQUESTED again, independently converging on the same bug): the
+      full-row-height click/highlight fix from round 1 had switched to `ui.put`, which centers
+      its child on BOTH axes - so short result paths now painted horizontally centered instead
+      of left-aligned, inconsistent with every other list in the app. Fixed by reserving the row
+      band with `ui.allocate_rect` and adding a left-aligned child `Ui` for the text. Also fixed
+      a small last-row clipping issue after End.
+    - Round 3: the clipping fix grew into a bounded retry mechanism once a deeper root cause
+      emerged - egui's `ScrollArea::show_rows` has a one-frame lag between the painted viewport
+      (built from the previous frame's offset) and the content-height clamp (built from the
+      current frame's layout), which could clamp a single `scroll_to_rect` call short. Both
+      reviewers scrutinized this hard (verified against egui 0.36.2's actual source, confirmed
+      the retry correctly terminates with a 60-frame cap and never leaks state across sessions)
+      before approving. Both APPROVE, with only non-blocking minors left (stale doc comments; the
+      retry briefly overriding a mouse-wheel scroll for ~0.3s right after a keyboard jump; a
+      tiny-window edge case where leftover retries get used up by unrelated later frames) -
+      tester confirmed both are genuinely cosmetic/bounded and left them for a future pass.
+    Reviewer: APPROVE (round 3). Ux-reviewer: APPROVE (round 3). Tester: PASS.
 - [ ] T259 (F50): Rendering check of the window (F50.3, F50.14, F50.15).
   - An offscreen render (headless, the CLAUDE.md way, to a PNG under the scratchpad, never the
     real screen) of the window in Light and Dark. Show it:
