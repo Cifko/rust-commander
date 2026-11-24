@@ -6,6 +6,7 @@
 pub mod command_line;
 pub mod compare_view;
 pub mod dialogs;
+pub mod find_view;
 pub mod icons;
 pub mod key_help;
 pub mod key_help_view;
@@ -2873,6 +2874,31 @@ impl CommanderApp {
         // closes the native window.
         if self.state.key_help_window {
             key_help_view::show_window(&ctx, &mut self.state, &mut self.theme_sync);
+        }
+
+        // F50.2/F50.16: the (non-modal) Find Files window, following the
+        // same shape as `key_help_window` just above - see
+        // `ui/find_view.rs::show_window`'s own doc comment. `poll_find`
+        // drains the search worker's messages before the window is drawn,
+        // so a result found (or the search ending) this frame is already
+        // reflected in what gets painted. Not calling `show_window` (because
+        // `find` is `None`) is what closes the native window.
+        if self.state.find.is_some() {
+            self.state.poll_find();
+            find_view::show_window(&ctx, &mut self.state, &mut self.theme_sync);
+        }
+
+        // F50.16: Go to set this so the main window comes back to the front
+        // even though the Find Files window (which keeps its own focus)
+        // stays open - the one and only place that clears it, mirroring
+        // every other `*_focus_request` flag in this file.
+        if self.state.main_focus_request {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Minimized(false),
+            );
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            self.state.main_focus_request = false;
         }
 
         // F36.10/T134 (Q177): the first frame any viewer window is open,

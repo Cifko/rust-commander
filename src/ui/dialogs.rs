@@ -1349,8 +1349,11 @@ fn text_input_modal_with_focus_snapshot(
 /// `field_id`, covering the whole of `text` (F2.1/F3.1: "fully selected").
 /// Shared by both the pre-build and post-build calls in
 /// [`text_input_modal`] (see its doc comment for why both exist) so the
-/// select-all range is only computed in one place.
-fn store_select_all(ctx: &egui::Context, field_id: egui::Id, text: &str) {
+/// select-all range is only computed in one place. `pub(crate)` so
+/// `ui/find_view.rs::show_content` (F50.3's "the mask field has the
+/// keyboard focus with its whole text selected") can reuse the exact same
+/// technique instead of duplicating it.
+pub(crate) fn store_select_all(ctx: &egui::Context, field_id: egui::Id, text: &str) {
     let mut state = egui::text_edit::TextEditState::load(ctx, field_id).unwrap_or_default();
     let select_all = egui::text::CCursorRange::two(
         egui::text::CCursor::new(0),

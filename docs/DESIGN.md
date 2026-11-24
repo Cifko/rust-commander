@@ -23798,7 +23798,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     cross-checked a fresh `find_start`→`poll_find`→`Ended` run directly against a synchronous
     `walk::run` call, confirmed a second Alt+F7 genuinely leaves a mid-run search undisturbed,
     and confirmed Alt+F7 from the command line keeps its text. Reviewer: APPROVE. Tester: PASS.
-- [ ] T257 (F50): The Find Files window: form, buttons and status (F50.2-F50.5, F50.15, F50.17).
+- [x] T257 (F50): The Find Files window: form, buttons and status (F50.2-F50.5, F50.15, F50.17).
   - `ui/find_view.rs::show_window` without the results list's interaction. The list's area may
     show the rows read-only. Wire it into `ui/mod.rs` with `poll_find` and `main_focus_request`.
   - Headless tests through `CommanderApp::frame` (synthetic `RawInput`, embedded viewport):
@@ -23817,6 +23817,32 @@ hand check) needs the user's explicit permission, asked up front, before it star
     - Tab walks the enabled controls in F50.3's order and wraps.
   - Needs ux-reviewer APPROVE (layout, spacing, disabled states, texts).
   Deps: T256.
+  - **Done.** `ui/find_view.rs`'s `show_window` implemented per 5.27, without the results list's
+    own interaction (a read-only placeholder, per T258). Went through 3 rounds of both code
+    review and ux-reviewer review:
+    - Round 1 (both APPROVE-with-findings, no production bugs from the code reviewer): ux
+      MAJOR - the status block had no fixed height (0/1/2 lines depending on state), so the
+      results area visibly jumped 18-36px when a search started or ended; risky since the user
+      can click results mid-search (Q308) and the row under the pointer could change right as
+      it finishes. Fixed with a reserved 2-line-tall slot, the same technique the inline error
+      line already used. Code review's findings were all test-quality gaps (several required
+      tests weren't actually exercising the behavior they claimed) - all rewritten to check real
+      state via `read_response`/real synthetic pointer clicks. Also fixed: Start/Stop's button
+      width shifting Close sideways on label swap; the needle field not lining up with the
+      mask/root fields above it; fields ignoring the window's actual width.
+    - Round 2 (both CHANGES_REQUESTED, independently converging on the same MAJOR): moving the
+      needle field into the shared alignment grid had accidentally reordered the form, putting
+      `Containing:` above `Search in subfolders`/`archives` and breaking F50.4's required
+      Tab-order match to F50.3. Fixed by restructuring the grid into the exact F50.3 row order
+      while keeping the shared-edge alignment (empty first-column cells for the
+      checkbox-only rows). Also fixed a small checkbox-width formula that had copied a
+      `ComboBox` padding term that doesn't apply to egui's zero-margin `Checkbox` widget,
+      confirmed against the actual egui 0.36.2 source.
+    - Round 3: APPROVE from both, confirmed by measurement (not just reading the diff) that the
+      row order, Tab order, and every round-1 fix all held with no regressions. One non-blocking
+      test-strengthening note (the Tab-order test proved two separate chains rather than one
+      full strict sequence) closed by the tester.
+    Reviewer: APPROVE (round 3). Ux-reviewer: APPROVE (round 3). Tester: PASS.
 - [ ] T258 (F50): The results list, its keys, Go to, and KEY_HELP (F50.4, F50.14, F50.16, F50.18).
   - The focusable list widget, `show_rows`, the cursor, scroll-to-cursor, tooltips,
     `map_find_key` + `FindAction`, `find_move_cursor`, and the `Find Files window (Alt+F7)`
