@@ -24828,7 +24828,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     removing it and watching the existing async-context test panic with exactly the Tokio message
     the design predicts. This closes T263's filed follow-up finding together with T264.
 
-- [ ] T266 (F51): `src/connecting.rs`, `connect_logged`, and `FakeConnector` support (F51.3,
+- [x] T266 (F51): `src/connecting.rs`, `connect_logged`, and `FakeConnector` support (F51.3,
   F51.5; Q317, Q319).
   - Files to change, and no others:
     - `src/connecting.rs` (new);
@@ -24866,6 +24866,17 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
       - held and uncancellable: cancel has no effect until `release`;
       - a scripted error while held: still the scripted error after `release`.
   Deps: none (can run in parallel with T264/T265).
+  - **Done.** Implemented exactly as designed: `src/connecting.rs` (new; `ConnectLine`,
+    `ConnectLogEvent`, `ConnectReporter`, `format_line`, the three constants), `src/lib.rs`
+    (`pub mod connecting;`), `src/remote/mod.rs`'s provided `connect_logged` default body, and
+    `src/remote/localdir.rs`'s `FakeConnector` hold/cancel support (`hold`/`FakeHold`/`release`/
+    `set_uncancellable`/`was_unblocked`). `cargo build`/`test`/`clippy -D warnings`/`fmt --check`
+    clean; no new crate. Reviewer: APPROVE, with two MINOR findings (two tests strengthened to
+    assert the worker was genuinely parked before cancelling/releasing; a doc-comment wording
+    fix) - both fixed. Tester: PASS, with three independent throwaway probes (since removed)
+    proving a `ConnectReporter` is genuinely safe to clone across a real thread boundary, that
+    `FakeConnector::hold`'s wait loop never holds `state`'s lock while parked, and that an
+    uncancellable hold truly ignores cancel until release.
 
 - [ ] T267 (F51): Worker plumbing: lines and cancel checks in both workers (F51.3, F51.5; Q317,
   Q319).

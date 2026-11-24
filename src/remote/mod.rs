@@ -1741,6 +1741,33 @@ pub trait RemoteConnector: Send + Sync + 'static {
         auth: &AuthInput,
         trust: &KnownHosts,
     ) -> Result<Arc<dyn RemoteFs>, ConnectError>;
+
+    /// F51 (2.44, 5.28): the call `net::worker`/`remote::worker` use instead
+    /// of `connect` directly, so the Connecting view can show F51.3's log
+    /// lines and F51.5's Cancel can abandon the attempt. The default body
+    /// below only checks `reporter.is_cancelled()` up front (so an
+    /// already-cancelled request never even starts) and otherwise forwards
+    /// to `connect` unchanged - this is a *provided* method precisely so
+    /// that no existing `connect` implementor (`NoRemoteConnector`,
+    /// `remote::localdir::FakeConnector` before T266 overrode it, and any
+    /// future one) has to change just to keep compiling. `connect` itself
+    /// stays the call every other caller uses (fork, the transfer pool,
+    /// existing tests) and is never removed.
+    fn connect_logged(
+        &self,
+        server: &ServerKey,
+        auth: &AuthInput,
+        trust: &KnownHosts,
+        reporter: &crate::connecting::ConnectReporter,
+    ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
+        if reporter.is_cancelled() {
+            return Err(ConnectError::Other(
+                crate::connecting::CANCELLED_TEXT.to_string(),
+            ));
+        }
+        self.connect(server, auth, trust)
+    }
+
     fn shutdown(&self, budget: Duration);
 }
 
@@ -4095,5 +4122,46 @@ Remote servers are disabled in this build (no remote connector configured)."
             .expect("remove_tree");
 
         assert_eq!(lock(&fs.removed).clone(), vec!["/link".to_string()]);
+    }
+
+    // ---- RemoteConnector::connect_logged's default body (F51, T266) ------
+
+    #[test]
+    fn connect_logged_default_body_with_an_already_cancelled_reporter_never_calls_connect() {
+        use crate::connecting::{ConnectReporter, CANCELLED_TEXT};
+        use std::sync::atomic::AtomicBool;
+
+        let connector = NoRemoteConnector;
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let reporter = ConnectReporter::new(1, crate::app::Side::Left, cancel, tx, Arc::new(|| {}));
+
+        let server = ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "srv".to_string(),
+            host_shown: "srv".to_string(),
+            port: 22,
+        };
+        let err = match connector.connect_logged(
+            &server,
+            &AuthInput::None,
+            &KnownHosts::default(),
+            &reporter,
+        ) {
+            Ok(_) => panic!("expected an Err"),
+            Err(e) => e,
+        };
+
+        match err {
+            ConnectError::Other(text) => {
+                assert_eq!(text, CANCELLED_TEXT);
+                assert!(
+                    !text.contains("disabled in this build"),
+                    "connect_logged must not have forwarded to connect() at all: {text}"
+                );
+            }
+            other => panic!("expected ConnectError::Other(CANCELLED_TEXT), got {other:?}"),
+        }
     }
 }

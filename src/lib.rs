@@ -14,6 +14,7 @@ pub mod archive;
 pub mod cmdline;
 pub mod command;
 pub mod compare;
+pub mod connecting;
 pub mod crash_log;
 pub mod dnd;
 pub mod findfiles;

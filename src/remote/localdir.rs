@@ -10,8 +10,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use super::{
@@ -19,7 +21,13 @@ use super::{
     RemoteError, RemoteFs, RemoteKind, RemoteListing, RemoteMeta, RemotePath, RemoteWriter,
     ServerKey, SkipKind, Trust,
 };
+use crate::connecting::{ConnectReporter, CANCELLED_TEXT};
 use crate::net::{os_text, Credentials};
+
+/// How often [`FakeConnector::connect_logged`] polls a held endpoint's
+/// release flag and its reporter's cancel flag - mirrors the gate/poll idiom
+/// `teardown::join_within` and the other fakes in this test seam already use.
+const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// One call [`LocalDirFs`] recorded, for a test to assert against (the
 /// "records every call" part of 5.21's Test seam description). Also the key
@@ -429,6 +437,40 @@ struct FakeState {
     servers: HashMap<Endpoint, FakeServer>,
     connects: Vec<ConnectCall>,
     shutdowns: Vec<Duration>,
+    /// Set by [`FakeConnector::hold`]: while present and not yet released,
+    /// `connect_logged` for that endpoint waits (F51.5/T266).
+    holds: HashMap<Endpoint, Arc<AtomicBool>>,
+    /// Set by [`FakeConnector::set_uncancellable`]: while `true`, a held
+    /// `connect_logged` call for that endpoint ignores its reporter's cancel
+    /// flag and only ever ends via [`FakeHold::release`]/drop.
+    uncancellable: HashMap<Endpoint, bool>,
+    /// Set by `connect_logged` once a held wait for that endpoint ends
+    /// (released or cancelled), read back by [`FakeConnector::was_unblocked`].
+    unblocked: HashMap<Endpoint, bool>,
+}
+
+/// A held [`FakeConnector`] endpoint (F51.5/T266's hold-for-testing support):
+/// while this is alive and not yet [`release`](FakeHold::release)d, every
+/// `connect_logged` call for the endpoint it was created for
+/// ([`FakeConnector::hold`]) blocks. Dropping it releases the endpoint too,
+/// so a test does not have to remember to call `release` on every path
+/// (including a panicking one).
+pub struct FakeHold {
+    released: Arc<AtomicBool>,
+}
+
+impl FakeHold {
+    /// Lets every `connect_logged` call currently waiting (and any future
+    /// one) on this hold's endpoint continue.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for FakeHold {
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
 }
 
 /// A [`RemoteConnector`] over scripted [`LocalDirFs`] servers (5.21 "Test
@@ -518,10 +560,47 @@ impl FakeConnector {
     pub fn shutdowns(&self) -> Vec<Duration> {
         lock(&self.state).shutdowns.clone()
     }
+
+    /// Holds `key`: every `connect_logged` call made for it from now on
+    /// blocks until the returned [`FakeHold`] is released or dropped
+    /// (F51.5/T266). A later `hold` call for the same `key` only affects
+    /// calls that start waiting after it - a call already parked on an
+    /// earlier flag cloned that flag, so only the earlier `FakeHold` (not
+    /// the new one) can release it.
+    pub fn hold(&self, key: &Endpoint) -> FakeHold {
+        let released = Arc::new(AtomicBool::new(false));
+        lock(&self.state)
+            .holds
+            .insert(key.clone(), released.clone());
+        FakeHold { released }
+    }
+
+    /// From then on, a held `connect_logged` call for `key` ignores its
+    /// reporter's cancel flag entirely - it only ever continues once its
+    /// `FakeHold` is released (or dropped). `false` restores the normal
+    /// cancel-while-held behaviour.
+    pub fn set_uncancellable(&self, key: &Endpoint, value: bool) {
+        lock(&self.state).uncancellable.insert(key.clone(), value);
+    }
+
+    /// Whether a held wait for `key` has ended (released or cancelled) at
+    /// least once. `false` when `key` was never held, or is still waiting.
+    pub fn was_unblocked(&self, key: &Endpoint) -> bool {
+        lock(&self.state)
+            .unblocked
+            .get(key)
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
-impl RemoteConnector for FakeConnector {
-    fn connect(
+impl FakeConnector {
+    /// The host-key/credential/scripted-error logic `connect` always had,
+    /// unchanged by T266: used by [`RemoteConnector::connect_logged`]'s
+    /// override below, once any hold on the endpoint has been waited out.
+    /// Does not itself record the `ConnectCall` - `connect_logged` does
+    /// that once, up front, before a hold can block.
+    fn connect_rest(
         &self,
         server: &ServerKey,
         auth: &AuthInput,
@@ -532,11 +611,7 @@ impl RemoteConnector for FakeConnector {
             host: server.host.clone(),
             port: server.port,
         };
-        let mut state = lock(&self.state);
-        state.connects.push(ConnectCall {
-            server: server.clone(),
-            auth: auth.clone(),
-        });
+        let state = lock(&self.state);
         let Some(found) = state.servers.get(&endpoint) else {
             return Err(ConnectError::Unreachable("no such fake server".to_string()));
         };
@@ -570,6 +645,69 @@ impl RemoteConnector for FakeConnector {
         }
         found.fs.set_home(found.home.clone());
         Ok(found.fs.clone())
+    }
+}
+
+impl RemoteConnector for FakeConnector {
+    fn connect(
+        &self,
+        server: &ServerKey,
+        auth: &AuthInput,
+        trust: &KnownHosts,
+    ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
+        self.connect_logged(server, auth, trust, &ConnectReporter::silent())
+    }
+
+    /// F51/T266: records the `ConnectCall` and emits `Connecting to <host>
+    /// (fake)...`; if the endpoint is held ([`FakeConnector::hold`]), waits
+    /// (without holding `state`'s lock) for either the hold's release or -
+    /// unless the endpoint is marked [`FakeConnector::set_uncancellable`] -
+    /// the reporter's own cancel flag; then runs today's `connect` logic
+    /// unchanged ([`FakeConnector::connect_rest`]) and emits `Signed in
+    /// (fake).` on success.
+    fn connect_logged(
+        &self,
+        server: &ServerKey,
+        auth: &AuthInput,
+        trust: &KnownHosts,
+        reporter: &ConnectReporter,
+    ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
+        let endpoint = Endpoint {
+            scheme: server.scheme,
+            host: server.host.clone(),
+            port: server.port,
+        };
+        lock(&self.state).connects.push(ConnectCall {
+            server: server.clone(),
+            auth: auth.clone(),
+        });
+        reporter.line(format!("Connecting to {} (fake)...", server.host_shown));
+
+        let held = lock(&self.state).holds.get(&endpoint).cloned();
+        if let Some(released) = held {
+            loop {
+                if released.load(Ordering::SeqCst) {
+                    break;
+                }
+                let uncancellable = lock(&self.state)
+                    .uncancellable
+                    .get(&endpoint)
+                    .copied()
+                    .unwrap_or(false);
+                if !uncancellable && reporter.is_cancelled() {
+                    lock(&self.state).unblocked.insert(endpoint.clone(), true);
+                    return Err(ConnectError::Other(CANCELLED_TEXT.to_string()));
+                }
+                thread::sleep(HOLD_POLL_INTERVAL);
+            }
+            lock(&self.state).unblocked.insert(endpoint.clone(), true);
+        }
+
+        let result = self.connect_rest(server, auth, trust);
+        if result.is_ok() {
+            reporter.line("Signed in (fake).");
+        }
+        result
     }
 
     fn shutdown(&self, budget: Duration) {
@@ -1086,5 +1224,193 @@ mod tests {
             connector.shutdowns(),
             vec![Duration::from_secs(2), Duration::from_millis(500)]
         );
+    }
+
+    // ---- FakeConnector::connect_logged (F51/T266) --------------------------
+
+    /// A reporter with its own cancel flag and a receiver for its lines -
+    /// the test building block every case below starts from.
+    fn test_reporter() -> (
+        ConnectReporter,
+        Arc<AtomicBool>,
+        Receiver<crate::connecting::ConnectLogEvent>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reporter = ConnectReporter::new(
+            1,
+            crate::app::Side::Left,
+            cancel.clone(),
+            tx,
+            Arc::new(|| {}),
+        );
+        (reporter, cancel, rx)
+    }
+
+    /// Registers a fake `srv` endpoint over a throwaway `LocalDirFs`. None of
+    /// this file's `connect_logged` tests below ever touch the real
+    /// filesystem (no `list`/`stat`/...), so the backing temp directory is
+    /// fine to let go out of scope and be removed immediately - only the
+    /// `PathBuf` it hands to `LocalDirFs` matters here.
+    fn add_srv(connector: &FakeConnector) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let local_fs = Arc::new(LocalDirFs::new(root.path().to_path_buf()));
+        connector.add_server(endpoint("srv"), local_fs, RemotePath::root());
+    }
+
+    #[test]
+    fn connect_logged_not_held_emits_the_two_lines_then_ok() {
+        let connector = FakeConnector::new();
+        add_srv(&connector);
+        let (reporter, _cancel, rx) = test_reporter();
+
+        let result = connector.connect_logged(
+            &server_key("srv", "bob"),
+            &AuthInput::None,
+            &known_hosts(),
+            &reporter,
+        );
+        assert!(result.is_ok());
+
+        let first = rx.recv().expect("first line");
+        let second = rx.recv().expect("second line");
+        assert_eq!(first.line.text, "Connecting to srv (fake)...");
+        assert_eq!(second.line.text, "Signed in (fake).");
+    }
+
+    #[test]
+    fn connect_logged_held_blocks_until_release_then_succeeds() {
+        let connector = Arc::new(FakeConnector::new());
+        add_srv(&connector);
+        let hold = connector.hold(&endpoint("srv"));
+        let (reporter, _cancel, _rx) = test_reporter();
+
+        let connector_in_thread = connector.clone();
+        let reporter_in_thread = reporter.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = connector_in_thread.connect_logged(
+                &server_key("srv", "bob"),
+                &AuthInput::None,
+                &known_hosts(),
+                &reporter_in_thread,
+            );
+            let _ = done_tx.send(result.is_ok());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "connect_logged must still be blocked on the hold"
+        );
+        hold.release();
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("connect_logged finished within 1 s of release"));
+    }
+
+    #[test]
+    fn connect_logged_held_then_cancelled_returns_cancelled_text_and_sets_unblocked() {
+        let connector = Arc::new(FakeConnector::new());
+        add_srv(&connector);
+        let _hold = connector.hold(&endpoint("srv"));
+        let (reporter, cancel, _rx) = test_reporter();
+
+        let connector_in_thread = connector.clone();
+        let reporter_in_thread = reporter.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = connector_in_thread.connect_logged(
+                &server_key("srv", "bob"),
+                &AuthInput::None,
+                &known_hosts(),
+                &reporter_in_thread,
+            );
+            let _ = done_tx.send(result);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "connect_logged must still be blocked on the hold before it is cancelled"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        let result = done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("connect_logged returned within 200 ms of being cancelled");
+        match result {
+            Ok(_) => panic!("expected an Err"),
+            Err(ConnectError::Other(text)) => assert_eq!(text, CANCELLED_TEXT),
+            Err(other) => panic!("expected ConnectError::Other(CANCELLED_TEXT), got {other:?}"),
+        }
+        assert!(connector.was_unblocked(&endpoint("srv")));
+    }
+
+    #[test]
+    fn connect_logged_held_and_uncancellable_ignores_cancel_until_release() {
+        let connector = Arc::new(FakeConnector::new());
+        add_srv(&connector);
+        let hold = connector.hold(&endpoint("srv"));
+        connector.set_uncancellable(&endpoint("srv"), true);
+        // Already cancelled from the start - must still have no effect.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let reporter = ConnectReporter::new(1, crate::app::Side::Left, cancel, tx, Arc::new(|| {}));
+
+        let connector_in_thread = connector.clone();
+        let reporter_in_thread = reporter.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = connector_in_thread.connect_logged(
+                &server_key("srv", "bob"),
+                &AuthInput::None,
+                &known_hosts(),
+                &reporter_in_thread,
+            );
+            let _ = done_tx.send(result.is_ok());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "an uncancellable hold must ignore the cancel flag"
+        );
+        hold.release();
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("connect_logged finished within 1 s of release"));
+    }
+
+    #[test]
+    fn connect_logged_held_then_released_still_returns_a_scripted_error() {
+        let connector = Arc::new(FakeConnector::new());
+        add_srv(&connector);
+        connector.script_error(&endpoint("srv"), Some(ConnectError::Timeout));
+        let hold = connector.hold(&endpoint("srv"));
+        let (reporter, _cancel, _rx) = test_reporter();
+
+        let connector_in_thread = connector.clone();
+        let reporter_in_thread = reporter.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = connector_in_thread.connect_logged(
+                &server_key("srv", "bob"),
+                &AuthInput::None,
+                &known_hosts(),
+                &reporter_in_thread,
+            );
+            let _ = done_tx.send(result);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "connect_logged must still be blocked on the hold before it is released"
+        );
+        hold.release();
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("connect_logged returned");
+        match result {
+            Ok(_) => panic!("expected an Err"),
+            Err(ConnectError::Timeout) => {}
+            Err(other) => panic!("expected ConnectError::Timeout, got {other:?}"),
+        }
     }
 }
