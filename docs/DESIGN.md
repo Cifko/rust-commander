@@ -23375,7 +23375,7 @@ egui-free. Q276-Q288 are the designer's judgment calls and stand until the user 
 Q279 (Shift+click in the inactive panel), Q284 (files only) and Q286 (the keypad minus) are the
 ones most worth confirming with the user, since each could reasonably go the other way.
 
-- [ ] T246 (F47, F48): The egui-free side of the two clicks.
+- [x] T246 (F47, F48): The egui-free side of the two clicks.
   - `PanelState::mark_range` and `AppState::click_background` / `shift_click_row`, as 5.26
     describes.
   - Unit tests for `mark_range` (`panel.rs`): both directions, `a == b`, a range over `[..]`, an
@@ -23392,6 +23392,16 @@ ones most worth confirming with the user, since each could reasonably go the oth
       changes.
   - No `src/ui/**` changes.
   Deps: none.
+  - **Done.** `PanelState::mark_range` and `AppState::click_background`/`shift_click_row`
+    implemented exactly as 5.26 describes, with every listed test. Review round 1 found 1 MAJOR
+    (the dialog-guard test in `tests/app.rs` called both new methods in states where a missing
+    guard couldn't be observed - fixed by targeting the inactive side for `click_background` and
+    the active side for `shift_click_row`, where a missing guard would actually show) and 1
+    MINOR (`mark_range` had no upper bound, so an out-of-range caller could loop far past the
+    panel - fixed with a clamp to `entries.len() - 1` and an empty-panel early return). Both
+    fixes re-reviewed and tested; the tester additionally reverted each guard by hand to confirm
+    the fixed test genuinely fails without it, then confirmed `mark_range(0, 999_999)` completes
+    instantly with no panic. Reviewer: APPROVE. Tester: PASS.
 - [ ] T247 (F47, F48): Wire both clicks into the panels (F47.1-F47.5, F48.1-F48.6).
   - `ui/panel_view.rs`: `PanelClick::ShiftMark`/`Background`, `click_outcome`'s `shift_held`,
     and the empty area's `clicked()`, as 5.26 describes. Update the F46.14 comment.

@@ -412,6 +412,25 @@ impl PanelState {
         }
     }
 
+    /// F48.1: marks every row from `min(a, b)` to `max(a, b)`, both
+    /// included, via `set_mark_at`, which already skips `[..]` and any
+    /// out-of-range index on its own (the same guards `mark_and_move` relies
+    /// on), so a range over `[..]` or past the end of the listing is safe
+    /// as-is. Rows are only ever set to marked, never toggled or unmarked -
+    /// a row already marked (inside or outside the range) stays marked
+    /// (F48.1/Q277). Never moves the cursor; the caller (`AppState::
+    /// shift_click_row`) does that itself.
+    pub fn mark_range(&mut self, a: usize, b: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let lo = a.min(b);
+        let hi = a.max(b).min(self.entries.len() - 1);
+        for row in lo..=hi {
+            self.set_mark_at(row, true);
+        }
+    }
+
     /// Applies one Shift+movement key press's sweep step (F7.1-F7.3) to the
     /// active panel and then moves the cursor exactly like
     /// `move_cursor(delta)` (clamped, no wrap-around, F1.8): every row the
@@ -585,6 +604,114 @@ mod tests {
             modified: None,
             hidden: false,
         }
+    }
+
+    fn parent_entry() -> Entry {
+        Entry {
+            name: "..".to_string(),
+            kind: EntryKind::Parent,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }
+    }
+
+    /// F48.1: `mark_range` marks every row in `a..=b` when `a < b`, and
+    /// leaves marks outside the range untouched.
+    #[test]
+    fn mark_range_marks_forward() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![
+            file_entry("a.txt"),
+            file_entry("b.txt"),
+            file_entry("c.txt"),
+            file_entry("d.txt"),
+        ];
+        panel.cursor = 1;
+
+        panel.mark_range(1, 3);
+
+        assert!(!panel.is_marked(0));
+        assert!(panel.is_marked(1));
+        assert!(panel.is_marked(2));
+        assert!(panel.is_marked(3));
+        assert_eq!(panel.cursor, 1, "mark_range never moves the cursor");
+    }
+
+    /// F48.1: the same, given the endpoints in the other order (`a > b`) -
+    /// `mark_range` marks `min(a, b)..=max(a, b)` either way.
+    #[test]
+    fn mark_range_marks_backward() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![
+            file_entry("a.txt"),
+            file_entry("b.txt"),
+            file_entry("c.txt"),
+            file_entry("d.txt"),
+        ];
+        panel.cursor = 2;
+
+        panel.mark_range(3, 1);
+
+        assert!(!panel.is_marked(0));
+        assert!(panel.is_marked(1));
+        assert!(panel.is_marked(2));
+        assert!(panel.is_marked(3));
+        assert_eq!(panel.cursor, 2, "mark_range never moves the cursor");
+    }
+
+    /// F48.1's "Shift+click on the cursor row itself marks that row only":
+    /// `a == b` marks exactly that one row.
+    #[test]
+    fn mark_range_with_equal_endpoints_marks_one_row() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![file_entry("a.txt"), file_entry("b.txt")];
+
+        panel.mark_range(1, 1);
+
+        assert!(!panel.is_marked(0));
+        assert!(panel.is_marked(1));
+    }
+
+    /// F48.1's "`[..]` is skipped. It never gets marked": a range that
+    /// includes row 0 (`[..]`) marks every other row in range but not it.
+    #[test]
+    fn mark_range_skips_the_parent_row() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![parent_entry(), file_entry("a.txt"), file_entry("b.txt")];
+
+        panel.mark_range(0, 2);
+
+        assert!(!panel.is_marked(0));
+        assert!(panel.is_marked(1));
+        assert!(panel.is_marked(2));
+    }
+
+    /// An end past the last row is simply clamped away by `set_mark_at`'s
+    /// own out-of-range guard - no panic, and every in-range row still gets
+    /// marked.
+    #[test]
+    fn mark_range_with_an_out_of_range_end_marks_only_the_rows_that_exist() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![file_entry("a.txt"), file_entry("b.txt")];
+
+        panel.mark_range(0, 50);
+
+        assert!(panel.is_marked(0));
+        assert!(panel.is_marked(1));
+    }
+
+    /// An empty panel has no rows to mark: `mark_range` is a no-op, not a
+    /// panic.
+    #[test]
+    fn mark_range_on_an_empty_panel_does_nothing() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries.clear();
+        assert!(panel.entries.is_empty());
+
+        panel.mark_range(0, 3);
+
+        assert_eq!(panel.cursor, 0);
     }
 
     /// T200 review BLOCKER B4: `target_names()` must give back a tricky

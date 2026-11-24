@@ -901,11 +901,352 @@ fn mouse_methods_are_ignored_while_a_dialog_is_open() {
     state.click_row(Side::Right, 1);
     state.ctrl_click_row(Side::Left, 1);
     state.double_click_row(Side::Right, 0);
+    // T246 (F47.5/F48.6): `click_background`/`shift_click_row` must not
+    // change anything at all while a modal dialog is open, exactly like
+    // every other mouse method above. Left is the active side here
+    // (`active_before`), so these two calls are deliberately aimed where a
+    // missing guard would actually show up: `click_background` targets the
+    // *inactive* Right side (a missing guard would flip `active` to Right),
+    // and `shift_click_row` targets the *active* Left side (a missing guard
+    // would mark a range and move the cursor, rather than falling back to
+    // `click_row`'s own already-guarded path).
+    state.click_background(Side::Right);
+    state.shift_click_row(Side::Left, 2);
 
     assert_eq!(state.active, active_before);
     assert_eq!(state.left.cursor, left_cursor_before);
     assert_eq!(state.right.cursor, right_cursor_before);
     assert!(!state.left.is_marked(1));
+    assert!(!state.left.is_marked(2));
+    assert!(
+        !state.right.is_marked(1),
+        "a leaking shift_click_row must not mark anything while a dialog is open"
+    );
+}
+
+// ---- T246 (F47, F48): click_background / shift_click_row ----
+
+/// F48.8's fixture: the left panel active, showing rows `0:[..] 1:[docs]
+/// 2:a.txt 3:b.jpg 4:c.JPG 5:d.png 6:e`, no marks. The right panel has a few
+/// plain files too, for the tests that click its rows.
+fn f48_example_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(left_dir.path().join("docs")).expect("mkdir docs");
+    for name in ["a.txt", "b.jpg", "c.JPG", "d.png", "e"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    for name in ["p", "q", "r", "s"] {
+        File::create(right_dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let state = AppState::new(left, right);
+    assert_eq!(
+        state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["..", "docs", "a.txt", "b.jpg", "c.JPG", "d.png", "e"],
+        "sanity: fixture must match F48.8's row layout exactly"
+    );
+    (left_dir, right_dir, state)
+}
+
+/// F48.8, example 1: cursor 2 (`a.txt`), Shift+click `d.png` (5): rows
+/// 2-5 are marked and the cursor is on 5.
+#[test]
+fn f48_8_example_1_shift_click_marks_a_forward_range_and_moves_the_cursor() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 2;
+
+    state.shift_click_row(Side::Left, 5);
+
+    for row in 2..=5 {
+        assert!(state.left.is_marked(row), "row {row} must be marked");
+    }
+    assert!(!state.left.is_marked(0));
+    assert!(!state.left.is_marked(1));
+    assert!(!state.left.is_marked(6));
+    assert_eq!(state.left.cursor, 5);
+}
+
+/// F48.8, example 2: cursor 5, Shift+click `[docs]` (1): rows 1-5 are
+/// marked, `[docs]` included, and the cursor is on 1.
+#[test]
+fn f48_8_example_2_shift_click_marks_a_backward_range_including_a_directory() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 5;
+
+    state.shift_click_row(Side::Left, 1);
+
+    assert!(!state.left.is_marked(0), "`[..]` must never be marked");
+    for row in 1..=5 {
+        assert!(state.left.is_marked(row), "row {row} must be marked");
+    }
+    assert!(!state.left.is_marked(6));
+    assert_eq!(state.left.cursor, 1);
+}
+
+/// F48.8, example 3: cursor 0 (`[..]`), Shift+click `a.txt` (2): `[docs]`
+/// and `a.txt` are marked, and `[..]` is not.
+#[test]
+fn f48_8_example_3_shift_click_from_the_parent_row_skips_it() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 0;
+
+    state.shift_click_row(Side::Left, 2);
+
+    assert!(!state.left.is_marked(0), "`[..]` must never be marked");
+    assert!(state.left.is_marked(1), "[docs]");
+    assert!(state.left.is_marked(2), "a.txt");
+    assert_eq!(state.left.cursor, 2);
+}
+
+/// F48.8, example 4: cursor 2 with `b.jpg` already marked, Shift+click
+/// `c.JPG` (4): `a.txt`, `b.jpg`, `c.JPG` are marked. `b.jpg` stays marked
+/// (never toggled, Q277).
+#[test]
+fn f48_8_example_4_shift_click_keeps_an_existing_mark_inside_the_range() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.toggle_mark_at(3); // b.jpg marked beforehand
+    state.left.cursor = 2;
+
+    state.shift_click_row(Side::Left, 4);
+
+    assert!(state.left.is_marked(2), "a.txt");
+    assert!(state.left.is_marked(3), "b.jpg stays marked");
+    assert!(state.left.is_marked(4), "c.JPG");
+    assert!(!state.left.is_marked(0));
+    assert!(!state.left.is_marked(1));
+    assert!(!state.left.is_marked(5));
+    assert!(!state.left.is_marked(6));
+    assert_eq!(state.left.cursor, 4);
+}
+
+/// F48.8, example 5: cursor 2 with `e` marked, Shift+click `b.jpg` (3):
+/// `a.txt` and `b.jpg` are marked, and `e` (outside the range) stays
+/// marked.
+#[test]
+fn f48_8_example_5_shift_click_keeps_an_existing_mark_outside_the_range() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.toggle_mark_at(6); // e marked beforehand
+    state.left.cursor = 2;
+
+    state.shift_click_row(Side::Left, 3);
+
+    assert!(state.left.is_marked(2), "a.txt");
+    assert!(state.left.is_marked(3), "b.jpg");
+    assert!(state.left.is_marked(6), "e stays marked");
+    assert!(!state.left.is_marked(0));
+    assert!(!state.left.is_marked(1));
+    assert!(!state.left.is_marked(4));
+    assert!(!state.left.is_marked(5));
+    assert_eq!(state.left.cursor, 3);
+}
+
+/// F48.8, example 6: cursor 2, Shift+click `d.png` (5), then Shift+click
+/// `b.jpg` (3): the first click marks rows 2-5 and the cursor lands on 5;
+/// the second click marks rows 3-5 (already marked) and the cursor lands on
+/// 3 - nothing is ever unmarked, and row 2 (outside the second range) stays
+/// marked (F48.2's "the anchor is always the cursor row at the moment of
+/// the click").
+#[test]
+fn f48_8_example_6_a_second_shift_click_extends_from_the_new_anchor_and_unmarks_nothing() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 2;
+
+    state.shift_click_row(Side::Left, 5);
+    assert_eq!(state.left.cursor, 5);
+    for row in 2..=5 {
+        assert!(state.left.is_marked(row), "row {row} after the first click");
+    }
+
+    state.shift_click_row(Side::Left, 3);
+
+    assert_eq!(state.left.cursor, 3);
+    for row in 2..=5 {
+        assert!(
+            state.left.is_marked(row),
+            "row {row} must still be marked after the second click"
+        );
+    }
+    assert!(!state.left.is_marked(0));
+    assert!(!state.left.is_marked(1));
+    assert!(!state.left.is_marked(6));
+}
+
+/// F48.8, example 7: cursor 3, Shift+click `b.jpg` (3) - the cursor row
+/// itself - marks only that row.
+#[test]
+fn f48_8_example_7_shift_click_on_the_cursor_row_itself_marks_only_that_row() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 3;
+
+    state.shift_click_row(Side::Left, 3);
+
+    assert!(state.left.is_marked(3));
+    for row in [0, 1, 2, 4, 5, 6] {
+        assert!(!state.left.is_marked(row), "row {row} must stay unmarked");
+    }
+    assert_eq!(state.left.cursor, 3);
+}
+
+/// F48.8, example 8 / F48.3: the right panel is inactive with its cursor on
+/// row 1. Shift+click its row 4: the right panel becomes active, its
+/// cursor is on 4, and nothing is marked in either panel.
+#[test]
+fn f48_8_example_8_shift_click_on_the_inactive_panel_acts_like_a_plain_click() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.right.cursor = 1;
+    let left_cursor_before = state.left.cursor;
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+
+    state.shift_click_row(Side::Right, 4);
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "F48.3: Shift+click on the inactive panel activates it"
+    );
+    assert_eq!(state.right.cursor, 4);
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(
+        state.left.summary().marked_files + state.left.summary().marked_dirs,
+        0
+    );
+    assert_eq!(
+        state.right.summary().marked_files + state.right.summary().marked_dirs,
+        0,
+        "F48.3: no marks change on the panel being activated"
+    );
+}
+
+/// F48.5: in a share list, Shift+click acts as a plain click - the panel
+/// becomes active and the cursor moves, but nothing can be marked.
+#[test]
+fn shift_click_row_in_a_share_list_acts_as_a_plain_click() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line(net.state.active);
+    await_result(&mut net, 1);
+    let row = row_named(&net.state, Side::Left, "private");
+
+    net.state.shift_click_row(Side::Left, row);
+
+    assert_eq!(net.state.active, Side::Left);
+    assert_eq!(net.state.left.cursor, row);
+    assert_eq!(
+        net.state.left.summary().marked_files + net.state.left.summary().marked_dirs,
+        0,
+        "F48.5: nothing can be marked in a share list"
+    );
+}
+
+/// F48.1/F7.4: `shift_click_row` ends whatever Shift sweep is in progress,
+/// so a `Select*` command right after it starts a fresh sweep instead of
+/// reusing the ended one's `s` - the same proof `click_row_ends_the_shift_
+/// sweep_so_the_next_select_recomputes_s` gives for a plain click.
+#[test]
+fn shift_click_row_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown); // sweep: s = true; marks a, cursor -> 2
+    assert!(state.left.is_marked(1));
+
+    // Shift+click on the active panel's own cursor row (b, row 2): F48.1's
+    // "r == c" case marks just that row, on top of ending the sweep.
+    state.shift_click_row(Side::Left, 2);
+    assert!(state.left.is_marked(2), "sanity: the shift-click marked b");
+
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(2),
+        "shift_click_row must have ended the sweep, so this SelectDown \
+         recomputes s fresh (row 2 is now marked, so s = false) instead of \
+         reusing the previous sweep's s = true"
+    );
+}
+
+/// F48.1/F8.11: `shift_click_row` on the active panel closes an open quick
+/// search, like every other mouse click.
+#[test]
+fn shift_click_row_closes_an_open_quick_search() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some(), "sanity: the search opened");
+
+    state.shift_click_row(Side::Left, 5);
+
+    assert!(
+        state.search.is_none(),
+        "F8.11: a Shift+click must close an open quick search"
+    );
+}
+
+/// F47.2/F47.6: a click on the empty area of the *inactive* panel activates
+/// it, and leaves both panels' cursors and marks exactly as they were.
+#[test]
+fn click_background_on_the_inactive_panel_activates_it_without_moving_cursor_or_marks() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 2;
+    state.left.toggle_mark_at(2); // a.txt marked, as in F47.6's example
+    state.right.cursor = 1;
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Right, "sanity: right is now active");
+
+    state.click_background(Side::Left);
+
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "F47.2: the empty-area click activates that panel"
+    );
+    assert_eq!(state.left.cursor, 2, "F47.2: the cursor never moves");
+    assert!(state.left.is_marked(2), "F47.2: marks never change");
+    assert_eq!(
+        state.right.cursor, 1,
+        "the other panel's cursor is unchanged"
+    );
+    assert_eq!(
+        state.right.summary().marked_files + state.right.summary().marked_dirs,
+        0
+    );
+}
+
+/// F47.4/F47.6: a click on the empty area of the panel that is already
+/// active leaves it active, closes an open quick search, and changes
+/// nothing else.
+#[test]
+fn click_background_on_the_already_active_panel_closes_the_quick_search_and_changes_nothing_else() {
+    let (_left, _right, mut state) = f48_example_state();
+    state.left.cursor = 2;
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some(), "sanity: the search opened");
+    let cursor_before = state.left.cursor;
+
+    state.click_background(Side::Left);
+
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "F47.4: already active, stays active"
+    );
+    assert!(
+        state.search.is_none(),
+        "F8.11: the empty-area click closes an open quick search"
+    );
+    assert_eq!(
+        state.left.cursor, cursor_before,
+        "F47.2: the cursor never moves"
+    );
+    assert_eq!(
+        state.left.summary().marked_files + state.left.summary().marked_dirs,
+        0
+    );
 }
 
 // ---- T8: drive combo (F1.15) ----

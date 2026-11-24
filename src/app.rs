@@ -3964,6 +3964,52 @@ impl AppState {
         }
     }
 
+    /// F47.2: a click on `side` panel's empty area - exactly the "activate"
+    /// half of a plain row click (`activate_panel`, F1.10), and nothing
+    /// else: the cursor does not move in either panel, and marks never
+    /// change. Ignored while a dialog is open, like `click_row`. Unlike
+    /// `click_row`, this never checks `share_list_server` or the panel's
+    /// entries - there is nothing here that a share list or an empty panel
+    /// needs to special-case (F47.5).
+    pub fn click_background(&mut self, side: Side) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.activate_panel(side);
+    }
+
+    /// Shift+click on row `row` of `side`'s panel (`PanelClick::ShiftMark`,
+    /// F48). Ignored while a dialog is open, like `click_row`.
+    ///
+    /// On the inactive panel, or in a share list (F48.3/F48.5), this acts
+    /// exactly like a plain click: `side`'s cursor moves to `row` and it
+    /// becomes active, but no mark changes anywhere - note this is read
+    /// *before* `self.active` changes, so a Shift+click that activates a
+    /// panel never also marks on that same click.
+    ///
+    /// Otherwise (a Shift+click on the already-active panel, F48.1/F48.2):
+    /// activates `side` (ending the sweep and closing the search, F7.4/
+    /// F8.11), then marks every row from the cursor's position at the
+    /// moment of the click to `row`, both included (`PanelState::
+    /// mark_range`), and moves the cursor to `row` (clamped, as `click_row`
+    /// does for an empty panel).
+    pub fn shift_click_row(&mut self, side: Side, row: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.active != side || self.share_list_server(side).is_some() {
+            self.click_row(side, row);
+            return;
+        }
+        self.activate_panel(side);
+        let panel = self.panel_mut(side);
+        let cursor = panel.cursor;
+        panel.mark_range(cursor, row);
+        if !panel.entries.is_empty() {
+            panel.cursor = row.min(panel.entries.len() - 1);
+        }
+    }
+
     /// F39.3 (T174): a drop of `paths` on `side`'s panel - `ui/mod.rs` (T175)
     /// calls this once it has hit-tested the OS drop onto a panel. Ignored
     /// while a dialog is open (F39.4: "the drop is not kept for later").
