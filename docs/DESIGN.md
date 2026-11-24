@@ -23425,7 +23425,7 @@ ones most worth confirming with the user, since each could reasonably go the oth
     - a Ctrl+Shift+click toggles one mark (Ctrl wins);
     - a Shift+press that moves past the drag threshold marks nothing.
   Deps: T246.
-- [ ] T248 (F49): `src/mask.rs`, `NameMask` (F49.5).
+- [x] T248 (F49): `src/mask.rs`, `NameMask` (F49.5).
   - `pub mod mask;` in `lib.rs`, and `NameMask::parse`/`matches` as 5.26 describes. No new
     dependency and no `regex`.
   - Unit tests:
@@ -23441,6 +23441,15 @@ ones most worth confirming with the user, since each could reasonably go the oth
     - a long name against `*a*a*a*a*b` returns promptly (no exponential backtracking).
   - No `src/ui/**` changes.
   Deps: none.
+  - **Done.** `src/mask.rs`'s `NameMask::parse`/`matches` implemented as a hand-written ~25-line
+    two-index backtracking glob matcher, no new crate. Review round 1 found 1 MAJOR: the
+    literal/`?` branch was checked before the `*` branch, so a `*` in the mask was read as plain
+    text whenever the name happened to have a literal `*` at that same position (Windows names
+    can't contain `*`, but this app's remote/SFTP panels can list Unix names that do) - fixed by
+    checking `*` first unconditionally. Reviewer re-confirmed the fix by hand-tracing the
+    backtracking state machine; tester independently wrote a separate acceptance test file
+    against the public API re-proving the fix and every F49.5 example. Reviewer: APPROVE.
+    Tester: PASS.
 - [ ] T249 (F49): The `AppState` side of Num+/Num- (F49.2, F49.6, F49.7).
   - `PanelState::set_marks_matching`, `Command::MarkGroup`/`UnmarkGroup`, `Dialog::MarkGroup`,
     `last_group_mask`, the dispatch and `confirm_dialog`/`cancel_dialog` arms, and the

@@ -21,6 +21,7 @@ pub mod fs;
 pub mod icons;
 pub mod jobs;
 pub mod launch;
+pub mod mask;
 pub mod net;
 pub mod ops;
 pub mod panel;
