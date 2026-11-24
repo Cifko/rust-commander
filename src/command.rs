@@ -234,4 +234,14 @@ pub enum Command {
     /// an empty target set, exactly as F5/F6 do for `Command::Copy`/
     /// `Command::Move`.
     Pack,
+    /// F49.1: Num+ (exact `Modifiers::NONE`, the keypad key only, Q286).
+    /// `ui/keys.rs::map_key` maps it from T250 onward. `AppState::dispatch`
+    /// opens `Dialog::MarkGroup { mark: true, .. }` (the `Mark files`
+    /// dialog, F49.3) prefilled with `last_group_mask` (F49.7), after
+    /// F49.2's share-list refusal.
+    MarkGroup,
+    /// F49.1: Num- (Q286's keypad-or-US-main-row key). The same as
+    /// `MarkGroup`, but opens `Dialog::MarkGroup { mark: false, .. }` (the
+    /// `Unmark files` dialog).
+    UnmarkGroup,
 }

@@ -23467,7 +23467,7 @@ ones most worth confirming with the user, since each could reasonably go the oth
     backtracking state machine; tester independently wrote a separate acceptance test file
     against the public API re-proving the fix and every F49.5 example. Reviewer: APPROVE.
     Tester: PASS.
-- [ ] T249 (F49): The `AppState` side of Num+/Num- (F49.2, F49.6, F49.7).
+- [x] T249 (F49): The `AppState` side of Num+/Num- (F49.2, F49.6, F49.7).
   - `PanelState::set_marks_matching`, `Command::MarkGroup`/`UnmarkGroup`, `Dialog::MarkGroup`,
     `last_group_mask`, the dispatch and `confirm_dialog`/`cancel_dialog` arms, and the
     share-list block, as 5.26 describes. `Dialog`'s hand-written `Debug` gets its arm.
@@ -23484,6 +23484,20 @@ ones most worth confirming with the user, since each could reasonably go the oth
     - the inactive panel's marks are never touched.
   - No `src/ui/**` changes.
   Deps: T248.
+  - **Done.** `PanelState::set_marks_matching`, `Command::MarkGroup`/`UnmarkGroup`,
+    `Dialog::MarkGroup`, `last_group_mask` and the dispatch/`confirm_dialog`/`cancel_dialog` arms
+    implemented exactly as 5.26 describes, with every listed test. Deviation from "No
+    `src/ui/**` changes": a new `Dialog` variant forces `ui/dialogs.rs`'s three deliberately
+    exhaustive matches (`is_live_text_field`, `has_live_text_field`, `show`, T124) to gain an
+    arm, the same way `Dialog::Pack` did in T235/T236 - added only interim/deferred arms
+    (`show()` returns `None`, drawing nothing; the field id matches 5.26's final spec) with
+    nothing in `src/ui/keys.rs`/`ui/mod.rs`/`ui/panel_view.rs` yet able to construct
+    `MarkGroup`/`UnmarkGroup`, so the dialog is confirmed unreachable from the real UI until
+    T250. Both reviewer and ux-reviewer independently confirmed this is dead-but-safe code and
+    genuinely matches the `Dialog::Pack` precedent. Tester additionally confirmed
+    `set_marks_matching` is a plain "set" (not cumulative toggling) across two different masks,
+    and that an invalid mask genuinely keeps the dialog open via `confirm_dialog`. Reviewer:
+    APPROVE. Ux-reviewer: APPROVE. Tester: PASS.
 - [ ] T250 (F49): Num+/Num- keys, the dialog, and the F1 list (F49.1, F49.3, F49.4, F49.9).
   - `ui/keys.rs` (`map_key`'s two entries, `is_numpad_group_key`), `ui/mod.rs`
     (`handle_panel_keyboard`'s keypad gate, search-branch swallow and typed-character swallow),

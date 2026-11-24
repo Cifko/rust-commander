@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::archive::ArchiveIndex;
 use crate::format::PanelSummary;
 use crate::fs::{read_dir, sort_entries_by, Entry, EntryKind, ListError, SortOrder};
+use crate::mask::NameMask;
 use crate::remote::{RemoteLoc, SkipKind};
 
 /// Where the cursor goes after a listing is applied (F1.10, F1.16).
@@ -431,6 +432,27 @@ impl PanelState {
         }
     }
 
+    /// F49.6: sets (not toggles) the mark on every row that is a file
+    /// (`EntryKind::File`) and whose name matches `mask`, to `marked`.
+    /// Folders and `[..]` are never touched (Q284), and only the rows
+    /// currently listed are considered - subfolders are not looked into and
+    /// the file system is not read (Q285). Marks on rows that do not match
+    /// are left exactly as they were. Never moves the cursor. Returns how
+    /// many rows matched (for tests only; nothing in the UI shows it).
+    pub fn set_marks_matching(&mut self, mask: &NameMask, marked: bool) -> usize {
+        let matching: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.kind == EntryKind::File && mask.matches(&entry.name))
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in &matching {
+            self.set_mark_at(*idx, marked);
+        }
+        matching.len()
+    }
+
     /// Applies one Shift+movement key press's sweep step (F7.1-F7.3) to the
     /// active panel and then moves the cursor exactly like
     /// `move_cursor(delta)` (clamped, no wrap-around, F1.8): every row the
@@ -616,6 +638,16 @@ mod tests {
         }
     }
 
+    fn dir_entry(name: &str) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }
+    }
+
     /// F48.1: `mark_range` marks every row in `a..=b` when `a < b`, and
     /// leaves marks outside the range untouched.
     #[test]
@@ -712,6 +744,110 @@ mod tests {
         panel.mark_range(0, 3);
 
         assert_eq!(panel.cursor, 0);
+    }
+
+    /// F49.6/F49.8: `*.jpg` marks every matching file, is case-insensitive,
+    /// never touches folders or `[..]`, leaves non-matching files alone, and
+    /// never moves the cursor.
+    #[test]
+    fn set_marks_matching_marks_only_matching_files() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![
+            parent_entry(),
+            dir_entry("docs"),
+            file_entry("a.txt"),
+            file_entry("b.jpg"),
+            file_entry("c.JPG"),
+            file_entry("d.png"),
+            file_entry("e"),
+            file_entry("photo[1].jpg"),
+        ];
+        panel.cursor = 2;
+
+        let mask = NameMask::parse("*.jpg").expect("valid mask");
+        let n = panel.set_marks_matching(&mask, true);
+
+        assert_eq!(n, 3);
+        assert!(!panel.is_marked(0), "[..] is never marked");
+        assert!(!panel.is_marked(1), "folders are never marked");
+        assert!(!panel.is_marked(2));
+        assert!(panel.is_marked(3));
+        assert!(panel.is_marked(4), "matching is case-insensitive");
+        assert!(!panel.is_marked(5));
+        assert!(!panel.is_marked(6));
+        assert!(panel.is_marked(7));
+        assert_eq!(panel.cursor, 2, "set_marks_matching never moves the cursor");
+    }
+
+    /// F49.6's "set, not toggled": unmarking only clears the rows that
+    /// match, and leaves rows that are marked but don't match (such as a
+    /// folder marked by Insert) untouched.
+    #[test]
+    fn set_marks_matching_unmarks_only_matching_files_and_leaves_others() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![dir_entry("docs"), file_entry("a.txt"), file_entry("b.jpg")];
+        panel.set_mark_at(0, true);
+        panel.set_mark_at(1, true);
+        panel.set_mark_at(2, true);
+
+        let mask = NameMask::parse("*.jpg").expect("valid mask");
+        let n = panel.set_marks_matching(&mask, false);
+
+        assert_eq!(n, 1);
+        assert!(panel.is_marked(0), "the folder's own mark is untouched");
+        assert!(
+            panel.is_marked(1),
+            "a non-matching file's mark is untouched"
+        );
+        assert!(!panel.is_marked(2));
+    }
+
+    /// F49.6's "set, not toggled" also holds across two separate calls with
+    /// different masks: marking `*.txt` and then marking `*.jpg` leaves both
+    /// groups marked (the second call never clears what the first one set),
+    /// and a third call re-marking `*.txt` - now matching an additional file
+    /// that did not exist/match at the time of the first call (F49.6's "only
+    /// the rows the panel lists now" - a later refresh can add rows) - still
+    /// never unmarks the `*.jpg` group, because `set_marks_matching` only
+    /// ever touches rows that match its own mask.
+    #[test]
+    fn set_marks_matching_twice_with_different_masks_is_not_cumulative_toggling() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![file_entry("a.txt"), file_entry("b.jpg")];
+
+        let txt_mask = NameMask::parse("*.txt").expect("valid mask");
+        let jpg_mask = NameMask::parse("*.jpg").expect("valid mask");
+
+        assert_eq!(panel.set_marks_matching(&txt_mask, true), 1);
+        assert!(panel.is_marked(0), "a.txt matched *.txt");
+        assert!(!panel.is_marked(1));
+
+        assert_eq!(panel.set_marks_matching(&jpg_mask, true), 1);
+        assert!(panel.is_marked(0), "marking *.jpg must not unmark a.txt");
+        assert!(panel.is_marked(1), "b.jpg matched *.jpg");
+
+        // A later refresh adds c.txt, which did not exist for the first
+        // *.txt call. Re-running *.txt now also matches it, but must not
+        // touch b.jpg's mark from the *.jpg call in between.
+        panel.entries.push(file_entry("c.txt"));
+        assert_eq!(panel.set_marks_matching(&txt_mask, true), 2);
+        assert!(panel.is_marked(0), "still marked from the first *.txt call");
+        assert!(panel.is_marked(1), "*.jpg's mark must survive a *.txt call");
+        assert!(panel.is_marked(2), "c.txt now matches *.txt too");
+    }
+
+    /// No match: nothing changes (F49.6's "no match: nothing changes").
+    #[test]
+    fn set_marks_matching_with_no_match_changes_nothing() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![file_entry("a.txt"), file_entry("b.jpg")];
+
+        let mask = NameMask::parse("docs").expect("valid mask");
+        let n = panel.set_marks_matching(&mask, true);
+
+        assert_eq!(n, 0);
+        assert!(!panel.is_marked(0));
+        assert!(!panel.is_marked(1));
     }
 
     /// T200 review BLOCKER B4: `target_names()` must give back a tricky

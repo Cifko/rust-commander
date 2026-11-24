@@ -22053,3 +22053,434 @@ fn context_menu_failed_shows_f46_11_exact_wording() {
         other => panic!("expected Dialog::Error, got {other:?}"),
     }
 }
+
+// ---- T249 (F49): the `AppState` side of Num+/Num- - `Command::MarkGroup`/
+// `Command::UnmarkGroup`'s dispatch (F49.2, F49.6's share-list/archive
+// treatment), `Dialog::MarkGroup`'s confirm (F49.6, F49.7) and cancel. The
+// keys themselves (Num+/Num-) are not mapped until T250, so every test below
+// builds the `Command` by hand and drives the dialog directly
+// (`state.dialog`/`confirm_dialog`/`cancel_dialog`), exactly as this file's
+// header doc comment already does for every other `Command`. ----
+
+/// F49.8's fixture: the left panel active, showing rows `0:[..] 1:[docs]
+/// 2:a.txt 3:b.jpg 4:c.JPG 5:d.png 6:e 7:photo[1].jpg`, the cursor on row 2,
+/// no marks.
+fn f49_example_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(left_dir.path().join("docs")).expect("mkdir docs");
+    for name in ["a.txt", "b.jpg", "c.JPG", "d.png", "e", "photo[1].jpg"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    for name in ["p", "q"] {
+        File::create(right_dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.left.cursor = 2;
+    assert_eq!(
+        state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "..",
+            "docs",
+            "a.txt",
+            "b.jpg",
+            "c.JPG",
+            "d.png",
+            "e",
+            "photo[1].jpg"
+        ],
+        "sanity: fixture must match F49.8's row layout exactly"
+    );
+    (left_dir, right_dir, state)
+}
+
+/// F49.7: before any OK, `Command::MarkGroup` opens the dialog prefilled
+/// with `*.*`, selected (the selection itself is UI, T250's job - this only
+/// checks the text).
+#[test]
+fn mark_group_opens_with_the_default_prefill_before_any_ok() {
+    let (_left, _right, mut state) = f49_example_state();
+
+    state.dispatch(Command::MarkGroup);
+
+    match &state.dialog {
+        Some(Dialog::MarkGroup { mark, text }) => {
+            assert!(*mark, "Num+ opens the Mark dialog");
+            assert_eq!(text, "*.*");
+        }
+        other => panic!("expected Dialog::MarkGroup, got {other:?}"),
+    }
+}
+
+/// F49.7: the same default prefill, shared by `Command::UnmarkGroup`.
+#[test]
+fn unmark_group_opens_with_the_same_default_prefill() {
+    let (_left, _right, mut state) = f49_example_state();
+
+    state.dispatch(Command::UnmarkGroup);
+
+    match &state.dialog {
+        Some(Dialog::MarkGroup { mark, text }) => {
+            assert!(!*mark, "Num- opens the Unmark dialog");
+            assert_eq!(text, "*.*");
+        }
+        other => panic!("expected Dialog::MarkGroup, got {other:?}"),
+    }
+}
+
+/// F49.8, example 1: Num+, typing `*.jpg` and confirming marks `b.jpg`,
+/// `c.JPG` and `photo[1].jpg`, leaves everything else (including both
+/// cursors) unchanged, and closes the dialog.
+#[test]
+fn f49_8_example_1_mark_by_extension_is_case_insensitive() {
+    let (_left, _right, mut state) = f49_example_state();
+    let right_cursor_before = state.right.cursor;
+
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.jpg".to_string();
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    for row in [0, 1, 2, 5, 6] {
+        assert!(!state.left.is_marked(row), "row {row} must stay unmarked");
+    }
+    assert!(state.left.is_marked(3), "b.jpg");
+    assert!(state.left.is_marked(4), "c.JPG, matched case-insensitively");
+    assert!(state.left.is_marked(7), "photo[1].jpg");
+    assert_eq!(state.left.cursor, 2, "the cursor never moves");
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert_eq!(
+        state.right.summary().marked_files + state.right.summary().marked_dirs,
+        0,
+        "the inactive panel's marks are never touched"
+    );
+}
+
+/// F49.8, example 2: `*.jpg;*.png` adds `d.png` to the previous example's
+/// set.
+#[test]
+fn f49_8_example_2_two_masks_joined_by_semicolon() {
+    let (_left, _right, mut state) = f49_example_state();
+
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.jpg;*.png".to_string();
+    }
+    state.confirm_dialog();
+
+    for row in [3, 4, 5, 7] {
+        assert!(state.left.is_marked(row), "row {row} must be marked");
+    }
+    for row in [0, 1, 2, 6] {
+        assert!(!state.left.is_marked(row), "row {row} must stay unmarked");
+    }
+}
+
+/// F49.8, example 3: the same four, with stray whitespace and an empty
+/// middle part (` *.png ; ; *.JPG `).
+#[test]
+fn f49_8_example_3_masks_with_whitespace_and_an_empty_part() {
+    let (_left, _right, mut state) = f49_example_state();
+
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = " *.png ; ; *.JPG ".to_string();
+    }
+    state.confirm_dialog();
+
+    for row in [3, 4, 5, 7] {
+        assert!(state.left.is_marked(row), "row {row} must be marked");
+    }
+    for row in [0, 1, 2, 6] {
+        assert!(!state.left.is_marked(row), "row {row} must stay unmarked");
+    }
+}
+
+/// F49.8, example 4: `*.*` (and, separately, `*`) marks every file,
+/// including the extension-less `e`, but never `[docs]` or `[..]`.
+#[test]
+fn f49_8_example_4_star_dot_star_and_bare_star_mark_every_file_but_not_docs() {
+    for mask in ["*.*", "*"] {
+        let (_left, _right, mut state) = f49_example_state();
+
+        state.dispatch(Command::MarkGroup);
+        if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+            *text = mask.to_string();
+        }
+        state.confirm_dialog();
+
+        for row in [2, 3, 4, 5, 6, 7] {
+            assert!(
+                state.left.is_marked(row),
+                "mask {mask:?}: row {row} must be marked"
+            );
+        }
+        assert!(!state.left.is_marked(0), "[..] is never marked");
+        assert!(
+            !state.left.is_marked(1),
+            "mask {mask:?}: [docs] is never marked"
+        );
+    }
+}
+
+/// F49.8, example 5: `?.txt` matches only `a.txt`; `photo[1].jpg` (the
+/// brackets are literal) matches only itself; `docs` matches nothing (a
+/// folder is never considered, even though its name matches literally).
+#[test]
+fn f49_8_example_5_question_mark_literal_brackets_and_a_folder_name_mask() {
+    for (mask, expect_marked, note) in [
+        ("?.txt", vec![2], "?.txt matches only a.txt"),
+        (
+            "photo[1].jpg",
+            vec![7],
+            "the literal brackets match only themselves",
+        ),
+        ("docs", vec![], "docs never matches the folder [docs]"),
+    ] {
+        let (_left, _right, mut state) = f49_example_state();
+
+        state.dispatch(Command::MarkGroup);
+        if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+            *text = mask.to_string();
+        }
+        state.confirm_dialog();
+
+        for row in 0..state.left.entries.len() {
+            let should = expect_marked.contains(&row);
+            assert_eq!(state.left.is_marked(row), should, "{note}: row {row}");
+        }
+    }
+}
+
+/// F49.8, example 6: after `*.jpg;*.png` was marked by Num+, Num- opens
+/// prefilled with that exact text (F49.7's "the last OK'd text", shared
+/// across commands); confirming `*.jpg` unmarks `b.jpg`/`c.JPG`/
+/// `photo[1].jpg` but leaves `d.png` marked.
+#[test]
+fn f49_8_example_6_unmark_prefill_is_the_previous_oks_text_and_unmarks_only_the_new_mask() {
+    let (_left, _right, mut state) = f49_example_state();
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.jpg;*.png".to_string();
+    }
+    state.confirm_dialog();
+    assert!(state.left.is_marked(5), "sanity: d.png got marked");
+
+    state.dispatch(Command::UnmarkGroup);
+    match &state.dialog {
+        Some(Dialog::MarkGroup { mark, text }) => {
+            assert!(!*mark);
+            assert_eq!(
+                text, "*.jpg;*.png",
+                "F49.7: prefilled with the last OK'd text"
+            );
+        }
+        other => panic!("expected Dialog::MarkGroup, got {other:?}"),
+    }
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.jpg".to_string();
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    for row in [3, 4, 7] {
+        assert!(!state.left.is_marked(row), "row {row} must be unmarked");
+    }
+    assert!(state.left.is_marked(5), "d.png stays marked");
+}
+
+/// F49.8, example 7: a folder marked by something else (Insert, F1.12) is
+/// never touched by `*.*`'s Unmark, even though every file loses its mark.
+#[test]
+fn f49_8_example_7_unmark_star_dot_star_leaves_a_folder_mark_from_insert_untouched() {
+    let (_left, _right, mut state) = f49_example_state();
+    state.left.toggle_mark_at(1); // [docs], as if Insert had marked it
+    state.left.toggle_mark_at(3); // b.jpg
+    assert!(state.left.is_marked(1));
+    assert!(state.left.is_marked(3));
+
+    state.dispatch(Command::UnmarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.*".to_string();
+    }
+    state.confirm_dialog();
+
+    assert!(
+        state.left.is_marked(1),
+        "F49.6: folders are never marked or unmarked by F49"
+    );
+    assert!(!state.left.is_marked(3), "every file lost its mark");
+}
+
+/// F49.8, example 8 / F49.4: an emptied field, or one that is only `;`,
+/// leaves OK disabled - `confirm_dialog` must do nothing at all and leave
+/// the dialog open.
+#[test]
+fn confirm_dialog_with_no_mask_left_leaves_the_dialog_open_and_changes_nothing() {
+    for text in ["", "   ", ";", " ; ; "] {
+        let (_left, _right, mut state) = f49_example_state();
+        state.dispatch(Command::MarkGroup);
+        if let Some(Dialog::MarkGroup { text: t, .. }) = &mut state.dialog {
+            *t = text.to_string();
+        }
+        let last_mask_before = state.last_group_mask.clone();
+
+        state.confirm_dialog();
+
+        assert!(
+            state.dialog.is_some(),
+            "text {text:?}: OK must be a no-op while no mask is left"
+        );
+        for row in 0..state.left.entries.len() {
+            assert!(!state.left.is_marked(row), "text {text:?}: row {row}");
+        }
+        assert_eq!(state.last_group_mask, last_mask_before);
+    }
+}
+
+/// F49.8, example 9 / F49.4's Esc rule: Esc (`cancel_dialog`) after typing
+/// `*.jpg` marks nothing and leaves `last_group_mask` alone, so the next
+/// Num+ shows `*.*` again.
+#[test]
+fn f49_8_example_9_cancel_marks_nothing_and_does_not_change_the_remembered_mask() {
+    let (_left, _right, mut state) = f49_example_state();
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.jpg".to_string();
+    }
+
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none());
+    for row in 0..state.left.entries.len() {
+        assert!(!state.left.is_marked(row), "row {row} must stay unmarked");
+    }
+    assert_eq!(
+        state.last_group_mask, "*.*",
+        "F49.7/F49.8: Cancel must not change the remembered mask"
+    );
+
+    state.dispatch(Command::MarkGroup);
+    match &state.dialog {
+        Some(Dialog::MarkGroup { text, .. }) => assert_eq!(text, "*.*"),
+        other => panic!("expected Dialog::MarkGroup, got {other:?}"),
+    }
+}
+
+/// F49.2: in a share list, neither `Command::MarkGroup` nor
+/// `Command::UnmarkGroup` opens a dialog, and nothing else changes - the
+/// same `is_blocked_in_share_list` guard F49.2 names explicitly.
+#[test]
+fn mark_and_unmark_group_do_nothing_in_a_share_list() {
+    for cmd in [Command::MarkGroup, Command::UnmarkGroup] {
+        let mut net = net_rig(None, false);
+        net.state.command_line = r"cd \\srv".to_string();
+        net.state.run_command_line(net.state.active);
+        await_result(&mut net, 1);
+        let names_before = names_of(&net.state, Side::Left);
+        let cursor_before = net.state.left.cursor;
+
+        net.state.dispatch(cmd);
+
+        assert_eq!(net.state.dialog, None, "{cmd:?}: F49.2 must be silent");
+        assert_eq!(names_of(&net.state, Side::Left), names_before);
+        assert_eq!(net.state.left.cursor, cursor_before);
+    }
+}
+
+/// F49.2/F40: archive panels are *not* refused - marking works there as
+/// with Insert. Entering `pack.zip` and marking `*.txt` marks `readme.txt`.
+#[test]
+fn mark_group_works_inside_an_archive_panel() {
+    let (_left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    assert_eq!(
+        names_of(&state, Side::Left),
+        ["..", "docs", "tools", "readme.txt"]
+    );
+
+    state.dispatch(Command::MarkGroup);
+    assert!(
+        state.dialog.is_some(),
+        "F49.2: archive panels are not refused"
+    );
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.txt".to_string();
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    let readme_row = row_named(&state, Side::Left, "readme.txt");
+    assert!(state.left.is_marked(readme_row));
+    for name in ["docs", "tools"] {
+        let row = row_named(&state, Side::Left, name);
+        assert!(!state.left.is_marked(row), "{name} must stay unmarked");
+    }
+}
+
+/// F7.4: like every other command, `Command::MarkGroup`/`Command::
+/// UnmarkGroup` end a Shift sweep in progress, so a `Select*` right after
+/// recomputes `s` fresh instead of reusing the ended sweep's one.
+#[test]
+fn mark_group_ends_a_shift_sweep_in_progress() {
+    let (_left, _right, mut state) = f49_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown); // sweep: s = true; marks [docs] (row 1), cursor -> 2
+    assert!(state.left.is_marked(1));
+    assert_eq!(state.left.cursor, 2, "sanity: cursor is now on a.txt");
+
+    // Marks the cursor row (a.txt, row 2) through MarkGroup, so the next
+    // SelectDown's fresh `s` (computed from that now-marked row) differs
+    // from the first sweep's stale `s = true` - if `dispatch(MarkGroup)`
+    // failed to end the sweep, the stale `s = true` would be reused and
+    // row 2 would stay marked; a fresh recompute instead gives `s = false`
+    // and unmarks it.
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "a.txt".to_string();
+    }
+    state.confirm_dialog();
+    assert!(state.left.is_marked(2), "sanity: MarkGroup marked a.txt");
+
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(2),
+        "MarkGroup must have ended the sweep, so this SelectDown recomputes \
+         s fresh (row 2 is now marked, so s = false) instead of reusing the \
+         previous sweep's s = true"
+    );
+}
+
+/// F49.6's "in both panels": marking the active (left) panel never touches
+/// the inactive (right) panel's own marks, even when a right-panel row's
+/// name would also match the mask.
+#[test]
+fn mark_group_never_touches_the_inactive_panels_marks() {
+    let (_left, right_dir, mut state) = f49_example_state();
+    // Give the right panel a same-named jpg so a leaking implementation
+    // that read/wrote the wrong panel would actually show up.
+    File::create(right_dir.path().join("z.jpg")).expect("create file");
+    state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+
+    state.dispatch(Command::MarkGroup);
+    if let Some(Dialog::MarkGroup { text, .. }) = &mut state.dialog {
+        *text = "*.jpg".to_string();
+    }
+    state.confirm_dialog();
+
+    assert_eq!(
+        state.right.summary().marked_files + state.right.summary().marked_dirs,
+        0,
+        "the inactive panel's marks must never change"
+    );
+}

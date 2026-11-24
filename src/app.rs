@@ -32,6 +32,7 @@ use crate::fs::volume::{LabelLookup, VolumeLabels};
 use crate::fs::{is_root, list_drives, read_dir, Entry, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::launch::{self, LaunchRequest, Launcher};
+use crate::mask::NameMask;
 use crate::net::worker::{self, NetFailure, NetJob, NetResult};
 use crate::net::{
     join_server, looks_like_unc, net_error_message, no_shares_message, parse_unc, parse_unc_target,
@@ -277,6 +278,20 @@ pub enum Dialog {
         level: u8,
         error: Option<String>,
     },
+    /// F49.3's Mark/Unmark dialog, opened by `Command::MarkGroup`/
+    /// `Command::UnmarkGroup`'s dispatch arm after F49.2's share-list
+    /// refusal. `mark` is `true` for Num+ (`Mark files`), `false` for Num-
+    /// (`Unmark files`) - it picks the title/prompt wording and, on confirm,
+    /// whether `PanelState::set_marks_matching` marks or unmarks. `text` is
+    /// live-bound to the field, exactly as `Dialog::MkDir`'s `text` is,
+    /// prefilled with `AppState::last_group_mask` (F49.7) when the dialog
+    /// opens. There is no error field: the only invalid input (empty, or no
+    /// mask left after `NameMask::parse`) just disables OK/keeps the dialog
+    /// open (F49.4), exactly as `Dialog::MkDir`'s own empty-name rule does.
+    MarkGroup {
+        mark: bool,
+        text: String,
+    },
 }
 
 /// [`Dialog::HostKey`]'s two cases (F41.4): a server never seen before, or
@@ -398,6 +413,13 @@ impl std::fmt::Debug for Dialog {
                 .field("name", name)
                 .field("level", level)
                 .field("error", error)
+                .finish(),
+            // F49: no secret fields either, so this arm is a plain
+            // field-by-field print too, same as `Pack`'s above.
+            Dialog::MarkGroup { mark, text } => f
+                .debug_struct("MarkGroup")
+                .field("mark", mark)
+                .field("text", text)
                 .finish(),
         }
     }
@@ -1596,6 +1618,15 @@ pub struct AppState {
     pub edit_poll: Duration,
     /// Wakes the UI when a worker has sent a result. Shared with `JobQueue`.
     repaint: Arc<dyn Fn() + Send + Sync>,
+    /// F49.7: the mask text last confirmed with OK on `Dialog::MarkGroup`,
+    /// by either `Command::MarkGroup` or `Command::UnmarkGroup` - shared
+    /// between the two, and kept exactly as typed (not `NameMask`'s already-
+    /// parsed form), so a later dialog can show it back unchanged. `dispatch`
+    /// prefills a freshly opened dialog's `text` with this; `confirm_dialog`
+    /// updates it on a successful OK; `cancel_dialog` leaves it alone.
+    /// Session-only (F49.7: "not written to the settings file"):
+    /// `AppState::new`/`new_with_repaint` start it at `"*.*"`.
+    pub last_group_mask: String,
 }
 
 /// What kind of background read a [`PendingNav`] is for (F23.9, F23.14):
@@ -2375,6 +2406,7 @@ impl AppState {
             edit_rx,
             edit_poll: EDIT_POLL,
             repaint,
+            last_group_mask: "*.*".to_string(),
         }
     }
 
@@ -2769,6 +2801,26 @@ impl AppState {
                         });
                     }
                 }
+            }
+            // F49.1/F49.2/F49.3: opens the Mark/Unmark dialog for the active
+            // panel. The dispatch guards above already cover the share-list
+            // refusal (`is_blocked_in_share_list`, F49.2) - archive (F40) and
+            // remote (F41) panels are not refused (F49.2's "marking works
+            // there as with Insert"), so this arm always opens the dialog.
+            // `text` is prefilled with the mask last confirmed with OK, by
+            // either Num+ or Num- (F49.7) - `*.*` before the first OK
+            // (`AppState::new`/`new_with_repaint`).
+            Command::MarkGroup => {
+                self.replace_dialog(Dialog::MarkGroup {
+                    mark: true,
+                    text: self.last_group_mask.clone(),
+                });
+            }
+            Command::UnmarkGroup => {
+                self.replace_dialog(Dialog::MarkGroup {
+                    mark: false,
+                    text: self.last_group_mask.clone(),
+                });
             }
             // F10.1/F10.3: opens the (non-modal) Settings window with a
             // draft copy of the current settings (F6.3 - the window edits a
@@ -7826,6 +7878,25 @@ impl AppState {
                     }
                 }
             }
+            // F49.6/F49.7: OK. `NameMask::parse` is also F49.4's "OK
+            // disabled" check (the only invalid input is one that parses to
+            // `None` - empty, or only spaces and `;`, F2.4's rule) - `None`
+            // leaves the dialog open with whatever was typed, exactly like
+            // `Dialog::MkDir`'s `mkdir_ok_enabled` guard above. `Some(mask)`
+            // remembers `text` (as typed, not the parsed form) for the next
+            // dialog (F49.7), applies it to the active panel
+            // (`PanelState::set_marks_matching`) and closes the dialog - a
+            // "no match" is simply `set_marks_matching` matching nothing
+            // (F49.6's "no match: nothing changes, and no message appears").
+            Some(Dialog::MarkGroup { mark, text }) => {
+                let Some(mask) = NameMask::parse(text) else {
+                    return;
+                };
+                self.last_group_mask = text.clone();
+                let mark = *mark;
+                self.active_panel_mut().set_marks_matching(&mask, mark);
+                self.dialog = None;
+            }
             Some(Dialog::Error { .. }) => self.dialog = None,
             // F17.2/F17.3's Yes (5.4 "Close handling" step 3): with no
             // operation in progress and "Don't ask again" ticked, turns the
@@ -8997,9 +9068,10 @@ fn is_history_command(cmd: &Command) -> bool {
 /// Whether `cmd` is one of the commands F23.14 "Working in the share list"
 /// (T81) says do nothing at all while the active panel shows a share list:
 /// marking, `MkDir` (F7), `Copy`/`Move` (F5/F6), `Delete` (F8), `View`/
-/// `Edit` (F3/F4), and - F45.2 step 1 - `Pack` (Alt+F5). `GoUp`/`GoRoot` are
-/// not here - they already do nothing in a share list through `floor`
-/// (F23.4) - and neither is `Enter`, which `enter_row` handles itself.
+/// `Edit` (F3/F4), - F45.2 step 1 - `Pack` (Alt+F5), and - F49.2 - `MarkGroup`/
+/// `UnmarkGroup` (Num+/Num-). `GoUp`/`GoRoot` are not here - they already do
+/// nothing in a share list through `floor` (F23.4) - and neither is `Enter`,
+/// which `enter_row` handles itself.
 fn is_blocked_in_share_list(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -9016,6 +9088,8 @@ fn is_blocked_in_share_list(cmd: &Command) -> bool {
             | Command::View
             | Command::Edit
             | Command::Pack
+            | Command::MarkGroup
+            | Command::UnmarkGroup
     )
 }
 

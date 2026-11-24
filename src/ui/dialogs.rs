@@ -471,6 +471,13 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
         Dialog::HostKey { .. } => false,
         // F45.3/5.24: `show_pack`'s own field id (T236).
         Dialog::Pack { .. } => id == egui::Id::new("pack_dialog").with("name_field"),
+        // F49.3/5.26: the field's id, named in the interfaces list -
+        // `show`'s own `Dialog::MarkGroup` arm below is only an interim
+        // no-op for now (T250 adds the real `text_input_modal` call), but
+        // the id is already fixed here so the two can never drift apart
+        // once it does, mirroring `Dialog::Pack`'s own T235/T236 precedent
+        // above.
+        Dialog::MarkGroup { .. } => id == egui::Id::new("mark_group_dialog").with("text_field"),
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
 }
@@ -497,7 +504,8 @@ pub(crate) fn has_live_text_field(dialog: &Dialog) -> bool {
         | Dialog::Transfer { .. }
         | Dialog::Credentials { .. }
         | Dialog::RemoteCredentials { .. }
-        | Dialog::Pack { .. } => true,
+        | Dialog::Pack { .. }
+        | Dialog::MarkGroup { .. } => true,
         // `HostKey` (T198) has only buttons, no text field - see
         // `is_live_text_field`'s matching arm above.
         Dialog::HostKey { .. } => false,
@@ -647,6 +655,13 @@ pub fn show(
             level,
             palette,
         ),
+        // T249 interim arm: `Dialog::MarkGroup` can be built by
+        // `Command::MarkGroup`/`Command::UnmarkGroup`'s dispatch (`app.rs`,
+        // this task) but Num+/Num- are not mapped yet, so no user-reachable
+        // path can open it before T250 replaces this with the real
+        // `text_input_modal` call (F49.3/F49.4) - the same T235/T236
+        // precedent `Dialog::Pack` followed above.
+        Dialog::MarkGroup { .. } => None,
     }
 }
 
