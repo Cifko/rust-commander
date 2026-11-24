@@ -24878,7 +24878,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     `FakeConnector::hold`'s wait loop never holds `state`'s lock while parked, and that an
     uncancellable hold truly ignores cancel until release.
 
-- [ ] T267 (F51): Worker plumbing: lines and cancel checks in both workers (F51.3, F51.5; Q317,
+- [x] T267 (F51): Worker plumbing: lines and cancel checks in both workers (F51.3, F51.5; Q317,
   Q319).
   - Files:
     - `src/net/worker.rs`;
@@ -24921,6 +24921,24 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
       the endpoint marked uncancellable): `session: Some`, outcome `OpenFailed(Other(CANCELLED_TEXT))`;
     - all existing worker tests pass with `ConnectReporter::silent()`.
   Deps: T266.
+  - **Done.** Implemented exactly as designed in `src/net/worker.rs`, `src/remote/worker.rs` and
+    `src/app.rs`'s four call sites (all passing `ConnectReporter::silent()` for now; real
+    reporters come in T269). `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean; no
+    new crate. Reviewer: APPROVE, with one MINOR finding (`check_target` was missing the
+    post-fresh-connect cancel check the other three job kinds had) - fixed, with a new test.
+    Tester: PASS, with four independent throwaway probes (since removed) proving: no password
+    ever leaks into a log line even when crafted to collide with other lines' text; a reused
+    session genuinely never calls `connect_logged` again (an independent counter, not the fake's
+    own bookkeeping); a cancelled-after-connect SMB job genuinely never reaches the listing step
+    (pointed at a path that would surface a distinct error if it did); and all four "fresh
+    connect, cancelled" job kinds (`open`/`list_or_check`/`mkdir`/`check_target`) share the
+    textually identical check and result shape, confirmed by driving all four through one fake
+    connect and by injecting a deliberate copy-paste slip to confirm the probe catches it.
+  - **Design note (not fixed here, no task filed):** the reviewer pointed out that SMB `Shares`
+    with credentials logs `Signed in.` before `backend.list_shares` runs, because the OS call
+    can't be split - if that call then fails on credentials, the log already said `Signed in.`
+    before the error dialog appears. This is a property of F51.3's design, not a bug in this
+    implementation; left as-is unless the user wants it revisited.
 
 - [ ] T268 (F51): The real connectors' lines and cancellable connect (F51.3, F51.5; Q317, Q318,
   Q319).

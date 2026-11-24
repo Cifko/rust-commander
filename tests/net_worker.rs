@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use commander::app::Side;
+use commander::connecting::ConnectReporter;
 use commander::fs::EntryKind;
 use commander::net::worker::{spawn, NetFailure, NetJob, NetResult};
 use commander::net::{parse_unc, Credentials, Mount, NetBackend, NetError, ShareName, UncPath};
@@ -60,7 +61,15 @@ fn run(job: NetJob, root: &Path) -> NetResult {
         root: root.to_path_buf(),
     });
     let (tx, rx): (_, Receiver<NetResult>) = mpsc::channel();
-    spawn(7, Side::Right, job, backend, tx, Arc::new(|| {}));
+    spawn(
+        7,
+        Side::Right,
+        job,
+        backend,
+        tx,
+        Arc::new(|| {}),
+        ConnectReporter::silent(),
+    );
     rx.recv_timeout(Duration::from_secs(10))
         .expect("the worker sends a result")
 }
@@ -220,6 +229,7 @@ fn the_repaint_callback_runs_after_the_result_is_sent() {
         backend,
         tx,
         repaint,
+        ConnectReporter::silent(),
     );
 
     done_rx

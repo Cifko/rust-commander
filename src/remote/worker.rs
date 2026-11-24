@@ -19,6 +19,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::app::Side;
+use crate::connecting::{ConnectReporter, CANCELLED_TEXT};
 
 use super::{
     connect_error_message, AuthInput, ConnectError, KnownHosts, RemoteConnector, RemoteError,
@@ -156,6 +157,10 @@ pub struct WorkerContext {
     pub sessions: Arc<Sessions>,
     pub connector: Arc<dyn RemoteConnector>,
     pub trust: KnownHosts,
+    /// F51.3/F51.5's log sink/cancel flag for this request -
+    /// `ConnectReporter::silent()` for every caller that is not a
+    /// user-visible panel navigation (T269 wires up the real ones).
+    pub reporter: ConnectReporter,
 }
 
 /// Starts `job` on a new thread and sends its result on `tx`, then calls
@@ -190,8 +195,16 @@ fn get_or_connect(
     if let Some(fs) = ctx.sessions.get(server) {
         return Ok((fs, false));
     }
+    // F51.5: an already-cancelled request never even starts a connect -
+    // mirrors `RemoteConnector::connect_logged`'s own default-body check
+    // (5.28), but checked here too so this holds for every connector,
+    // including a test fake whose own `connect_logged` override only checks
+    // cancellation while actually held (`FakeConnector`, T266).
+    if ctx.reporter.is_cancelled() {
+        return Err(ConnectError::Other(CANCELLED_TEXT.to_string()));
+    }
     ctx.connector
-        .connect(server, auth, &ctx.trust)
+        .connect_logged(server, auth, &ctx.trust, &ctx.reporter)
         .map(|fs| (fs, true))
 }
 
@@ -243,8 +256,29 @@ fn open(
             }
         }
     };
-    let resolved = resolve_url_path(fs.as_ref(), &url_path)
-        .and_then(|path| resolve_listing(fs.as_ref(), &path).map(|listing| (path, listing)));
+    // F51.5: a fresh connect can still have been cancelled after it
+    // succeeded (a held, "uncancellable" connect released only once already
+    // cancelled, T266) - this returns at once, keeping the fresh session for
+    // F51.5's own disposal rule, and never resolves or reads the folder.
+    if is_new && ctx.reporter.is_cancelled() {
+        return RemoteResult {
+            id,
+            side,
+            session: Some((server.clone(), fs)),
+            outcome: RemoteOutcome::OpenFailed(ConnectError::Other(CANCELLED_TEXT.to_string())),
+        };
+    }
+    // F51.3: only a freshly made connect logs these - a reused session
+    // reports nothing.
+    if is_new && matches!(url_path, UrlPath::Home | UrlPath::HomeRelative(_)) {
+        ctx.reporter.line("Finding the home folder...");
+    }
+    let resolved = resolve_url_path(fs.as_ref(), &url_path).and_then(|path| {
+        if is_new {
+            ctx.reporter.line(format!("Reading {}...", path.as_str()));
+        }
+        resolve_listing(fs.as_ref(), &path).map(|listing| (path, listing))
+    });
     match resolved {
         Ok((path, listing)) => RemoteResult {
             id,
@@ -304,11 +338,25 @@ fn list_or_check(
             };
         }
     };
+    // F51.5 (see `open`'s identical check for why this can still trigger
+    // even after a successful connect).
+    if is_new && ctx.reporter.is_cancelled() {
+        return RemoteResult {
+            id,
+            side,
+            session: Some((loc.server.clone(), fs)),
+            outcome: RemoteOutcome::OpenFailed(ConnectError::Other(CANCELLED_TEXT.to_string())),
+        };
+    }
     let session = if is_new {
         Some((loc.server.clone(), fs.clone()))
     } else {
         None
     };
+    if is_new {
+        ctx.reporter
+            .line(format!("Reading {}...", loc.path.as_str()));
+    }
     let outcome = match resolve_listing(fs.as_ref(), &loc.path) {
         Ok(listing) => RemoteOutcome::Listed { loc, listing },
         Err(e) => {
@@ -366,6 +414,16 @@ fn check_target(
             };
         }
     };
+    // F51.5 (see `open`'s identical check for why this can still trigger
+    // even after a successful connect).
+    if is_new && ctx.reporter.is_cancelled() {
+        return RemoteResult {
+            id,
+            side,
+            session: Some((server.clone(), fs)),
+            outcome: RemoteOutcome::OpenFailed(ConnectError::Other(CANCELLED_TEXT.to_string())),
+        };
+    }
     let session = if is_new {
         Some((server.clone(), fs.clone()))
     } else {
@@ -425,11 +483,25 @@ fn mkdir(
             }
         }
     };
+    // F51.5 (see `open`'s identical check for why this can still trigger
+    // even after a successful connect).
+    if is_new && ctx.reporter.is_cancelled() {
+        return RemoteResult {
+            id,
+            side,
+            session: Some((loc.server.clone(), fs)),
+            outcome: RemoteOutcome::OpenFailed(ConnectError::Other(CANCELLED_TEXT.to_string())),
+        };
+    }
     let session = if is_new {
         Some((loc.server.clone(), fs.clone()))
     } else {
         None
     };
+    if is_new {
+        ctx.reporter
+            .line(format!("Reading {}...", loc.path.as_str()));
+    }
 
     let normalized = name.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
@@ -579,6 +651,19 @@ fn download(
             };
         }
     };
+    // F51.5: a fresh connect can still have been cancelled after it
+    // succeeded (see `open`'s identical check); `Download` reports this as
+    // a `ConnectionLost` rather than `OpenFailed` (it has no such variant).
+    if is_new && ctx.reporter.is_cancelled() {
+        return RemoteResult {
+            id,
+            side,
+            session: Some((loc.server.clone(), fs)),
+            outcome: RemoteOutcome::Downloaded(Err(RemoteError::ConnectionLost(
+                CANCELLED_TEXT.to_string(),
+            ))),
+        };
+    }
     // MINOR m4's reasoning (also used by `open`/`list_or_check`): only a
     // *freshly* connected session is worth reporting back for
     // `Sessions::insert` - a reused one is already there.
@@ -671,6 +756,7 @@ mod tests {
             sessions: sessions.clone(),
             connector: connector.clone(),
             trust: KnownHosts::default(),
+            reporter: ConnectReporter::silent(),
         }
     }
 
@@ -1242,6 +1328,248 @@ mod tests {
         while !repainted.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "repaint was never called");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // ---- F51.3/F51.5's log lines and cancellation (T267) -------------------
+
+    /// A reporter with its own cancel flag and a receiver for its lines.
+    fn test_reporter() -> (
+        ConnectReporter,
+        Arc<AtomicBool>,
+        mpsc::Receiver<crate::connecting::ConnectLogEvent>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reporter = ConnectReporter::new(1, Side::Left, cancel.clone(), tx, Arc::new(|| {}));
+        (reporter, cancel, rx)
+    }
+
+    /// Every line queued on `rx` so far, in order, as plain text.
+    fn drain_lines(rx: &mpsc::Receiver<crate::connecting::ConnectLogEvent>) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            lines.push(event.line.text);
+        }
+        lines
+    }
+
+    #[test]
+    fn remote_open_with_no_session_logs_the_fake_lines_then_reading_root() {
+        let (_root, _local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        let (reporter, _cancel, rx) = test_reporter();
+        let ctx = WorkerContext {
+            sessions: sessions.clone(),
+            connector: connector.clone(),
+            trust: KnownHosts::default(),
+            reporter,
+        };
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Open {
+                url_path: UrlPath::Home,
+                server: server_key("srv", "bob"),
+                auth: AuthInput::None,
+            },
+            &ctx,
+        );
+
+        assert!(matches!(result.outcome, RemoteOutcome::Listed { .. }));
+        assert_eq!(
+            drain_lines(&rx),
+            vec![
+                "Connecting to srv (fake)...".to_string(),
+                "Signed in (fake).".to_string(),
+                "Finding the home folder...".to_string(),
+                "Reading /...".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_open_reusing_a_session_logs_nothing_and_does_not_reconnect() {
+        let (_root, local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        sessions.insert(server_key("srv", "bob"), local_fs as Arc<dyn RemoteFs>);
+        let (reporter, _cancel, rx) = test_reporter();
+        let ctx = WorkerContext {
+            sessions: sessions.clone(),
+            connector: connector.clone(),
+            trust: KnownHosts::default(),
+            reporter,
+        };
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Open {
+                url_path: UrlPath::Home,
+                server: server_key("srv", "bob"),
+                auth: AuthInput::None,
+            },
+            &ctx,
+        );
+
+        assert!(matches!(result.outcome, RemoteOutcome::Listed { .. }));
+        assert_eq!(drain_lines(&rx), Vec::<String>::new());
+        assert_eq!(connector.connects().len(), 0, "must not reconnect");
+    }
+
+    #[test]
+    fn remote_open_with_a_pre_cancelled_reporter_fails_at_once_with_no_session() {
+        let (_root, _local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let reporter = ConnectReporter::new(1, Side::Left, cancel, tx, Arc::new(|| {}));
+        let ctx = WorkerContext {
+            sessions: sessions.clone(),
+            connector: connector.clone(),
+            trust: KnownHosts::default(),
+            reporter,
+        };
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Open {
+                url_path: UrlPath::Home,
+                server: server_key("srv", "bob"),
+                auth: AuthInput::None,
+            },
+            &ctx,
+        );
+
+        assert!(result.session.is_none());
+        match result.outcome {
+            RemoteOutcome::OpenFailed(ConnectError::Other(text)) => {
+                assert_eq!(text, CANCELLED_TEXT)
+            }
+            _ => panic!("expected OpenFailed(Other(CANCELLED_TEXT))"),
+        }
+    }
+
+    /// F51.5: a held connect that ignores cancel while held (set
+    /// uncancellable, mirroring `localdir`'s own identical test for
+    /// `FakeConnector::connect_logged` itself) can still end up cancelled by
+    /// the time it finally succeeds - the worker must notice that on its own,
+    /// right after the connect returns, and still keep the fresh session.
+    #[test]
+    fn remote_open_cancelled_after_a_fresh_connect_still_keeps_the_session() {
+        let (_root, _local_fs, connector) = setup();
+        let srv = endpoint("srv");
+        let hold = connector.hold(&srv);
+        connector.set_uncancellable(&srv, true);
+        let sessions = Arc::new(Sessions::new());
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reporter = ConnectReporter::new(1, Side::Left, cancel.clone(), tx, Arc::new(|| {}));
+        let ctx = WorkerContext {
+            sessions: sessions.clone(),
+            connector: connector.clone(),
+            trust: KnownHosts::default(),
+            reporter,
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = run(
+                1,
+                Side::Left,
+                RemoteJob::Open {
+                    url_path: UrlPath::Home,
+                    server: server_key("srv", "bob"),
+                    auth: AuthInput::None,
+                },
+                &ctx,
+            );
+            let _ = done_tx.send(result);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "must still be blocked on the hold"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "an uncancellable hold must ignore the cancel flag"
+        );
+        hold.release();
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("finished within 1s of release");
+
+        assert!(result.session.is_some(), "the fresh session is kept");
+        match result.outcome {
+            RemoteOutcome::OpenFailed(ConnectError::Other(text)) => {
+                assert_eq!(text, CANCELLED_TEXT)
+            }
+            _ => panic!("expected OpenFailed(Other(CANCELLED_TEXT))"),
+        }
+    }
+
+    /// F51.5: the same "cancelled right after a fresh connect" check as
+    /// `remote_open_cancelled_after_a_fresh_connect_still_keeps_the_session`,
+    /// but for `CheckTarget` - review MINOR (round 3): `check_target` had no
+    /// such check at all, so a cancelled `CheckTarget` job used to run
+    /// `resolve_url_path`/`stat` after a fresh connect instead of returning
+    /// at once like every other job kind.
+    #[test]
+    fn remote_check_target_cancelled_after_a_fresh_connect_still_keeps_the_session() {
+        let (_root, _local_fs, connector) = setup();
+        let srv = endpoint("srv");
+        let hold = connector.hold(&srv);
+        connector.set_uncancellable(&srv, true);
+        let sessions = Arc::new(Sessions::new());
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reporter = ConnectReporter::new(1, Side::Left, cancel.clone(), tx, Arc::new(|| {}));
+        let ctx = WorkerContext {
+            sessions: sessions.clone(),
+            connector: connector.clone(),
+            trust: KnownHosts::default(),
+            reporter,
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = run(
+                1,
+                Side::Left,
+                RemoteJob::CheckTarget {
+                    server: server_key("srv", "bob"),
+                    url_path: UrlPath::Absolute(RemotePath::root().child("docs")),
+                    auth: AuthInput::None,
+                },
+                &ctx,
+            );
+            let _ = done_tx.send(result);
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "must still be blocked on the hold"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "an uncancellable hold must ignore the cancel flag"
+        );
+        hold.release();
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("finished within 1s of release");
+
+        assert!(result.session.is_some(), "the fresh session is kept");
+        match result.outcome {
+            RemoteOutcome::OpenFailed(ConnectError::Other(text)) => {
+                assert_eq!(text, CANCELLED_TEXT)
+            }
+            _ => panic!("expected OpenFailed(Other(CANCELLED_TEXT))"),
         }
     }
 }

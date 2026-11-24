@@ -32,6 +32,7 @@ use crate::archive::{
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::compare::Compare;
+use crate::connecting::ConnectReporter;
 use crate::dnd::{drag_out_items, plan_drop, DragError, DragOut, DropPlan};
 use crate::findfiles::worker::FindJob;
 use crate::findfiles::{FindForm, FindMsg, FindStats, FindStatus, FindWindow};
@@ -4788,6 +4789,9 @@ impl AppState {
             self.net_backend.clone(),
             self.net_tx.clone(),
             self.repaint.clone(),
+            // T269 wires up a real, per-request reporter; every request is
+            // silent for now, so F51 changes no real behaviour yet.
+            ConnectReporter::silent(),
         );
     }
 
@@ -4823,6 +4827,9 @@ impl AppState {
             sessions: self.sessions.clone(),
             connector: self.remote_connector.clone(),
             trust: self.known_hosts.clone(),
+            // T269 wires up a real, per-request reporter; every request is
+            // silent for now, so F51 changes no real behaviour yet.
+            reporter: ConnectReporter::silent(),
         };
         remote_worker::spawn(
             id,
@@ -5085,6 +5092,9 @@ impl AppState {
             sessions: self.sessions.clone(),
             connector: self.remote_connector.clone(),
             trust: self.known_hosts.clone(),
+            // T269 wires up a real, per-request reporter; every request is
+            // silent for now, so F51 changes no real behaviour yet.
+            reporter: ConnectReporter::silent(),
         };
         remote_worker::spawn(
             id,
@@ -5516,6 +5526,10 @@ impl AppState {
                         sessions: self.sessions.clone(),
                         connector: self.remote_connector.clone(),
                         trust: self.known_hosts.clone(),
+                        // T269 wires up a real, per-request reporter; every
+                        // request is silent for now, so F51 changes no real
+                        // behaviour yet.
+                        reporter: ConnectReporter::silent(),
                     },
                     loc.server.clone(),
                     self.remote_auth_for(&loc.server),
