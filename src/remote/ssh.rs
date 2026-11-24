@@ -52,9 +52,29 @@
 //! follow-up fix) does the same with `drop_budget` on every other path -
 //! including a panic unwind - so a stalled DNS lookup left on tokio's
 //! blocking pool can never hang teardown indefinitely (T265).
+//!
+//! **F51.3's log lines and cancellable connect (task T268, DESIGN.md 5.28).**
+//! [`RemoteConnector::connect_logged`] is overridden here (`connect` just
+//! forwards to it with a [`ConnectReporter::silent`]): it keeps the
+//! `shut_down` check, then races [`connect_inner`] against [`wait_cancelled`]
+//! under the existing `NET_TIMEOUT`, so Cancel (F51.4/F51.5) stops a real
+//! connect at its next await point rather than only being checked before/
+//! after it. The reporter is threaded through [`connect_inner`],
+//! [`ssh_connect`], `connect_sftp`, `connect_scp` and (`ftps.rs`)
+//! `connect_ftps`; [`ClientHandler`] keeps a clone for the host-key line.
+//! Name lookup is [`resolve`] (Q318): skipped for an IP literal, otherwise a
+//! real `tokio::net::lookup_host` with its own `Looking up ...`/
+//! `<host> is ...` lines, feeding `&[SocketAddr]` to `russh::client::connect`
+//! in place of `(host, port)` - confirmed from `russh` 0.65.2's own source
+//! (`client::connect<A: tokio::net::ToSocketAddrs>`) that this works, no
+//! fallback needed. `ftps.rs`'s `open_session` (shared by `connect_ftps`,
+//! `fork` and the transfer pool) takes a `&ConnectReporter` too, reusing this
+//! module's [`resolve`]/[`describe_addresses`]; every caller other than the
+//! one user-visible connect passes `ConnectReporter::silent()`.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -75,6 +95,7 @@ use super::{
     RemoteError, RemoteFs, RemoteKind, RemoteListing, RemoteMeta, RemotePath, RemoteWriter, Scheme,
     ServerKey, SkipKind, Trust,
 };
+use crate::connecting::{ConnectReporter, CANCELLED_TEXT};
 use crate::net::NET_TIMEOUT;
 use crate::teardown;
 
@@ -177,10 +198,21 @@ impl RemoteConnector for SystemRemoteConnector {
         auth: &AuthInput,
         trust: &KnownHosts,
     ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
-        // MINOR 4 (review round 1): checked up front too, not just inside
-        // every `SftpFs` method - a `connect` reaching this after
-        // `shutdown` would otherwise still try `ensure_handle`/`block_on`
-        // on a runtime that may already be torn down.
+        self.connect_logged(server, auth, trust, &ConnectReporter::silent())
+    }
+
+    /// T268 (DESIGN.md 5.28, Q319's layer 3): the call `net::worker`/
+    /// `remote::worker` actually use. Keeps the `shut_down` check `connect`
+    /// used to make up front (MINOR 4, review round 1 - see this module's
+    /// own doc comment), then races the real connect against the cancel
+    /// flag, under the same `NET_TIMEOUT` as before.
+    fn connect_logged(
+        &self,
+        server: &ServerKey,
+        auth: &AuthInput,
+        trust: &KnownHosts,
+        reporter: &ConnectReporter,
+    ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(ConnectError::Other(
                 "the app is exiting; no new connection can be made".to_string(),
@@ -192,13 +224,21 @@ impl RemoteConnector for SystemRemoteConnector {
         let trust = trust.clone();
         let fs_handle = runtime_handle.clone();
         let shut_down = self.shut_down.clone();
+        let reporter = reporter.clone();
         runtime_handle.block_on(async move {
-            match tokio::time::timeout(
-                NET_TIMEOUT,
-                connect_inner(&server, &auth, &trust, &fs_handle, &shut_down),
-            )
-            .await
-            {
+            let raced = tokio::time::timeout(NET_TIMEOUT, async {
+                tokio::select! {
+                    biased;
+                    () = wait_cancelled(&reporter) => {
+                        Err(ConnectError::Other(CANCELLED_TEXT.to_string()))
+                    }
+                    result = connect_inner(&server, &auth, &trust, &fs_handle, &shut_down, &reporter) => {
+                        result
+                    }
+                }
+            })
+            .await;
+            match raced {
                 Ok(result) => result,
                 Err(_) => Err(ConnectError::Timeout),
             }
@@ -262,12 +302,82 @@ async fn connect_inner(
     trust: &KnownHosts,
     runtime_handle: &tokio::runtime::Handle,
     shut_down: &Arc<AtomicBool>,
+    reporter: &ConnectReporter,
 ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
     match server.scheme {
-        Scheme::Sftp => connect_sftp(server, auth, trust, runtime_handle, shut_down).await,
-        Scheme::Scp => connect_scp(server, auth, trust, runtime_handle, shut_down).await,
+        Scheme::Sftp => {
+            connect_sftp(server, auth, trust, runtime_handle, shut_down, reporter).await
+        }
+        Scheme::Scp => connect_scp(server, auth, trust, runtime_handle, shut_down, reporter).await,
         Scheme::Ftps => {
-            super::ftps::connect_ftps(server, auth, trust, runtime_handle, shut_down).await
+            super::ftps::connect_ftps(server, auth, trust, runtime_handle, shut_down, reporter)
+                .await
+        }
+    }
+}
+
+/// Q319's layer 3: polls `reporter.is_cancelled()` every
+/// [`CANCEL_POLL_INTERVAL`], forever. For [`ConnectReporter::silent`],
+/// `is_cancelled` is always `false`, so this never resolves - the same
+/// observable behaviour 5.28 describes as `std::future::pending()` for that
+/// case.
+async fn wait_cancelled(reporter: &ConnectReporter) {
+    loop {
+        if reporter.is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
+/// How often [`wait_cancelled`] polls the cancel flag (Q319: "polled every
+/// 50 ms").
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Q318: resolves `host` ourselves (rather than letting `russh`/`suppaftp`
+/// resolve it internally) so `Looking up ...` is a real, separately visible
+/// step - skipped entirely, with no lines at all, for an IP literal. `port`
+/// is folded into every returned address so the caller can hand the slice
+/// straight to `russh::client::connect`/`suppaftp`'s connect functions in
+/// place of `(host, port)`: both accept `tokio::net::ToSocketAddrs`, which is
+/// implemented for `&[SocketAddr]` (confirmed by reading each crate's own
+/// source, not guessed - this module's own doc comment).
+pub(crate) async fn resolve(
+    host: &str,
+    port: u16,
+    reporter: &ConnectReporter,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    reporter.line(format!("Looking up {host}..."));
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| ConnectError::Unreachable(e.to_string()))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ConnectError::Unreachable(
+            "the name resolved to no addresses".to_string(),
+        ));
+    }
+    reporter.line(describe_addresses(host, &addrs));
+    Ok(addrs)
+}
+
+/// F51.3's `<host> is <ip>[ (and N more address(es))]` line - a plain,
+/// unit-tested function. Never panics on an empty slice (should not happen -
+/// [`resolve`] never calls it with one - but this stays total rather than
+/// indexing `addrs[0]` directly).
+pub(crate) fn describe_addresses(host: &str, addrs: &[SocketAddr]) -> String {
+    let Some((first, rest)) = addrs.split_first() else {
+        return format!("{host} has no addresses");
+    };
+    let first = first.ip();
+    match rest.len() {
+        0 => format!("{host} is {first}"),
+        extra => {
+            let word = if extra == 1 { "address" } else { "addresses" };
+            format!("{host} is {first} (and {extra} more {word})")
         }
     }
 }
@@ -286,6 +396,13 @@ struct ClientHandler {
     trust: KnownHosts,
     host: String,
     port: u16,
+    /// A clone for F51.3's `The server's host key is ...` line (task T268):
+    /// this is the one place that ever sees the offered key, so it is also
+    /// the one place that can log it - for every path, known, unknown or
+    /// changed alike, since this line only ever reports what was offered,
+    /// never whether the attempt as a whole succeeds (F51.3's "no failure
+    /// line" rule is about the result, not about this line).
+    reporter: ConnectReporter,
 }
 
 impl client::Handler for ClientHandler {
@@ -309,6 +426,9 @@ impl client::Handler for ClientHandler {
         let key_type = key.algorithm().to_string();
         let key_base64 = STANDARD.encode(raw);
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        self.reporter.line(format!(
+            "The server's host key is {key_type} {fingerprint}."
+        ));
         let info = HostKeyInfo {
             key_type: key_type.clone(),
             key_base64: key_base64.clone(),
@@ -385,15 +505,39 @@ async fn keyboard_interactive_sign_in(
     Ok(matches!(response, KeyboardInteractiveAuthResponse::Success))
 }
 
-/// The SSH connect shared by `sftp://` and (later, T204) `scp://`: TCP,
-/// handshake with the host-key capture, then F41.5's sign-in. Returns the
-/// open, authenticated `Handle` for the caller to open whatever channel its
-/// own subsystem/exec needs.
+/// F51.3's `Signing in as <user>...` line (T268) - built from `user` alone.
+/// Deliberately takes no `AuthInput`/password at all, so it is structurally
+/// impossible for this to echo one (see `sign_in_line_helpers_...` below).
+fn signing_in_as_line(user: &str) -> String {
+    format!("Signing in as {user}...")
+}
+
+/// F51.3's per-method sign-in lines and success line (T268): plain
+/// constants, so - like [`signing_in_as_line`] - there is no password
+/// anywhere nearby for one of these to accidentally pick up.
+const TRYING_PASSWORD_LINE: &str = "Trying a password...";
+const TRYING_KEYBOARD_INTERACTIVE_LINE: &str = "Trying keyboard-interactive sign-in...";
+const SIGNED_IN_LINE: &str = "Signed in.";
+
+/// The SSH connect shared by `sftp://` and (later, T204) `scp://`: name
+/// lookup, TCP, handshake with the host-key capture, then F41.5's sign-in.
+/// Returns the open, authenticated `Handle` for the caller to open whatever
+/// channel its own subsystem/exec needs. `reporter` gets F51.3's lines
+/// (T268): `resolve`'s own lookup lines, `Opening a connection on port
+/// ...`, the host-key line (from [`ClientHandler::check_server_key`]),
+/// `Signing in as ...`, one line per sign-in method actually tried, and
+/// `Signed in.` on success. No line is ever built from `password` - see
+/// [`signing_in_as_line`]/[`TRYING_PASSWORD_LINE`]/
+/// [`TRYING_KEYBOARD_INTERACTIVE_LINE`]/[`SIGNED_IN_LINE`], none of which
+/// take it as an argument at all.
 async fn ssh_connect(
     server: &ServerKey,
     auth: &AuthInput,
     trust: &KnownHosts,
+    reporter: &ConnectReporter,
 ) -> Result<client::Handle<ClientHandler>, ConnectError> {
+    let addrs = resolve(&server.host, server.port, reporter).await?;
+
     let captured: Arc<Mutex<Option<CapturedKey>>> = Arc::new(Mutex::new(None));
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -405,10 +549,11 @@ async fn ssh_connect(
         trust: trust.clone(),
         host: server.host.clone(),
         port: server.port,
+        reporter: reporter.clone(),
     };
 
-    let connect_result =
-        client::connect(config, (server.host.as_str(), server.port), handler).await;
+    reporter.line(format!("Opening a connection on port {}...", server.port));
+    let connect_result = client::connect(config, addrs.as_slice(), handler).await;
 
     let mut handle = match connect_result {
         Ok(handle) => handle,
@@ -453,6 +598,8 @@ async fn ssh_connect(
     };
     let user = server.user.as_str();
 
+    reporter.line(signing_in_as_line(user));
+
     let none_result = match handle.authenticate_none(user).await {
         Ok(result) => result,
         Err(e) => {
@@ -461,6 +608,7 @@ async fn ssh_connect(
         }
     };
     if none_result.success() {
+        reporter.line(SIGNED_IN_LINE);
         return Ok(handle);
     }
 
@@ -488,8 +636,12 @@ async fn ssh_connect(
     }
 
     if allows_password {
+        reporter.line(TRYING_PASSWORD_LINE);
         match handle.authenticate_password(user, password.as_str()).await {
-            Ok(result) if result.success() => return Ok(handle),
+            Ok(result) if result.success() => {
+                reporter.line(SIGNED_IN_LINE);
+                return Ok(handle);
+            }
             Ok(_) => {}
             Err(e) => {
                 polite_disconnect(&handle).await;
@@ -499,8 +651,12 @@ async fn ssh_connect(
     }
 
     if allows_keyboard_interactive {
+        reporter.line(TRYING_KEYBOARD_INTERACTIVE_LINE);
         match keyboard_interactive_sign_in(&mut handle, user, &password).await {
-            Ok(true) => return Ok(handle),
+            Ok(true) => {
+                reporter.line(SIGNED_IN_LINE);
+                return Ok(handle);
+            }
             Ok(false) => {}
             Err(e) => {
                 polite_disconnect(&handle).await;
@@ -522,8 +678,10 @@ async fn connect_sftp(
     trust: &KnownHosts,
     runtime_handle: &tokio::runtime::Handle,
     shut_down: &Arc<AtomicBool>,
+    reporter: &ConnectReporter,
 ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
-    let ssh_handle = ssh_connect(server, auth, trust).await?;
+    let ssh_handle = ssh_connect(server, auth, trust, reporter).await?;
+    reporter.line("Starting SFTP...");
 
     let mut channel = match ssh_handle.channel_open_session().await {
         Ok(channel) => channel,
@@ -907,8 +1065,10 @@ async fn connect_scp(
     trust: &KnownHosts,
     runtime_handle: &tokio::runtime::Handle,
     shut_down: &Arc<AtomicBool>,
+    reporter: &ConnectReporter,
 ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
-    let ssh_handle = ssh_connect(server, auth, trust).await?;
+    let ssh_handle = ssh_connect(server, auth, trust, reporter).await?;
+    reporter.line("Checking the server's shell...");
     let handle = Arc::new(ssh_handle);
 
     match exec_run(&handle, "LC_ALL=C pwd").await {
@@ -1586,5 +1746,236 @@ mod tests {
         local.block_on(async move {
             drop(connector);
         });
+    }
+
+    // ---- T268: F51.3's log lines and cancellable connect -------------------
+
+    fn test_addr(ip: &str, port: u16) -> SocketAddr {
+        SocketAddr::new(
+            ip.parse::<IpAddr>().expect("valid ip literal in test"),
+            port,
+        )
+    }
+
+    /// A reporter wired to its own channel, for a test to both drive
+    /// `is_cancelled` and inspect every line sent.
+    fn test_reporter() -> (
+        ConnectReporter,
+        std::sync::mpsc::Receiver<crate::connecting::ConnectLogEvent>,
+        Arc<AtomicBool>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reporter = ConnectReporter::new(
+            1,
+            crate::app::Side::Left,
+            cancel.clone(),
+            tx,
+            Arc::new(|| {}),
+        );
+        (reporter, rx, cancel)
+    }
+
+    fn local_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the local runtime must build in a test environment")
+    }
+
+    // -- describe_addresses: F51.3's 1/2/4-address examples ------------------
+
+    #[test]
+    fn describe_addresses_one_address() {
+        assert_eq!(
+            describe_addresses("srv", &[test_addr("192.0.2.10", 22)]),
+            "srv is 192.0.2.10"
+        );
+    }
+
+    #[test]
+    fn describe_addresses_two_addresses() {
+        assert_eq!(
+            describe_addresses(
+                "srv",
+                &[test_addr("192.0.2.10", 22), test_addr("192.0.2.11", 22)]
+            ),
+            "srv is 192.0.2.10 (and 1 more address)"
+        );
+    }
+
+    #[test]
+    fn describe_addresses_four_addresses() {
+        assert_eq!(
+            describe_addresses(
+                "srv",
+                &[
+                    test_addr("192.0.2.10", 22),
+                    test_addr("192.0.2.11", 22),
+                    test_addr("192.0.2.12", 22),
+                    test_addr("192.0.2.13", 22),
+                ]
+            ),
+            "srv is 192.0.2.10 (and 3 more addresses)"
+        );
+    }
+
+    // -- resolve: an IP literal never looks anything up ----------------------
+
+    #[test]
+    fn resolve_on_an_ipv4_literal_returns_at_once_with_no_lines() {
+        let (reporter, rx, _cancel) = test_reporter();
+        let local = local_runtime();
+
+        let addrs = local
+            .block_on(resolve("192.0.2.10", 22, &reporter))
+            .expect("an IP literal must resolve without any real lookup");
+
+        assert_eq!(addrs, vec![test_addr("192.0.2.10", 22)]);
+        assert!(
+            rx.try_recv().is_err(),
+            "an IP literal must log no lines at all"
+        );
+    }
+
+    #[test]
+    fn resolve_on_an_ipv6_literal_returns_at_once_with_no_lines() {
+        let (reporter, rx, _cancel) = test_reporter();
+        let local = local_runtime();
+
+        let addrs = local
+            .block_on(resolve("::1", 22, &reporter))
+            .expect("an IP literal must resolve without any real lookup");
+
+        assert_eq!(addrs, vec![test_addr("::1", 22)]);
+        assert!(
+            rx.try_recv().is_err(),
+            "an IP literal must log no lines at all"
+        );
+    }
+
+    // -- wait_cancelled -------------------------------------------------------
+
+    #[test]
+    fn wait_cancelled_resolves_within_200ms_of_the_flag_being_set_elsewhere() {
+        let (reporter, _rx, cancel) = test_reporter();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            cancel.store(true, Ordering::SeqCst);
+        });
+
+        let local = local_runtime();
+        let start = std::time::Instant::now();
+        local.block_on(wait_cancelled(&reporter));
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "wait_cancelled took {:?} after the flag was set",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_cancelled_never_resolves_for_a_silent_reporter() {
+        let reporter = ConnectReporter::silent();
+        let local = local_runtime();
+
+        let cancelled_first = local.block_on(async {
+            tokio::select! {
+                () = wait_cancelled(&reporter) => true,
+                () = tokio::time::sleep(Duration::from_millis(300)) => false,
+            }
+        });
+
+        assert!(
+            !cancelled_first,
+            "wait_cancelled must never resolve for a silent reporter"
+        );
+    }
+
+    // -- the select race itself (5.28's layer 3) ------------------------------
+
+    #[test]
+    fn the_select_race_prefers_cancellation_over_a_connect_that_never_resolves() {
+        let (reporter, _rx, cancel) = test_reporter();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::SeqCst);
+        });
+
+        let local = local_runtime();
+        let start = std::time::Instant::now();
+        let result: Result<Arc<dyn RemoteFs>, ConnectError> = local.block_on(async {
+            tokio::select! {
+                result = std::future::pending::<Result<Arc<dyn RemoteFs>, ConnectError>>() => result,
+                () = wait_cancelled(&reporter) => Err(ConnectError::Other(CANCELLED_TEXT.to_string())),
+            }
+        });
+
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "the race took {:?}, far longer than the 50 ms cancel delay",
+            start.elapsed()
+        );
+        let Err(ConnectError::Other(text)) = result else {
+            panic!("expected Err(Other(CANCELLED_TEXT))");
+        };
+        assert_eq!(text, CANCELLED_TEXT);
+    }
+
+    // -- connect_logged after shutdown ---------------------------------------
+
+    #[test]
+    fn connect_logged_after_shutdown_still_refuses_with_no_lines_emitted() {
+        let connector = SystemRemoteConnector::new();
+        connector.ensure_handle().expect("runtime builds in test");
+        connector.shutdown(Duration::from_millis(100));
+
+        let (reporter, rx, _cancel) = test_reporter();
+        let server = ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "192.0.2.10".to_string(),
+            host_shown: "192.0.2.10".to_string(),
+            port: 22,
+        };
+
+        let result =
+            connector.connect_logged(&server, &AuthInput::None, &KnownHosts::default(), &reporter);
+
+        let Err(ConnectError::Other(text)) = result else {
+            panic!("expected the exiting error");
+        };
+        assert_eq!(text, "the app is exiting; no new connection can be made");
+        assert!(
+            rx.try_recv().is_err(),
+            "shutdown must be checked before any line is ever emitted"
+        );
+    }
+
+    // -- no line-building function ever receives the password ----------------
+
+    #[test]
+    fn sign_in_line_helpers_never_receive_or_contain_the_password() {
+        let auth = AuthInput::Password(crate::net::Credentials {
+            user: "bob".to_string(),
+            password: "s3cr3t-password".to_string(),
+        });
+        let password = match &auth {
+            AuthInput::Password(creds) => creds.password.clone(),
+            AuthInput::None => String::new(),
+        };
+
+        let lines = [
+            signing_in_as_line("bob"),
+            TRYING_PASSWORD_LINE.to_string(),
+            TRYING_KEYBOARD_INTERACTIVE_LINE.to_string(),
+            SIGNED_IN_LINE.to_string(),
+        ];
+        for line in &lines {
+            assert!(
+                !line.contains(&password),
+                "line {line:?} must never contain the password"
+            );
+        }
     }
 }

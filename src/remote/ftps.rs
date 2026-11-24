@@ -167,10 +167,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsConnector as RustlsTlsConnector;
 
+use super::ssh::resolve;
 use super::{
     AuthInput, ConnectError, KnownHosts, RemoteEntry, RemoteError, RemoteFs, RemoteKind,
     RemoteListing, RemoteMeta, RemotePath, RemoteWriter, ServerKey, SkipKind,
 };
+use crate::connecting::ConnectReporter;
 
 /// The text every `FtpsFs`/adapter method below refuses a call with once
 /// [`super::ssh::SystemRemoteConnector::shutdown`] has set the shared flag
@@ -281,6 +283,51 @@ fn map_login_error(e: FtpError) -> ConnectError {
     }
 }
 
+/// The TCP+TLS half of [`open_session`] (task T268), split out so
+/// [`connect_ftps`]'s own `needs_credentials` branch can run it - and get
+/// F51.3's `Opening a connection...`/`TLS is set up.` lines, plus an
+/// accurate `Unreachable`/`Timeout`/`TlsRefused`/`Certificate` error - WITHOUT
+/// ever sending `USER`/`PASS`. Name lookup is [`resolve`] (Q318, shared with
+/// `ssh.rs`): skipped for an IP literal, otherwise its own `Looking up ...`/
+/// `<host> is ...` lines. TLS server names and the implicit-vs-explicit
+/// choice still use `server.host`/`server.port`, exactly as before - only
+/// the `addr` fed to `connect`/`connect_secure_implicit` changes, to the
+/// resolved `&[SocketAddr]`.
+async fn open_transport(
+    server: &ServerKey,
+    reporter: &ConnectReporter,
+) -> Result<AsyncRustlsFtpStream, ConnectError> {
+    let implicit = server.port == 990;
+    let addrs = resolve(&server.host, server.port, reporter).await?;
+    if implicit {
+        reporter.line(format!(
+            "Opening a TLS connection on port {}...",
+            server.port
+        ));
+        let stream = AsyncRustlsFtpStream::connect_secure_implicit(
+            addrs.as_slice(),
+            build_tls_connector()?,
+            &server.host,
+        )
+        .await
+        .map_err(map_implicit_connect_error)?;
+        reporter.line("TLS is set up.");
+        Ok(stream)
+    } else {
+        reporter.line(format!("Opening a connection on port {}...", server.port));
+        let plain = AsyncRustlsFtpStream::connect(addrs.as_slice())
+            .await
+            .map_err(map_implicit_connect_error)?;
+        reporter.line("Connected. Asking for TLS (AUTH TLS)...");
+        let stream = plain
+            .into_secure(build_tls_connector()?, &server.host)
+            .await
+            .map_err(map_into_secure_error)?;
+        reporter.line("TLS is set up.");
+        Ok(stream)
+    }
+}
+
 /// Opens a brand new, fully logged-in FTPS control connection: explicit TLS
 /// (connect, then `into_secure` sending `AUTH TLS`/`PBSZ 0`/`PROT P`) on
 /// every port except 990, implicit TLS on 990 (`suppaftp`'s own
@@ -289,34 +336,23 @@ fn map_login_error(e: FtpError) -> ConnectError {
 /// this build" fallback text). `USER`/`PASS` are sent only once TLS is up,
 /// per Q224. Used both for the main session ([`connect_ftps`]) and for every
 /// extra connection this session ever needs (`RemoteFs::fork`, and the
-/// `transfer_pool` data connections).
+/// `transfer_pool` data connections) - every caller other than the one
+/// user-visible connect itself passes `ConnectReporter::silent()` (task
+/// T268), so only that one connect ever gets F51.3's `Signing in as .../
+/// Signed in.` lines.
 async fn open_session(
     server: &ServerKey,
     password: &str,
+    reporter: &ConnectReporter,
 ) -> Result<AsyncRustlsFtpStream, ConnectError> {
-    let implicit = server.port == 990;
-    let mut stream = if implicit {
-        AsyncRustlsFtpStream::connect_secure_implicit(
-            (server.host.as_str(), server.port),
-            build_tls_connector()?,
-            &server.host,
-        )
-        .await
-        .map_err(map_implicit_connect_error)?
-    } else {
-        let plain = AsyncRustlsFtpStream::connect((server.host.as_str(), server.port))
-            .await
-            .map_err(map_implicit_connect_error)?;
-        plain
-            .into_secure(build_tls_connector()?, &server.host)
-            .await
-            .map_err(map_into_secure_error)?
-    };
+    let mut stream = open_transport(server, reporter).await?;
 
+    reporter.line(format!("Signing in as {}...", server.user));
     stream
         .login(server.user.as_str(), password)
         .await
         .map_err(map_login_error)?;
+    reporter.line("Signed in.");
     stream
         .transfer_type(FileType::Binary)
         .await
@@ -340,8 +376,8 @@ pub(crate) async fn connect_ftps(
     _trust: &KnownHosts,
     runtime_handle: &tokio::runtime::Handle,
     shut_down: &Arc<AtomicBool>,
+    reporter: &ConnectReporter,
 ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
-    let implicit = server.port == 990;
     let probe_password = match auth {
         AuthInput::Password(creds) => Some(creds.password.clone()),
         AuthInput::None => None,
@@ -355,33 +391,15 @@ pub(crate) async fn connect_ftps(
     let password_for_handshake = probe_password.clone().unwrap_or_default();
 
     if needs_credentials {
-        // Still perform the TLS half of the handshake so a bad address/
-        // refused TLS/untrusted certificate is reported precisely, without
-        // ever sending `USER`/`PASS` with a placeholder.
-        let tls_result = if implicit {
-            AsyncRustlsFtpStream::connect_secure_implicit(
-                (server.host.as_str(), server.port),
-                build_tls_connector()?,
-                &server.host,
-            )
-            .await
-            .map(|_| ())
-            .map_err(map_implicit_connect_error)
-        } else {
-            let plain = AsyncRustlsFtpStream::connect((server.host.as_str(), server.port))
-                .await
-                .map_err(map_implicit_connect_error)?;
-            plain
-                .into_secure(build_tls_connector()?, &server.host)
-                .await
-                .map(|_| ())
-                .map_err(map_into_secure_error)
-        };
-        tls_result?;
+        // Still perform the TLS half of the handshake (F51.3's own lines,
+        // via `open_transport`) so a bad address/refused TLS/untrusted
+        // certificate is reported precisely, without ever sending
+        // `USER`/`PASS` with a placeholder.
+        open_transport(server, reporter).await?;
         return Err(ConnectError::NeedsCredentials);
     }
 
-    let mut stream = open_session(server, &password_for_handshake).await?;
+    let mut stream = open_session(server, &password_for_handshake, reporter).await?;
 
     let (mlst_supported, mfmt_supported) = match stream.feat().await {
         Ok(features) => (features.contains_key("MLST"), features.contains_key("MFMT")),
@@ -454,7 +472,9 @@ async fn checkout_transfer_connection(
     if let Some(conn) = pool.lock().await.pop() {
         return Ok((conn, true));
     }
-    let conn = open_session(server, password)
+    // Never the one user-visible connect (task T268): `fork`/the transfer
+    // pool open their own, background connections silently.
+    let conn = open_session(server, password, &ConnectReporter::silent())
         .await
         .map_err(connect_error_to_remote_error)?;
     Ok((conn, false))
@@ -856,9 +876,10 @@ impl RemoteFs for FtpsFs {
             if from_pool {
                 if let Err(e) = &result {
                     if matches!(e, FtpError::ConnectionError(_) | FtpError::SecureError(_)) {
-                        let mut fresh = open_session(&server, &password)
-                            .await
-                            .map_err(connect_error_to_remote_error)?;
+                        let mut fresh =
+                            open_session(&server, &password, &ConnectReporter::silent())
+                                .await
+                                .map_err(connect_error_to_remote_error)?;
                         configure_passive_mode(&mut fresh, epsv_supported.load(Ordering::SeqCst));
                         result = fresh.retr_as_stream(path.as_str()).await;
                         connection = fresh;
@@ -909,9 +930,10 @@ impl RemoteFs for FtpsFs {
             if from_pool {
                 if let Err(e) = &result {
                     if matches!(e, FtpError::ConnectionError(_) | FtpError::SecureError(_)) {
-                        let mut fresh = open_session(&server, &password)
-                            .await
-                            .map_err(connect_error_to_remote_error)?;
+                        let mut fresh =
+                            open_session(&server, &password, &ConnectReporter::silent())
+                                .await
+                                .map_err(connect_error_to_remote_error)?;
                         configure_passive_mode(&mut fresh, epsv_supported.load(Ordering::SeqCst));
                         result = fresh.put_with_stream(path.as_str()).await;
                         connection = fresh;
@@ -985,7 +1007,11 @@ impl RemoteFs for FtpsFs {
         let rt = self.rt.clone();
         let shut_down = self.shut_down.clone();
         let open_result = self.rt.block_on(async {
-            tokio::time::timeout(crate::net::NET_TIMEOUT, open_session(&server, &password)).await
+            tokio::time::timeout(
+                crate::net::NET_TIMEOUT,
+                open_session(&server, &password, &ConnectReporter::silent()),
+            )
+            .await
         });
         let mut stream = match open_result {
             Ok(Ok(stream)) => stream,

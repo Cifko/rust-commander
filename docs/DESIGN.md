@@ -24940,7 +24940,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     before the error dialog appears. This is a property of F51.3's design, not a bug in this
     implementation; left as-is unless the user wants it revisited.
 
-- [ ] T268 (F51): The real connectors' lines and cancellable connect (F51.3, F51.5; Q317, Q318,
+- [x] T268 (F51): The real connectors' lines and cancellable connect (F51.3, F51.5; Q317, Q318,
   Q319).
   - Files: `src/remote/ssh.rs`, `src/remote/ftps.rs`.
   - `SystemRemoteConnector::connect_logged`:
@@ -24982,6 +24982,23 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
       the SSH sign-in line helpers with a password-bearing `AuthInput` and checks the password is
       not in any line).
   Deps: T266, T265.
+  - **Done.** Implemented exactly as designed in `src/remote/ssh.rs`, `src/remote/ftps.rs` and
+    `Cargo.toml` (enabled tokio's `macros` feature, pre-approved by the design, no new crate).
+    `resolve`/`describe_addresses`, `wait_cancelled`, and the `biased select!` race against
+    `connect_inner` thread a real `ConnectReporter` through SSH/SFTP/SCP/FTPS. Both `russh`
+    0.65.2 and `suppaftp` 13.0.0 confirmed (from their actual vendored source) to accept
+    resolved addresses, so no scheme needed the no-lookup fallback. `cargo build`/`test`/`clippy
+    -D warnings`/`fmt --check` clean. Reviewer: APPROVE, with one MINOR optional finding (the
+    select race lacked `biased;`, so an already-cancelled start could still let `connect_inner`
+    be polled first) - fixed. Tester: PASS, with independent loopback-server probes (since
+    removed) proving a real stalled SSH handshake aborts promptly on cancel (not after the 20s
+    timeout), that the biased tie-break truly emits zero log lines when already cancelled before
+    the call even starts (120 iterations, no exception), and that a real, complete password
+    sign-in through the loopback test server never logs the password in any of its lines.
+  - **Design note (not fixed here, no task filed):** the reviewer confirmed cancellation can
+    still send one or two connect-log lines for an id cancelled mid-race in a true "both ready at
+    once" tie (now only the already-cancelled-at-start case is deterministic); this is accepted,
+    since T269 drops lines and late results for cancelled ids regardless.
 
 - [ ] T269 (F51): The `AppState` side: state, log channel, Cancel, late results, key guard
   (F51.1, F51.3-F51.8, F51.10; Q315, Q316, Q319, Q320, Q322, Q323).
