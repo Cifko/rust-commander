@@ -9524,8 +9524,9 @@ Acceptance criteria:
     `Start` then comes back.
   - Examples on the example tree, archives off:
     - `*.txt`: `Done: 3 found, 7 files checked.`;
-    - the same with access denied on `C:\t\sub\deep`: `Done: 2 found, 6 files checked. 1 could not
-      be read.` (`f.md` is never seen).
+    - the same with access denied on `C:\t\sub\deep`: `Done: 3 found, 6 files checked. 1 could not
+      be read.` (`a.txt`, `b.TXT` and `sub\e.txt` still match; `f.md` is never seen, since
+      `deep` - the only folder containing a `.md` file - is the one denied).
   - The worker thread ending without a final message (a panic) shows
     `Stopped: <F> found, <N> files checked. The search ended unexpectedly.` in `error_text`.
   - A read that blocks (a hung share) cannot be interrupted. Stop waits for it, and closing the
@@ -16508,7 +16509,9 @@ Rules:
   - **Listing a real folder.**
     - Use `std::fs::read_dir` entry by entry. A failing entry adds 1 to `unreadable` and is
       skipped, never failing the folder (unlike `fs::listing::read_dir`).
-    - Classify each entry with `symlink_metadata`, following Q12:
+    - Classify each entry with the `DirEntry`'s own unfollowed `metadata()` (equivalent to
+      `symlink_metadata` on both platforms, and the same call `fs::listing::read_dir` already
+      uses, with no extra syscall per entry), following Q12:
       - a symlink is followed with `metadata`;
       - a directory target is "dir, never entered";
       - a dangling link goes through `fs::listing::dir_kind_from_attributes`.
@@ -23652,7 +23655,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     5.27's own interface sketch still says Hex uses `regex::bytes::Regex`; note here that it
     actually uses `memchr::memmem::Finder` now - a private-internals correction, not a design
     violation. Reviewer: APPROVE (round 2). Tester: PASS.
-- [ ] T254 (F50): `findfiles/mod.rs` and `walk.rs` for real folders (F50.5, F50.8, F50.13 for
+- [x] T254 (F50): `findfiles/mod.rs` and `walk.rs` for real folders (F50.5, F50.8, F50.13 for
   folders, F50.15's texts; Q291, Q294, Q302, Q305).
   - Every `findfiles/mod.rs` item of 5.27 except `FindWindow`'s `job` type, which may be a
     placeholder until T255. That covers `FindForm` (+ `Default` = F50.3's defaults),
@@ -23680,6 +23683,28 @@ hand check) needs the user's explicit permission, asked up front, before it star
       `Stopping...` and `Crashed`.
   - No `src/ui/**` changes.
   Deps: T252, T253.
+  - **Done.** Every `findfiles/mod.rs` item implemented (`FindWindow`'s `job` field stays a
+    placeholder, as planned, until T256's real worker), plus the iterative, non-recursive
+    `walk::run` for real folders. Review round 1 found 1 MAJOR: result shown-paths and
+    `Entering` texts were built from the root exactly as the user typed it (`root_shown`)
+    instead of the resolved path, so a root containing `..` or forward slashes produced visibly
+    wrong result rows (`FoundItem::folder`, used for actual navigation, was already correct -
+    only the display text had the bug) - fixed by seeding the walk from the resolved
+    `q.root.display()`, keeping `root_shown` only for F50.13's two failure texts. 5 MINORs also
+    fixed: `ContentMatcher` was rebuilt per file instead of once; an unnecessary extra
+    `symlink_metadata` call per entry where `DirEntry::metadata()` already gives the same
+    unfollowed result at no extra cost (same approach `fs::listing` already uses - 5.27's own
+    wording corrected to match); a weak access-denied test assertion (the fix also caught a
+    real error in this doc's own F50.15 worked example - "2 found" corrected to the actual "3
+    found"); duplicated test coverage between the inline unit tests and the integration file
+    (trimmed to one copy each); and a junction test that pointed at an unrelated sibling folder
+    instead of the root's own parent, the actual cycle case that matters. Round 2 reviewer
+    reproduced the original shown-path bug against the fix and confirmed it's resolved, traced
+    through `item.metadata()`'s equivalence for symlink/junction/dangling-link classification,
+    and confirmed the junction fix is genuine with no loop risk. Tester independently built a
+    fresh tempdir tree and root-with-`..` query from scratch to re-confirm both the sort order
+    and the shown-path fix, and exercised `validate`/`status_text` with inputs the existing
+    tests didn't already cover. Reviewer: APPROVE (round 2). Tester: PASS.
 - [ ] T255 (F50): archives in `walk.rs` (F50.12, F50.13 for archives; Q299).
   - The "Searching an archive" and archive-root rules of 5.27, reusing `archive::read_index`,
     `ArchiveIndex::list`/`member`, `archive::extract_members`, `app::archive_path` and
