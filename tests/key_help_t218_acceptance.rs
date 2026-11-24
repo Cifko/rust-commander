@@ -64,7 +64,8 @@ fn row_full(context: HelpContext) -> Vec<RowFull> {
 /// Spot-check 1 of 5 (DESIGN.md 5.23, section 2 "Panels"): every row's
 /// exact `(keys, action, chords)`, transcribed by hand from the design
 /// doc's table (post-T224, including its fixed `Shift+Up / Shift+Down` and
-/// `Shift+PageUp / Shift+PageDown` separators).
+/// `Shift+PageUp / Shift+PageDown` separators, and post-T250, including its
+/// two new `Num +`/`Num -` rows, F49.9).
 #[test]
 fn panels_rows_match_design_doc_5_23_section_2() {
     assert_eq!(
@@ -142,6 +143,16 @@ fn panels_rows_match_design_doc_5_23_section_2() {
                     (Key::PageUp, Modifiers::SHIFT),
                     (Key::PageDown, Modifiers::SHIFT)
                 ]
+            ),
+            (
+                "Num +",
+                "Mark the files that match a mask (for example *.jpg)",
+                vec![(Key::Plus, Modifiers::NONE)]
+            ),
+            (
+                "Num -",
+                "Unmark the files that match a mask",
+                vec![(Key::Minus, Modifiers::NONE)]
             ),
             ("F3", "View the file", vec![(Key::F3, Modifiers::NONE)]),
             ("F4", "Edit the file", vec![(Key::F4, Modifiers::NONE)]),

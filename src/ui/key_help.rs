@@ -249,6 +249,16 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::PageUp, Shift), (Key::PageDown, Shift)]),
             },
             HelpRow {
+                keys: "Num +",
+                action: "Mark the files that match a mask (for example *.jpg)",
+                chords: Keys(&[(Key::Plus, NoMods)]),
+            },
+            HelpRow {
+                keys: "Num -",
+                action: "Unmark the files that match a mask",
+                chords: Keys(&[(Key::Minus, NoMods)]),
+            },
+            HelpRow {
                 keys: "F3",
                 action: "View the file",
                 chords: Keys(&[(Key::F3, NoMods)]),

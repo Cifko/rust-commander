@@ -23498,7 +23498,7 @@ ones most worth confirming with the user, since each could reasonably go the oth
     `set_marks_matching` is a plain "set" (not cumulative toggling) across two different masks,
     and that an invalid mask genuinely keeps the dialog open via `confirm_dialog`. Reviewer:
     APPROVE. Ux-reviewer: APPROVE. Tester: PASS.
-- [ ] T250 (F49): Num+/Num- keys, the dialog, and the F1 list (F49.1, F49.3, F49.4, F49.9).
+- [x] T250 (F49): Num+/Num- keys, the dialog, and the F1 list (F49.1, F49.3, F49.4, F49.9).
   - `ui/keys.rs` (`map_key`'s two entries, `is_numpad_group_key`), `ui/mod.rs`
     (`handle_panel_keyboard`'s keypad gate, search-branch swallow and typed-character swallow),
     `ui/dialogs.rs` (drawing, `is_live_text_field`, `has_live_text_field`) and
@@ -23521,6 +23521,21 @@ ones most worth confirming with the user, since each could reasonably go the oth
     - with the drive menu open: no dialog opens;
     - Esc closes the dialog with no marks; Tab cycles field, OK, Cancel; OK is disabled for `;`.
   Deps: T249.
+  - **Done.** This completes F49 end to end. `is_numpad_group_key`, the keypad gate and
+    `swallow_text` mechanism in `handle_panel_keyboard`, the real dialog drawing (replacing
+    T249's interim stub), and the two F1 rows all implemented exactly as 5.26 describes, with
+    every listed test. Code review: APPROVE (1 non-blocking MINOR: `map_key`'s doc comment list
+    still didn't mention the new Plus/Minus entries). Ux-reviewer: APPROVE, after a headless
+    probe with offscreen-rendered PNGs confirming the dialog opens focused/selected, OK is
+    genuinely non-focusable (not just logically disabled) when checked via Tab-skip, and the
+    swallow mechanism really is load-bearing (confirmed by sending extra characters in the same
+    batch as the opening key and watching them land in the field without it); found 2 MINORs,
+    neither blocking: the Mark/Unmark dialog shares one modal id, so Unmark's longer prompt can
+    wrap onto a second line if it reuses Mark's narrower remembered width from earlier in the
+    session (spun off as its own follow-up task, since other dialogs sharing one id across a
+    changing prompt may have the same latent bug); and some test-coverage gaps (an extra settle
+    frame after Enter, a direct Tab-skip proof of OK's disabled state, Shift+Tab) which the
+    tester closed directly. Reviewer: APPROVE. Ux-reviewer: APPROVE. Tester: PASS.
 
 ### Tasks for F50 (Find Files, Alt+F7) (T251-T260)
 

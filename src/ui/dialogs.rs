@@ -37,6 +37,7 @@ use crate::app::{
     remote_credentials_message, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog,
     HostKeyPrompt,
 };
+use crate::mask::NameMask;
 use crate::ops::pack::{level_label, pack_ok_enabled, MAX_PACK_LEVEL};
 use crate::ops::OpKind;
 use crate::remote::{HostKeyInfo, ServerKey};
@@ -471,12 +472,7 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
         Dialog::HostKey { .. } => false,
         // F45.3/5.24: `show_pack`'s own field id (T236).
         Dialog::Pack { .. } => id == egui::Id::new("pack_dialog").with("name_field"),
-        // F49.3/5.26: the field's id, named in the interfaces list -
-        // `show`'s own `Dialog::MarkGroup` arm below is only an interim
-        // no-op for now (T250 adds the real `text_input_modal` call), but
-        // the id is already fixed here so the two can never drift apart
-        // once it does, mirroring `Dialog::Pack`'s own T235/T236 precedent
-        // above.
+        // F49.3/5.26: `show_mark_group`'s own field id (T250).
         Dialog::MarkGroup { .. } => id == egui::Id::new("mark_group_dialog").with("text_field"),
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
@@ -655,13 +651,9 @@ pub fn show(
             level,
             palette,
         ),
-        // T249 interim arm: `Dialog::MarkGroup` can be built by
-        // `Command::MarkGroup`/`Command::UnmarkGroup`'s dispatch (`app.rs`,
-        // this task) but Num+/Num- are not mapped yet, so no user-reachable
-        // path can open it before T250 replaces this with the real
-        // `text_input_modal` call (F49.3/F49.4) - the same T235/T236
-        // precedent `Dialog::Pack` followed above.
-        Dialog::MarkGroup { .. } => None,
+        // F49.3/F49.4 (T250): replaces T249's interim `None` arm now that
+        // Num+/Num- (`ui/keys.rs::map_key`) can actually reach this dialog.
+        Dialog::MarkGroup { mark, text } => show_mark_group(ctx, *mark, text, just_opened, palette),
     }
 }
 
@@ -1011,6 +1003,42 @@ pub(crate) fn mkdir_with_focus_snapshot(
         },
         text,
         error,
+        palette,
+    )
+}
+
+/// F49.3's Mark/Unmark dialog (`Dialog::MarkGroup`, T250), built on
+/// [`text_input_modal`] exactly as [`show_mkdir`] is: `mark` (`true` for
+/// Num+, `false` for Num-) picks the title (`Mark files`/`Unmark files`) and
+/// the prompt's verb (F49.3). OK is disabled while `text` has no mask left
+/// after `NameMask::parse` (F49.4) - the same check `AppState::confirm_dialog`
+/// makes on its own `Dialog::MarkGroup` arm, duplicated here only as a
+/// `fn(&str) -> bool` predicate (T250's design comment: `ok_enabled = |t|
+/// NameMask::parse(t).is_some()`) rather than shared code, since neither side
+/// needs the parsed `NameMask` itself. There is no error line (F49.3: "the
+/// only invalid input is an empty one, which disables OK").
+fn show_mark_group(
+    ctx: &egui::Context,
+    mark: bool,
+    text: &mut String,
+    just_opened: bool,
+    palette: &Palette,
+) -> Option<DialogOutcome> {
+    let title = if mark { "Mark files" } else { "Unmark files" };
+    let verb = if mark { "Mark" } else { "Unmark" };
+    let prompt = format!("{verb} the files whose names match (for example *.jpg;*.png):");
+    text_input_modal(
+        ctx,
+        TextModalParams {
+            id: egui::Id::new("mark_group_dialog"),
+            title,
+            prompt: &prompt,
+            ok_enabled: |t| NameMask::parse(t).is_some(),
+            checking: false,
+            just_opened,
+        },
+        text,
+        None,
         palette,
     )
 }

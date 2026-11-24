@@ -6373,6 +6373,13 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // an immediate `ctx.memory_mut` call from inside this closure) and
     // applied once, after `ctx.input_mut` returns below.
     let mut history_surrender_focus = false;
+    // F49.1 (5.26, T250): set to `'+'`/`'-'` right after a keypad Num+/Num-
+    // dispatches `Command::MarkGroup`/`Command::UnmarkGroup` (which opens
+    // `Dialog::MarkGroup` and focuses its field), so the very next
+    // `Event::Text` in this same batch - the one egui-winit pairs with that
+    // same key press - is dropped instead of reaching the field, rather than
+    // adding a stray `+`/`-` to its fresh `*.*`/remembered-mask selection.
+    let mut swallow_text: Option<char> = None;
 
     ctx.input_mut(|input| {
         input.events.retain(|event| {
@@ -6456,14 +6463,31 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
             if state.history_menu.is_some() {
                 return history_menu_event(event, state, &mut history_surrender_focus);
             }
+            // F49.1 (T250): the `Event::Text` `swallow_text` is waiting for,
+            // dropped here before it ever reaches the match below (so it
+            // never starts the command line or types into the dialog's
+            // freshly focused field) - see `swallow_text`'s own declaration
+            // above for the full mechanism. Any other event (including a
+            // `Text` whose content doesn't equal the swallowed character,
+            // which should never actually happen) falls through unchanged.
+            if let egui::Event::Text(text) = event {
+                if let Some(c) = swallow_text {
+                    if text.chars().eq(std::iter::once(c)) {
+                        swallow_text = None;
+                        return false;
+                    }
+                }
+            }
             match event {
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed: true,
                     modifiers,
                     ..
                 } => {
                     let key = *key;
+                    let physical_key = *physical_key;
                     let modifiers = *modifiers;
                     if state.search.is_some() {
                         if let Some(cmd) = keys::map_search_key(key, modifiers) {
@@ -6474,6 +6498,16 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                             // falls through to `map_key`'s `ToggleMark` -
                             // its own `Event::Text(" ")` (handled below)
                             // does the actual typing.
+                            false
+                        } else if (key == egui::Key::Plus || key == egui::Key::Minus)
+                            && modifiers.is_none()
+                        {
+                            // F49.1, Q287: swallowed here, exactly like
+                            // Space just above, so Num+/Num- type `+`/`-`
+                            // into the query (F8.2) instead of falling
+                            // through to the `map_key` arm just below, which
+                            // would otherwise dispatch `MarkGroup`/
+                            // `UnmarkGroup` and close the search.
                             false
                         } else if let Some(cmd) = keys::map_key(key, modifiers) {
                             state.dispatch(cmd);
@@ -6516,8 +6550,29 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         armed = Some(key);
                         false
                     } else if let Some(cmd) = keys::map_key(key, modifiers) {
-                        state.dispatch(cmd);
-                        false
+                        if matches!(cmd, Command::MarkGroup | Command::UnmarkGroup)
+                            && !keys::is_numpad_group_key(key, physical_key)
+                        {
+                            // F49.1 (Q286): this is the main-row `+`/`-`, not
+                            // the keypad's - `map_key` cannot tell the two
+                            // apart itself (it has no access to
+                            // `physical_key`), so this caller does, and
+                            // leaves the key event unconsumed so its
+                            // `Event::Text` still starts the command line
+                            // (F12.2), exactly as if `map_key` had returned
+                            // `None` for it.
+                            true
+                        } else {
+                            state.dispatch(cmd);
+                            if matches!(cmd, Command::MarkGroup | Command::UnmarkGroup) {
+                                // F49.1: the dialog this just opened must not
+                                // also receive the `+`/`-` character that
+                                // triggered it - see `swallow_text`'s own
+                                // declaration above.
+                                swallow_text = Some(if key == egui::Key::Plus { '+' } else { '-' });
+                            }
+                            false
+                        }
                     } else {
                         true
                     }
@@ -43088,6 +43143,783 @@ mod t198_tester_acceptance_tests {
              left edge (host_key_fingerprint_row's ui.painter().text \
              left-alignment) - got {trusted_label_rect:?} vs \
              {offered_label_rect:?}"
+        );
+    }
+}
+
+/// F49 (Num+/Num-, T250): the keypad gate in `handle_panel_keyboard`
+/// (`keys::is_numpad_group_key`), the `swallow_text` mechanism, the
+/// search-open swallow, and the real `Dialog::MarkGroup` drawing through
+/// `text_input_modal` - driven through the real `CommanderApp::frame`, the
+/// same `raw_input_hook` -> `run_ui` order `pack_dialog_tests` uses, since
+/// checking the dialog's own focus/selection needs the real `dialogs::show`
+/// call that only runs inside a whole frame.
+#[cfg(test)]
+mod mark_group_keyboard_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, QuickSearch, SearchStatus, Side};
+    use crate::panel::PanelState;
+    use crate::ui::command_line;
+    use crate::ui::dialogs::{self, DialogButton};
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(
+        key: egui::Key,
+        physical_key: Option<egui::Key>,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn text_event(s: &str) -> egui::Event {
+        egui::Event::Text(s.to_string())
+    }
+
+    /// One whole frame, through `CommanderApp::raw_input_hook` first - the
+    /// real `eframe::App` step `pack_dialog_tests::frame`'s own doc comment
+    /// explains in full.
+    fn frame(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+
+        let mut input = windowed_input();
+        input.events = events;
+        app.raw_input_hook(ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn idle(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(app, ctx, Vec::new())
+    }
+
+    /// Two frames past a dialog freshly opened - the frame it opens on is
+    /// also egui's own disabled sizing pass for the brand-new modal id, so
+    /// the field it focuses on open only actually shows focused by the frame
+    /// after that (`pack_dialog_tests::open_and_settle`'s own doc comment).
+    fn open_and_settle(app: &mut CommanderApp, ctx: &egui::Context) {
+        let _ = idle(app, ctx);
+        let _ = idle(app, ctx);
+    }
+
+    fn focused(ctx: &egui::Context) -> Option<egui::Id> {
+        ctx.memory(|m| m.focused())
+    }
+
+    fn field_id() -> egui::Id {
+        egui::Id::new("mark_group_dialog").with("text_field")
+    }
+
+    fn button_id(ctx: &egui::Context, button: DialogButton) -> egui::Id {
+        dialogs::DialogButtons::load(ctx, dialogs::main_dialog_scope())
+            .0
+            .into_iter()
+            .find(|(_, b)| *b == button)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("no {button:?} button registered"))
+    }
+
+    fn ok_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, DialogButton::Ok)
+    }
+
+    fn cancel_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, DialogButton::Cancel)
+    }
+
+    fn tab(app: &mut CommanderApp, ctx: &egui::Context, shift: bool) -> egui::FullOutput {
+        let modifiers = if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        let _ = frame(app, ctx, vec![key_event(egui::Key::Tab, None, modifiers)]);
+        idle(app, ctx)
+    }
+
+    fn enter(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Enter, None, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn esc(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Escape, None, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn type_text(app: &mut CommanderApp, ctx: &egui::Context, text: &str) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            text.chars().map(|c| text_event(&c.to_string())).collect(),
+        )
+    }
+
+    /// A left (active) panel with rows `0:[..] 1:a.txt 2:b.jpg 3:c.JPG
+    /// 4:d.png` (a trimmed version of F49.8's own fixture), cursor off
+    /// `[..]`, no marks; an empty right panel.
+    fn app_rig() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.jpg", "c.JPG", "d.png"] {
+            std::fs::File::create(left_dir.path().join(name)).unwrap();
+        }
+        let right_dir = tempfile::tempdir().unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.move_cursor(1); // off `[..]`, onto `a.txt`
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    fn row_of(app: &CommanderApp, name: &str) -> usize {
+        app.state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_else(|| panic!("no row named {name:?} among {:?}", app.state.left.entries))
+    }
+
+    /// The real keypad's `+`: logical and physical `Key::Plus` (Q286).
+    fn keypad_plus() -> egui::Event {
+        key_event(
+            egui::Key::Plus,
+            Some(egui::Key::Plus),
+            egui::Modifiers::NONE,
+        )
+    }
+
+    /// The real keypad's `-`: logical and physical `Key::Minus` (Q286).
+    fn keypad_minus() -> egui::Event {
+        key_event(
+            egui::Key::Minus,
+            Some(egui::Key::Minus),
+            egui::Modifiers::NONE,
+        )
+    }
+
+    /// F49.1: keypad `+` opens the `Mark files` dialog with `*.*` fully
+    /// selected and focused by the first visible frame, the field holds no
+    /// stray `+` (the `swallow_text` mechanism), and the command line stays
+    /// empty and unfocused.
+    #[test]
+    fn keypad_plus_opens_mark_dialog_with_prefill_selected_and_no_stray_plus() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx); // frame 0: idle, matching normal startup
+
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        assert_eq!(
+            app.state.dialog,
+            Some(Dialog::MarkGroup {
+                mark: true,
+                text: "*.*".to_string(),
+            }),
+            "keypad + should have opened Dialog::MarkGroup prefilled *.*, \
+             with no stray + appended to it"
+        );
+
+        let _ = idle(&mut app, &ctx); // the first actually-visible frame
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id()),
+            "the field should be focused once the dialog is visible"
+        );
+        let saved_state = egui::text_edit::TextEditState::load(&ctx, field_id())
+            .expect("the field's TextEditState should have been stored");
+        let selected_range = saved_state
+            .cursor
+            .char_range()
+            .expect("a selection range should be stored");
+        assert_eq!(
+            selected_range.as_sorted_char_range(),
+            egui::text::CharIndex(0)..egui::text::CharIndex("*.*".chars().count()),
+            "*.* should be fully selected"
+        );
+
+        assert!(
+            app.state.command_line.is_empty(),
+            "the command line must stay empty"
+        );
+        assert_ne!(
+            focused(&ctx),
+            Some(command_line::command_line_id()),
+            "the command line must not have focus"
+        );
+    }
+
+    /// F49.6/F49.8: typing `*.jpg` over the selected `*.*`, then Enter, marks
+    /// every file whose name matches (`b.jpg`, `c.JPG`) and leaves the rest
+    /// (`a.txt`, `d.png`) unmarked; the cursor does not move.
+    #[test]
+    fn typing_a_mask_and_enter_marks_matching_files() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        open_and_settle(&mut app, &ctx);
+        let cursor_before = app.state.left.cursor;
+
+        let _ = type_text(&mut app, &ctx, "*.jpg");
+        match &app.state.dialog {
+            Some(Dialog::MarkGroup { text, .. }) => assert_eq!(text, "*.jpg"),
+            other => panic!("expected Dialog::MarkGroup, got {other:?}"),
+        }
+        let _ = enter(&mut app, &ctx);
+        let _ = idle(&mut app, &ctx); // the deferred-Enter resolution frame
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+        assert!(app.state.left.is_marked(row_of(&app, "b.jpg")));
+        assert!(app.state.left.is_marked(row_of(&app, "c.JPG")));
+        assert!(!app.state.left.is_marked(row_of(&app, "a.txt")));
+        assert!(!app.state.left.is_marked(row_of(&app, "d.png")));
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "the cursor must not move"
+        );
+    }
+
+    /// F49.6: keypad `-`, with the field confirmed, unmarks matching files
+    /// and leaves other marks alone.
+    #[test]
+    fn keypad_minus_unmarks_matching_files() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.left.set_mark_at(row_of(&app, "b.jpg"), true);
+        app.state.left.set_mark_at(row_of(&app, "d.png"), true);
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(&mut app, &ctx, vec![keypad_minus(), text_event("-")]);
+        assert_eq!(
+            app.state.dialog,
+            Some(Dialog::MarkGroup {
+                mark: false,
+                text: "*.*".to_string(),
+            }),
+            "keypad - should have opened Dialog::MarkGroup prefilled *.*, \
+             with no stray - appended to it"
+        );
+        open_and_settle(&mut app, &ctx);
+
+        let _ = type_text(&mut app, &ctx, "*.jpg");
+        let _ = enter(&mut app, &ctx);
+        let _ = idle(&mut app, &ctx);
+
+        assert!(app.state.dialog.is_none());
+        assert!(!app.state.left.is_marked(row_of(&app, "b.jpg")));
+        assert!(
+            app.state.left.is_marked(row_of(&app, "d.png")),
+            "d.png should stay marked - only the matching b.jpg was unmarked"
+        );
+    }
+
+    /// F49.1, Q286: the main-row `+` (logical `Plus`, physical `Equals` on a
+    /// US layout or `Num1` on a Czech/Slovak layout) is not Num+ - it keeps
+    /// its F12.2 meaning (starts the command line) and opens no dialog.
+    #[test]
+    fn main_row_plus_starts_the_command_line_and_opens_no_dialog() {
+        for physical in [egui::Key::Equals, egui::Key::Num1] {
+            let (_left_dir, _right_dir, mut app) = app_rig();
+            let ctx = egui::Context::default();
+            let _ = idle(&mut app, &ctx);
+
+            let _ = frame(
+                &mut app,
+                &ctx,
+                vec![
+                    key_event(egui::Key::Plus, Some(physical), egui::Modifiers::NONE),
+                    text_event("+"),
+                ],
+            );
+            assert!(
+                app.state.dialog.is_none(),
+                "main-row + (physical {physical:?}) must not open a dialog"
+            );
+            assert_eq!(app.state.command_line, "+");
+        }
+    }
+
+    /// F49.1, Q286: the main-row `-` on a layout that puts it away from the
+    /// keypad's own US position (Slovak/Czech/German/French - physical
+    /// `Slash` here) keeps its F12.2 meaning too.
+    #[test]
+    fn main_row_minus_on_a_non_us_layout_starts_the_command_line() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(
+                    egui::Key::Minus,
+                    Some(egui::Key::Slash),
+                    egui::Modifiers::NONE,
+                ),
+                text_event("-"),
+            ],
+        );
+        assert!(app.state.dialog.is_none());
+        assert_eq!(app.state.command_line, "-");
+    }
+
+    /// F49.1, Q287: with a quick search open, Num+/Num- type into the query
+    /// instead of dispatching a command - the search stays open and no
+    /// dialog opens.
+    #[test]
+    fn with_quick_search_open_plus_and_minus_type_into_the_query() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        app.state.search = Some(QuickSearch {
+            query: String::new(),
+            status: SearchStatus::Empty,
+        });
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        assert!(app.state.dialog.is_none(), "no dialog should have opened");
+        let search = app
+            .state
+            .search
+            .clone()
+            .expect("the search should still be open");
+        assert_eq!(search.query, "+");
+
+        let _ = frame(&mut app, &ctx, vec![keypad_minus(), text_event("-")]);
+        assert!(app.state.dialog.is_none());
+        let search = app
+            .state
+            .search
+            .clone()
+            .expect("the search should still be open");
+        assert_eq!(search.query, "+-");
+    }
+
+    /// F49.1: with the command line already focused, Num+ types `+` into it
+    /// (F12.3), the same as the main-row key.
+    #[test]
+    fn with_command_line_focused_plus_types_into_it() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.command_line = "abc".to_string();
+        let _ = idle(&mut app, &ctx);
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(command_line::command_line_id()));
+
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        assert!(app.state.dialog.is_none());
+        assert_eq!(app.state.command_line, "abc+");
+    }
+
+    /// F49.1/F49.2: while the drive menu is open, Num+ does nothing - no
+    /// dialog opens and the menu stays open.
+    #[test]
+    fn with_drive_menu_open_num_plus_opens_no_dialog() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        app.state.dispatch(Command::DriveMenu(Side::Left));
+        assert!(app.state.drive_menu.is_some());
+
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        assert!(app.state.dialog.is_none(), "no dialog should have opened");
+        assert!(
+            app.state.drive_menu.is_some(),
+            "the drive menu should stay open"
+        );
+    }
+
+    /// F49.4: Esc closes the dialog with nothing marked, and the remembered
+    /// mask (F49.7) stays whatever it was before.
+    #[test]
+    fn esc_closes_with_no_marks_and_keeps_the_remembered_mask() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        open_and_settle(&mut app, &ctx);
+
+        let _ = type_text(&mut app, &ctx, "*.jpg");
+        let _ = esc(&mut app, &ctx);
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Esc should have closed the dialog"
+        );
+        assert!(!app.state.left.is_marked(row_of(&app, "b.jpg")));
+        assert_eq!(
+            app.state.last_group_mask, "*.*",
+            "F49.7: Esc must not change the remembered mask"
+        );
+    }
+
+    /// F49.4/F32.2: Tab order is field, OK, Cancel, wrapping back to the
+    /// field; OK is disabled (and Enter does nothing) while the field holds
+    /// only `;` - no mask left after `NameMask::parse`.
+    #[test]
+    fn tab_cycles_field_ok_cancel_and_ok_is_disabled_for_semicolon() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        open_and_settle(&mut app, &ctx);
+
+        let field = field_id();
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        assert_eq!(focused(&ctx), Some(field));
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(ok));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(cancel));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(field),
+            "Tab should wrap back to the field"
+        );
+
+        // Tabbing away and back drops the field's own selection (egui's
+        // ordinary focus-move behaviour, unrelated to this task), so rather
+        // than retype over a selection that's no longer there, the field's
+        // text is replaced directly - this step only cares what `Enter`
+        // does with a field that holds just `;`, not how that text got
+        // there: no mask is left after `NameMask::parse(";")`, so OK must be
+        // disabled and Enter must do nothing (F2.4's rule, F49.4).
+        if let Some(Dialog::MarkGroup { text, .. }) = app.state.dialog.as_mut() {
+            text.clear();
+            text.push(';');
+        } else {
+            panic!("expected Dialog::MarkGroup, got {:?}", app.state.dialog);
+        }
+        let _ = idle(&mut app, &ctx);
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_some(),
+            "Enter must do nothing while the field holds no mask (OK disabled)"
+        );
+    }
+
+    /// Every string painted by a `Shape::Text` shape, walking into
+    /// `Shape::Vec` nesting (mirroring the other test modules' own walk) -
+    /// used below to re-verify `swallow_text`'s *visible* effect straight
+    /// from the paint output, independently of `app.state.dialog.text`.
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => acc.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    /// Final-acceptance (T250) independent re-verification of the
+    /// `swallow_text` mechanism's *visible* effect, from scratch: the keypad
+    /// `+`'s paired `Event::Text("+")` must never reach the field, checked
+    /// against the actual painted text (not just the live-bound
+    /// `Dialog::MarkGroup.text` `String`, which `keypad_plus_opens_mark_
+    /// dialog_with_prefill_selected_and_no_stray_plus` above already checks).
+    /// Confirms there is no painted `"+*.*"`/`"*.*+"`/`"*.*+ "` text anywhere,
+    /// and that `"*.*"` itself is painted exactly as typed.
+    #[test]
+    fn swallow_text_leaves_no_stray_plus_in_the_painted_field() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        let out = idle(&mut app, &ctx); // the first actually-visible frame
+
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "*.*"),
+            "the field's prefill should be painted verbatim as *.*, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("*.*") && t.contains('+')),
+            "the painted field text must be exactly *.* with no stray + \
+             appended or prepended, got {texts:?}"
+        );
+    }
+
+    /// Final-acceptance (T250) independent re-verification of the same
+    /// mechanism for Num- (`swallow_text = Some('-')`): no painted text
+    /// contains a stray `-` once the `Unmark files` dialog is open.
+    #[test]
+    fn swallow_text_leaves_no_stray_minus_in_the_painted_field() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(&mut app, &ctx, vec![keypad_minus(), text_event("-")]);
+        let out = idle(&mut app, &ctx);
+
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "*.*"),
+            "the field's prefill should be painted verbatim as *.*, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("*.*") && t.contains('-')),
+            "the painted field text must be exactly *.* with no stray - \
+             appended or prepended, got {texts:?}"
+        );
+    }
+
+    /// Final-acceptance (T250) independent re-verification, with an extra
+    /// settle frame beyond the one `typing_a_mask_and_enter_marks_matching_
+    /// files` above already takes, that confirming the dialog with a valid
+    /// mask really marks the matching files and leaves the rest alone - once
+    /// more, from a freshly built app/fixture rather than reusing that test's
+    /// own state.
+    #[test]
+    fn confirming_valid_mask_marks_correctly_after_an_extra_settle_frame() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        open_and_settle(&mut app, &ctx);
+
+        let _ = type_text(&mut app, &ctx, "*.png");
+        let _ = enter(&mut app, &ctx);
+        let _ = idle(&mut app, &ctx); // the deferred-Enter resolution frame
+        let _ = idle(&mut app, &ctx); // an extra settle frame, past that one
+
+        assert!(
+            app.state.dialog.is_none(),
+            "the dialog should be closed by now"
+        );
+        assert!(app.state.left.is_marked(row_of(&app, "d.png")));
+        assert!(!app.state.left.is_marked(row_of(&app, "a.txt")));
+        assert!(!app.state.left.is_marked(row_of(&app, "b.jpg")));
+        assert!(!app.state.left.is_marked(row_of(&app, "c.JPG")));
+    }
+
+    /// The Num- counterpart of the test just above: confirming `Unmark`
+    /// with a valid mask, past an extra settle frame, really unmarks only
+    /// the matching files.
+    #[test]
+    fn confirming_valid_unmark_mask_unmarks_correctly_after_an_extra_settle_frame() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.left.set_mark_at(row_of(&app, "b.jpg"), true);
+        app.state.left.set_mark_at(row_of(&app, "c.JPG"), true);
+        app.state.left.set_mark_at(row_of(&app, "d.png"), true);
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(&mut app, &ctx, vec![keypad_minus(), text_event("-")]);
+        open_and_settle(&mut app, &ctx);
+
+        let _ = type_text(&mut app, &ctx, "*.jpg");
+        let _ = enter(&mut app, &ctx);
+        let _ = idle(&mut app, &ctx);
+        let _ = idle(&mut app, &ctx); // extra settle frame
+
+        assert!(app.state.dialog.is_none());
+        assert!(!app.state.left.is_marked(row_of(&app, "b.jpg")));
+        assert!(!app.state.left.is_marked(row_of(&app, "c.JPG")));
+        assert!(
+            app.state.left.is_marked(row_of(&app, "d.png")),
+            "d.png should stay marked - it never matched *.jpg"
+        );
+    }
+
+    /// Final-acceptance (T250), ux-reviewer gap: with an invalid mask (the
+    /// field emptied), Tab from the field goes straight to Cancel, skipping
+    /// the disabled OK - proving OK is genuinely non-focusable (egui's own
+    /// Tab traversal only visits enabled widgets, `ui/dialogs.rs::text_
+    /// input_modal`'s `ui.add_enabled` call), not just logically guarded by
+    /// `ok_enabled`/`confirm_dialog`.
+    #[test]
+    fn tab_skips_the_disabled_ok_button_when_the_mask_is_invalid() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        open_and_settle(&mut app, &ctx);
+
+        // Invalidate the mask: empty text, per F49.4/F2.4's rule.
+        if let Some(Dialog::MarkGroup { text, .. }) = app.state.dialog.as_mut() {
+            text.clear();
+        } else {
+            panic!("expected Dialog::MarkGroup, got {:?}", app.state.dialog);
+        }
+        let _ = idle(&mut app, &ctx);
+
+        let field = field_id();
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        assert_eq!(focused(&ctx), Some(field));
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Tab from the field should skip the disabled OK and land on Cancel"
+        );
+        assert_ne!(
+            focused(&ctx),
+            Some(ok),
+            "OK must never take focus while disabled"
+        );
+    }
+
+    /// The Shift+Tab (backwards) counterpart: from Cancel, with the mask
+    /// still invalid, Shift+Tab goes straight back to the field, again
+    /// skipping the disabled OK.
+    #[test]
+    fn shift_tab_skips_the_disabled_ok_button_when_the_mask_is_invalid() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+        let _ = frame(&mut app, &ctx, vec![keypad_plus(), text_event("+")]);
+        open_and_settle(&mut app, &ctx);
+
+        if let Some(Dialog::MarkGroup { text, .. }) = app.state.dialog.as_mut() {
+            text.clear();
+            text.push(';'); // F2.4's rule: only `;` is also invalid.
+        } else {
+            panic!("expected Dialog::MarkGroup, got {:?}", app.state.dialog);
+        }
+        let _ = idle(&mut app, &ctx);
+
+        let field = field_id();
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+
+        // Move focus to Cancel directly (egui's own focus request), then
+        // Shift+Tab backwards from there.
+        ctx.memory_mut(|m| m.request_focus(cancel));
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(cancel));
+
+        let _ = tab(&mut app, &ctx, true);
+        assert_eq!(
+            focused(&ctx),
+            Some(field),
+            "Shift+Tab from Cancel should skip the disabled OK and land back \
+             on the field"
+        );
+        assert_ne!(
+            focused(&ctx),
+            Some(ok),
+            "OK must never take focus while disabled"
+        );
+    }
+
+    /// Final-acceptance (T250) independent re-verification of F49.1/Q286's
+    /// "no regression to F12.2" rule, confirmed against the actual painted
+    /// output rather than just `app.state.command_line`: on a layout where
+    /// the main-row `+` sits at a different physical position than the
+    /// keypad's own (`Key::Equals`, as on a US layout), the command line
+    /// starts with `+` and that `+` is genuinely painted, and no Mark
+    /// dialog opens.
+    #[test]
+    fn main_row_plus_regression_is_visibly_confirmed_in_the_painted_command_line() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(
+                    egui::Key::Plus,
+                    Some(egui::Key::Equals),
+                    egui::Modifiers::NONE,
+                ),
+                text_event("+"),
+            ],
+        );
+        let out = idle(&mut app, &ctx);
+
+        assert!(
+            app.state.dialog.is_none(),
+            "no Mark dialog should have opened"
+        );
+        assert_eq!(app.state.command_line, "+");
+
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "+"),
+            "the command line's + should actually be painted, got {texts:?}"
+        );
+    }
+
+    /// The Num- counterpart: on a layout that puts the main-row `-` away
+    /// from the keypad's own US position (`Key::Slash`, Slovak/Czech/
+    /// German/French), the command line starts with `-`, that `-` is
+    /// genuinely painted, and no Unmark dialog opens.
+    #[test]
+    fn main_row_minus_regression_is_visibly_confirmed_in_the_painted_command_line() {
+        let (_left_dir, _right_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let _ = idle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(
+                    egui::Key::Minus,
+                    Some(egui::Key::Slash),
+                    egui::Modifiers::NONE,
+                ),
+                text_event("-"),
+            ],
+        );
+        let out = idle(&mut app, &ctx);
+
+        assert!(
+            app.state.dialog.is_none(),
+            "no Unmark dialog should have opened"
+        );
+        assert_eq!(app.state.command_line, "-");
+
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "-"),
+            "the command line's - should actually be painted, got {texts:?}"
         );
     }
 }

@@ -107,11 +107,13 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
         };
     }
 
-    // Shift (only): F7's Select* commands (Shift+Home/End and Shift+click
-    // are deliberately not mapped anywhere, F7.7/Q24), plus F37.1's
-    // Shift+F2 (T155, Q179) - checked against this same branch at HEAD per
-    // Q179's own note: only ArrowUp/ArrowDown/PageUp/PageDown were mapped
-    // here before, so F2 was genuinely free.
+    // Shift (only): F7's Select* commands (Shift+Home/End are deliberately
+    // not mapped anywhere, F7.7/Q24 - unlike Shift+click, which F48 maps
+    // through `click_outcome`/`AppState::shift_click_row`, not through this
+    // keyboard function), plus F37.1's Shift+F2 (T155, Q179) - checked
+    // against this same branch at HEAD per Q179's own note: only ArrowUp/
+    // ArrowDown/PageUp/PageDown were mapped here before, so F2 was genuinely
+    // free.
     if mods.matches_exact(Modifiers::SHIFT) {
         return match key {
             Key::ArrowUp => Some(Command::SelectUp),
@@ -163,8 +165,38 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
         // Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together;
         // its coverage test fails otherwise.
         Key::F1 => Some(Command::ShowKeyHelp),
+        // F49.1: Num+/Num- (Q286). `map_key` cannot see the physical key, so
+        // it maps every `Key::Plus`/`Key::Minus` press alike - the caller
+        // (`ui/mod.rs::handle_panel_keyboard`) only actually dispatches the
+        // resulting command when `is_numpad_group_key` confirms the press
+        // came from the keypad; otherwise it leaves the key event unconsumed
+        // so its `Event::Text` still starts the command line (F12.2), the
+        // same way every other key this function maps to `None` would.
+        Key::Plus => Some(Command::MarkGroup),
+        Key::Minus => Some(Command::UnmarkGroup),
         _ => None,
     }
+}
+
+/// F49.1, Q286: whether `key`/`physical_key` is genuinely the numeric
+/// keypad's `+` or `-`, not the main row's. Egui reports both the keypad's
+/// and the main row's `+`/`-` as the same logical [`Key::Plus`]/
+/// [`Key::Minus`], but (where the platform supplies a physical key at all)
+/// distinguishes them by physical key: the keypad's own physical key is
+/// always `Key::Plus`/`Key::Minus` too, while the main row's physical key is
+/// whatever sits there on the real layout (`Key::Equals` on a US layout,
+/// `Key::Num1` for Czech/Slovak `+`, `Key::Slash` for Slovak/Czech `-`, and
+/// so on) - *except* on a US/UK-position layout, where the main row's `-`
+/// physically sits exactly where the keypad's does, so the two are
+/// indistinguishable there and this also returns `true` for the main row's
+/// `-` (an accepted limitation, not a bug - see F49.1's own note). `None`
+/// (no physical key reported by this platform) is never a match, so every
+/// return is `false` unless both `key` and `physical_key` agree.
+pub fn is_numpad_group_key(key: Key, physical_key: Option<Key>) -> bool {
+    matches!(
+        (key, physical_key),
+        (Key::Plus, Some(Key::Plus)) | (Key::Minus, Some(Key::Minus))
+    )
 }
 
 /// Maps one key press to a [`Command`] while the command line (F12) has
@@ -1104,6 +1136,50 @@ mod tests {
         assert_eq!(map_key(Key::Home, Modifiers::SHIFT), None);
         assert_eq!(map_key(Key::End, Modifiers::SHIFT), None);
         assert_eq!(map_key(Key::Enter, Modifiers::SHIFT), None);
+    }
+
+    /// F49.1 (T250): `map_key`'s two new entries, with no modifiers.
+    #[test]
+    fn plus_minus_map_to_group_mark_commands() {
+        assert_eq!(
+            map_key(Key::Plus, Modifiers::NONE),
+            Some(Command::MarkGroup)
+        );
+        assert_eq!(
+            map_key(Key::Minus, Modifiers::NONE),
+            Some(Command::UnmarkGroup)
+        );
+    }
+
+    /// F49.1: "Ctrl+Num+, Ctrl+Num-, Shift+Num+ and so on are not mapped
+    /// (Q287)" - `map_key` maps `Key::Plus`/`Key::Minus` only in its plain,
+    /// no-modifier scheme, so Ctrl or Shift held give `None` the same way
+    /// they do for every other key `map_key` only maps with no modifiers.
+    #[test]
+    fn plus_minus_with_ctrl_or_shift_give_none() {
+        assert_eq!(map_key(Key::Plus, Modifiers::CTRL), None);
+        assert_eq!(map_key(Key::Minus, Modifiers::CTRL), None);
+        assert_eq!(map_key(Key::Plus, Modifiers::SHIFT), None);
+        assert_eq!(map_key(Key::Minus, Modifiers::SHIFT), None);
+    }
+
+    /// F49.1, Q286: `is_numpad_group_key` is `true` only for the keypad's own
+    /// physical key - exactly `(Key::Plus, Some(Key::Plus))` and
+    /// `(Key::Minus, Some(Key::Minus))`.
+    #[test]
+    fn is_numpad_group_key_matches_only_the_keypad_physical_key() {
+        assert!(is_numpad_group_key(Key::Plus, Some(Key::Plus)));
+        assert!(is_numpad_group_key(Key::Minus, Some(Key::Minus)));
+        // Main-row `+` (Shift+`=` on a US layout, physically `Equals`, or
+        // the unshifted `+` on a Slovak/Czech layout, physically `Num1`).
+        assert!(!is_numpad_group_key(Key::Plus, Some(Key::Equals)));
+        assert!(!is_numpad_group_key(Key::Plus, Some(Key::Num1)));
+        // Main-row `-` on a layout that puts it elsewhere than the US
+        // position (Slovak/Czech/German/French), physically `Slash` here.
+        assert!(!is_numpad_group_key(Key::Minus, Some(Key::Slash)));
+        // No physical key reported by this platform at all.
+        assert!(!is_numpad_group_key(Key::Plus, None));
+        assert!(!is_numpad_group_key(Key::Minus, None));
     }
 
     /// F12.3: `map_command_line_key`'s five mapped keys - Tab (no modifiers)
