@@ -23705,7 +23705,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     fresh tempdir tree and root-with-`..` query from scratch to re-confirm both the sort order
     and the shown-path fix, and exercised `validate`/`status_text` with inputs the existing
     tests didn't already cover. Reviewer: APPROVE (round 2). Tester: PASS.
-- [ ] T255 (F50): archives in `walk.rs` (F50.12, F50.13 for archives; Q299).
+- [x] T255 (F50): archives in `walk.rs` (F50.12, F50.13 for archives; Q299).
   - The "Searching an archive" and archive-root rules of 5.27, reusing `archive::read_index`,
     `ArchiveIndex::list`/`member`, `archive::extract_members`, `app::archive_path` and
     `archive_candidates` unchanged.
@@ -23726,6 +23726,24 @@ hand check) needs the user's explicit permission, asked up front, before it star
     - cancel during `extract_members` stops it.
   - No `src/ui/**` changes.
   Deps: T254.
+  - **Done.** `search_archive`/`search_archive_root` implemented exactly as 5.27's archive rules
+    describe, reusing F40's existing archive-reading code unchanged. Review round 1 found 2
+    MAJORs: the archive-root failure texts (`"<root>" does not exist`/`is not a directory`) used
+    the resolved path instead of `root_shown`, contradicting 5.27's own interface comment that
+    `root_shown` covers every one of F50.13's texts, not just T254's original two; and the
+    archive-root detection only checked the FIRST `archive_candidates` entry instead of looping
+    through them the way F40's own `archive::worker::locate` does (skip past a real directory,
+    only give up on one that's genuinely missing) - meaning a real folder literally named
+    `x.zip` that itself contained a real nested archive would fail as a search root even though
+    an ordinary panel navigating the same path works fine. Both fixed; the round-2 reviewer
+    hand-traced the exact `x.zip`-containing-`pack.zip` scenario through the old and new code to
+    confirm the old code really would have failed and the new one succeeds. 3 non-blocking
+    MINORs noted (two stale doc comments in `walk.rs`, a Windows-only test-path literal matching
+    this test file's own established practice elsewhere). Tester independently built fresh
+    fixtures (not reusing the example tree) to re-confirm the mid-walk-vs-as-root depth
+    distinction, the `root_shown`-vs-resolved failure text (via a differently-cased root rather
+    than the fix's own `..`-detour case), the `archives: false` no-regression, and prompt
+    cancellation during extraction. Reviewer: APPROVE (round 2). Tester: PASS.
 - [ ] T256 (F50): `FindJob` and the `AppState` side (F50.1-F50.3, F50.5, F50.15-F50.17; Q290,
   Q300, Q301, Q303, Q306).
   - `findfiles/worker.rs` (`FindJob`), `Command::FindFiles`, the dispatch arm, and every 5.27
