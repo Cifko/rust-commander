@@ -23744,7 +23744,7 @@ hand check) needs the user's explicit permission, asked up front, before it star
     distinction, the `root_shown`-vs-resolved failure text (via a differently-cased root rather
     than the fix's own `..`-detour case), the `archives: false` no-regression, and prompt
     cancellation during extraction. Reviewer: APPROVE (round 2). Tester: PASS.
-- [ ] T256 (F50): `FindJob` and the `AppState` side (F50.1-F50.3, F50.5, F50.15-F50.17; Q290,
+- [x] T256 (F50): `FindJob` and the `AppState` side (F50.1-F50.3, F50.5, F50.15-F50.17; Q290,
   Q300, Q301, Q303, Q306).
   - `findfiles/worker.rs` (`FindJob`), `Command::FindFiles`, the dispatch arm, and every 5.27
     `AppState` addition including `open_path_with_landing` (`open_typed_path` refactored onto it).
@@ -23777,6 +23777,27 @@ hand check) needs the user's explicit permission, asked up front, before it star
     green. The new window section comes with T258.
   - No drawing in `src/ui/**` (keys.rs and key_help.rs data only). The ux-reviewer is not needed.
   Deps: T255.
+  - **Done.** `findfiles/worker.rs`'s `FindJob` mirrors `compare::worker::Job`'s exact shape
+    (Q187); every `AppState` addition, including `open_path_with_landing` extracted from
+    `open_typed_path`'s own routing, implemented as 5.27 describes. A real task-boundary issue
+    surfaced during implementation: `find_move_cursor` was deliberately left for T258 rather
+    than implemented here, since it takes `ui::keys::FindAction` (T258's type) and `app.rs`
+    never depends on `ui::keys` - the reviewer independently confirmed T256's own test list
+    never needed it and DESIGN.md's own T258 entry already names it there. Review round 1:
+    APPROVE, with 3 non-blocking MINORs, all fixed: a doc comment that mischaracterized the
+    `open_path_with_landing` extraction as a pure refactor when it actually changes routing for
+    one case (an unmounted UNC path goes through `start_open` now, matching 5.27, rather than
+    navigating directly) - fixed with an accurate comment plus a regression test; a
+    deleted-file test that could pass without proving real navigation happened (fixed by moving
+    the cursor away from row 0 first); and a missing test for `find_go_to`'s new
+    path-edit-cancellation behavior (added). Also noted, not fixed: DESIGN.md's own section
+    5.23 KEY_HELP tables (distinct from section 4's F50.18 criteria) were never updated for F50,
+    so `tests/key_help_t218_acceptance.rs`'s hand-transcribed expectations needed a mechanical
+    update to match reality - a doc-sync gap for a future pass, not a code defect. Tester
+    independently re-verified `FindJob`'s drop-stops-promptly behavior at two more tree sizes,
+    cross-checked a fresh `find_start`→`poll_find`→`Ended` run directly against a synchronous
+    `walk::run` call, confirmed a second Alt+F7 genuinely leaves a mid-run search undisturbed,
+    and confirmed Alt+F7 from the command line keeps its text. Reviewer: APPROVE. Tester: PASS.
 - [ ] T257 (F50): The Find Files window: form, buttons and status (F50.2-F50.5, F50.15, F50.17).
   - `ui/find_view.rs::show_window` without the results list's interaction. The list's area may
     show the rows read-only. Wire it into `ui/mod.rs` with `poll_find` and `main_focus_request`.

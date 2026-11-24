@@ -22,7 +22,8 @@ use crate::viewer::ViewerAction;
 /// signature comment: `Modifiers::NONE` keeps every mapping below unchanged
 /// (Q2); **Alt (only) + F1/F2** opens the left/right drive menu (F20.1);
 /// **Alt (only) + F5** packs the active panel's targets into a zip file in
-/// the other panel (F45.1, T236; every other Alt key maps to `None`);
+/// the other panel (F45.1, T236); **Alt (only) + F7** opens the Find Files
+/// window (F50.1, T256; every other Alt key maps to `None`);
 /// **Ctrl (only) +
 /// Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
 /// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
@@ -49,14 +50,16 @@ use crate::viewer::ViewerAction;
 pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     // Alt (only): F20.1's drive menus, Alt+F1 for the left panel and Alt+F2
     // for the right, plus F45.1's Alt+F5 (T236) packing the active panel's
-    // targets into a zip file in the other panel. Every other Alt key stays
-    // unmapped here (Q71; Alt+F3/Alt+F4/Alt+F6-F8 in particular, F45.1), and
+    // targets into a zip file in the other panel, and F50.1's Alt+F7 (T256)
+    // opening the Find Files window. Every other Alt key stays unmapped
+    // here (Q71; Alt+F3/Alt+F4/Alt+F6/Alt+F8 in particular), and
     // `matches_exact` keeps Shift+Alt, Ctrl+Alt (AltGr) and so on out.
     if mods.matches_exact(Modifiers::ALT) {
         return match key {
             Key::F1 => Some(Command::DriveMenu(Side::Left)),
             Key::F2 => Some(Command::DriveMenu(Side::Right)),
             Key::F5 => Some(Command::Pack),
+            Key::F7 => Some(Command::FindFiles),
             _ => None,
         };
     }
@@ -206,9 +209,10 @@ pub fn is_numpad_group_key(key: Key, physical_key: Option<Key>) -> bool {
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
 /// modifiers), plain F1 (F44.1, T217, Q247), the F11 Ctrl-only navigation
 /// keys/Ctrl+, (F6.1), Ctrl+D (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98),
-/// Ctrl+Up/Ctrl+Down (F30.3, T101), Ctrl+Shift+Enter (F34, T128) and
-/// Alt+F1/Alt+F2 (F20.1) are mapped here - the same commands `map_key`
-/// already maps those same keys to, kept as a separate
+/// Ctrl+Up/Ctrl+Down (F30.3, T101), Ctrl+Shift+Enter (F34, T128),
+/// Alt+F1/Alt+F2 (F20.1) and Alt+F7 (F50.1, Q306, T256) are mapped here -
+/// the same commands `map_key` already maps those same keys to, kept as a
+/// separate
 /// function (rather than reusing `map_key` wholesale) because `map_key`'s
 /// own no-modifier scheme maps far more keys than these, none of which the
 /// command line is supposed to dispatch
@@ -238,11 +242,13 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
     }
     // F20.1: Alt+F1/Alt+F2 open the drive menus even while the field has
     // focus. The field keeps its text and its focus. F3/F4 are not mapped
-    // here (F22.1).
+    // here (F22.1). F50.1/Q306 (T256): Alt+F7 opens the Find Files window
+    // the same way, also keeping the field's text and focus.
     if mods.matches_exact(Modifiers::ALT) {
         return match key {
             Key::F1 => Some(Command::DriveMenu(Side::Left)),
             Key::F2 => Some(Command::DriveMenu(Side::Right)),
+            Key::F7 => Some(Command::FindFiles),
             _ => None,
         };
     }
@@ -1343,13 +1349,13 @@ mod tests {
     /// branch gains the `Key::F5 => Some(Command::Pack)` arm this task adds,
     /// replacing T235's placeholder `alt_f5_does_not_map_to_pack_yet`.
     /// Alt+F3, Alt+F4 (the OS close, never routed through `map_key` at all)
-    /// and Alt+F6-F8 stay `None`, exactly as `f1_f2_without_exact_alt_and_
-    /// other_alt_keys_give_none` already checks for F3/F4.
+    /// and Alt+F6/Alt+F8 stay `None`, exactly as `f1_f2_without_exact_alt_and_
+    /// other_alt_keys_give_none` already checks for F3/F4. Alt+F7 no longer
+    /// stays `None` - see `alt_f7_maps_to_find_files` (T256).
     #[test]
     fn alt_f5_maps_to_pack() {
         assert_eq!(map_key(Key::F5, Modifiers::ALT), Some(Command::Pack));
         assert_eq!(map_key(Key::F6, Modifiers::ALT), None);
-        assert_eq!(map_key(Key::F7, Modifiers::ALT), None);
         assert_eq!(map_key(Key::F8, Modifiers::ALT), None);
         // Q259: Shift+Alt, Ctrl+Alt (AltGr) stay `None` for F5 too -
         // `matches_exact(Modifiers::ALT)` only.
@@ -1362,7 +1368,36 @@ mod tests {
         assert_eq!(map_key(Key::F5, Modifiers::NONE), Some(Command::Copy));
     }
 
-    /// F20.1: `map_command_line_key` maps the same two Alt keys, and nothing
+    /// F50.1 (T256): Alt+F7 (exact) now maps to `Command::FindFiles`, in
+    /// both `map_key` and `map_command_line_key` (Q306: the command line
+    /// keeps its text either way - checked directly against `CommandLine`'s
+    /// own text-preservation elsewhere, not here). Shift+Alt+F7, Ctrl+Alt+F7
+    /// (AltGr) and the plain F7 mapping (`Command::MkDir`,
+    /// `maps_every_documented_key`) are unchanged.
+    #[test]
+    fn alt_f7_maps_to_find_files() {
+        assert_eq!(map_key(Key::F7, Modifiers::ALT), Some(Command::FindFiles));
+        assert_eq!(map_key(Key::F7, Modifiers::SHIFT | Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F7, Modifiers::CTRL | Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F7, Modifiers::NONE), Some(Command::MkDir));
+
+        assert_eq!(
+            map_command_line_key(Key::F7, Modifiers::ALT),
+            Some(Command::FindFiles)
+        );
+        assert_eq!(
+            map_command_line_key(Key::F7, Modifiers::SHIFT | Modifiers::ALT),
+            None
+        );
+        assert_eq!(
+            map_command_line_key(Key::F7, Modifiers::CTRL | Modifiers::ALT),
+            None
+        );
+        assert_eq!(map_command_line_key(Key::F7, Modifiers::NONE), None);
+    }
+
+    /// F20.1: `map_command_line_key` maps the same two drive-menu Alt keys,
+    /// plus F50.1's Alt+F7 (`alt_f7_maps_to_find_files`, T256) - nothing
     /// else new. Plain F1 now opens the Keyboard shortcuts window (F44.1,
     /// T217) - see `plain_f1_opens_key_help`.
     #[test]

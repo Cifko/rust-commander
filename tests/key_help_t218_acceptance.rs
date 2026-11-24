@@ -64,8 +64,10 @@ fn row_full(context: HelpContext) -> Vec<RowFull> {
 /// Spot-check 1 of 5 (DESIGN.md 5.23, section 2 "Panels"): every row's
 /// exact `(keys, action, chords)`, transcribed by hand from the design
 /// doc's table (post-T224, including its fixed `Shift+Up / Shift+Down` and
-/// `Shift+PageUp / Shift+PageDown` separators, and post-T250, including its
-/// two new `Num +`/`Num -` rows, F49.9).
+/// `Shift+PageUp / Shift+PageDown` separators, post-T250, including its
+/// two new `Num +`/`Num -` rows, F49.9, and post-T256, including its new
+/// `Alt+F7` row - F50.18's own text, section 5.23's literal table was never
+/// updated for F50 and still lacks this row as of T256).
 #[test]
 fn panels_rows_match_design_doc_5_23_section_2() {
     assert_eq!(
@@ -225,6 +227,11 @@ fn panels_rows_match_design_doc_5_23_section_2() {
                 vec![(Key::F1, Modifiers::ALT), (Key::F2, Modifiers::ALT)]
             ),
             (
+                "Alt+F7",
+                "Find files by name, optionally by content",
+                vec![(Key::F7, Modifiers::ALT)]
+            ),
+            (
                 "Ctrl+D",
                 "Open the bookmark popup",
                 vec![(Key::D, Modifiers::CTRL)]
@@ -258,7 +265,9 @@ fn panels_rows_match_design_doc_5_23_section_2() {
 
 /// Spot-check 2 of 5 (DESIGN.md 5.23, section 4 "Command line"): every
 /// row's exact `(keys, action, chords)`, transcribed by hand from the
-/// design doc's table.
+/// design doc's table, plus (post-T256) its new `Alt+F7` row - F50.18's own
+/// text; see `panels_rows_match_design_doc_5_23_section_2`'s own note on
+/// section 5.23's table never having been updated for F50.
 #[test]
 fn command_line_rows_match_design_doc_5_23_section_4() {
     assert_eq!(
@@ -343,6 +352,11 @@ fn command_line_rows_match_design_doc_5_23_section_4() {
                 "Alt+F2",
                 "Open the right drive menu; the command line keeps its text",
                 vec![(Key::F2, Modifiers::ALT)]
+            ),
+            (
+                "Alt+F7",
+                "Find files; the command line keeps its text",
+                vec![(Key::F7, Modifiers::ALT)]
             ),
         ]
     );

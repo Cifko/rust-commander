@@ -244,4 +244,16 @@ pub enum Command {
     /// `MarkGroup`, but opens `Dialog::MarkGroup { mark: false, .. }` (the
     /// `Unmark files` dialog).
     UnmarkGroup,
+    /// F50.1: Alt+F7 (exact `Modifiers::ALT`) opens the (non-modal) Find
+    /// Files window (`AppState::find`), or - if it is already open - brings
+    /// it to the front (`AppState::find_focus_request`) and changes nothing
+    /// else in it (Q290), mirroring `Command::OpenSettings`'s own "already
+    /// open -> focus request" shape (F10.3). Works in every panel kind,
+    /// including archive, remote and share-list panels (F50.1) - not added
+    /// to `is_blocked_in_share_list`/`is_blocked_in_archive`, since what can
+    /// actually be searched is only ever checked on Start (F50.5), not on
+    /// opening the window. `ui/keys.rs::map_key`/`map_command_line_key` map
+    /// Alt+F7 to this from T256 onward; the command line keeps its text
+    /// either way (Q306).
+    FindFiles,
 }

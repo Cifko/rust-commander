@@ -28,6 +28,8 @@ use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::compare::Compare;
 use crate::dnd::{drag_out_items, plan_drop, DragError, DragOut, DropPlan};
+use crate::findfiles::worker::FindJob;
+use crate::findfiles::{FindForm, FindMsg, FindStats, FindStatus, FindWindow};
 use crate::fs::volume::{LabelLookup, VolumeLabels};
 use crate::fs::{is_root, list_drives, read_dir, Entry, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
@@ -1627,6 +1629,31 @@ pub struct AppState {
     /// Session-only (F49.7: "not written to the settings file"):
     /// `AppState::new`/`new_with_repaint` start it at `"*.*"`.
     pub last_group_mask: String,
+    /// F50.2: `Some` while the (non-modal) Find Files window is open - there
+    /// is at most one, like `settings_window`/`queue_window` above, but
+    /// (unlike those two flags) this holds the window's whole live state
+    /// directly, since it has no other home (`AppState::open_find`/
+    /// `close_find`). `AppState::new`/`new_with_repaint` leave this `None`.
+    pub find: Option<FindWindow>,
+    /// F50.2: set by a second [`AppState::open_find`] call while `find` is
+    /// already `Some`, asking the UI to bring the existing window to the
+    /// front (Q290) - mirroring `queue_focus_request`/`settings_focus_
+    /// request`. `AppState::new`/`new_with_repaint` leave this `false`.
+    pub find_focus_request: bool,
+    /// F50.16: set by `AppState::find_go_to` (Go to) so `ui/mod.rs` sends
+    /// `ViewportCommand::Focus` to the main window's own viewport
+    /// (`ViewportId::ROOT`) - the Find Files window stays open and keeps the
+    /// keyboard focus it already had, this only brings the main window back
+    /// in front of it. `AppState::new`/`new_with_repaint` leave this
+    /// `false`.
+    pub main_focus_request: bool,
+    /// F50.3's session memory: the form `close_find` last saved, reused by
+    /// the next `open_find` in this session (everything but `root`, which is
+    /// always refilled from the active panel). `None` before the first
+    /// `close_find` - `open_find` falls back to `FindForm::default()` then.
+    /// Never written to disk (F50.3: "the next app start begins from the
+    /// defaults").
+    find_last_form: Option<FindForm>,
 }
 
 /// What kind of background read a [`PendingNav`] is for (F23.9, F23.14):
@@ -2407,6 +2434,10 @@ impl AppState {
             edit_poll: EDIT_POLL,
             repaint,
             last_group_mask: "*.*".to_string(),
+            find: None,
+            find_focus_request: false,
+            main_focus_request: false,
+            find_last_form: None,
         }
     }
 
@@ -2456,19 +2487,43 @@ impl AppState {
         }
     }
 
-    /// Applies one command to the active panel (or, for `SwitchPanel`, to
-    /// `self.active`). Ignored entirely while a dialog is open, per the
-    /// "Keyboard" rule in DESIGN.md section 5 (while a dialog is open only
-    /// the dialog gets input).
-    pub fn dispatch(&mut self, cmd: Command) {
-        if self.dialog.is_some() {
-            return;
-        }
-
-        // DESIGN.md section 5.2's dispatch-order rule (F7.4): any command
-        // that isn't itself a `Select*` ends whatever shift sweep is
-        // currently in progress, so a later, fresh Shift+movement sequence
-        // works out its own `s` again instead of reusing a stale one.
+    /// `dispatch`'s own preamble (DESIGN.md section 5.2's dispatch-order
+    /// rules), factored out so [`AppState::find_go_to`] (F50.16) can run the
+    /// exact same code for its own navigation, which is not itself a
+    /// `dispatch` call (it is invoked from the separate Find Files window)
+    /// but still needs "a Shift sweep ends, and a quick search, the drive
+    /// menu, the bookmark popup and the history popup close" (F50.16) before
+    /// it acts.
+    ///
+    /// - F7.4: any command that isn't itself a `Select*` ends whatever
+    ///   Shift sweep is currently in progress, so a later, fresh
+    ///   Shift+movement sequence works out its own `s` again instead of
+    ///   reusing a stale one.
+    /// - F8.11: any command that isn't itself one of the `QuickSearch*` ones
+    ///   closes an open search first, and then still runs normally - this is
+    ///   what makes, for example, `Command::Enter` both close the search
+    ///   *and* do its own normal thing on the cursor row it left behind
+    ///   (F8.10), and `Command::SwitchPanel`/`Command::OpenSettings`/etc.
+    ///   close the search before doing anything else (F8.12's "Opening
+    ///   Settings closes any open search").
+    /// - F20.3/5.8: any command that isn't a `DriveMenu*` one closes an open
+    ///   drive menu first. The keyboard never reaches this case (keys go to
+    ///   the menu instead, 5.8 "Keyboard"), but direct callers can.
+    /// - 5.10: the bookmark popup's own version of the rule above - any
+    ///   command that isn't a `Bookmark*` one closes it first.
+    /// - 5.17 (F30): the history popup's own version of the two rules
+    ///   above - any command that isn't a `History*` one closes it first.
+    ///   At most one of the three popups is ever open (the keyboard never
+    ///   sends any of them across - each popup takes every key - but direct
+    ///   callers and tests can), so closing all three unconditionally this
+    ///   way is safe.
+    /// - F50.16: cancels the path field's edit mode, if any is open -
+    ///   `dispatch` itself never runs while that is the case (`ui/mod.rs`
+    ///   routes keys to `handle_path_edit_keyboard` instead, never
+    ///   `handle_panel_keyboard`/`dispatch`, while it is), but `find_go_to`
+    ///   is reached from a different window entirely and has no such
+    ///   guarantee.
+    fn end_sweep_and_close_popups(&mut self, cmd: &Command) {
         if !matches!(
             cmd,
             Command::SelectUp
@@ -2478,52 +2533,31 @@ impl AppState {
         ) {
             self.end_shift_sweep();
         }
-
-        // DESIGN.md section 5.2's dispatch-order rule (F8.11): any command
-        // that isn't itself one of the `QuickSearch*` ones closes an open
-        // search first, and then still runs normally below - this is what
-        // makes, for example, `Command::Enter` both close the search *and*
-        // do its own normal thing on the cursor row it left behind (F8.10),
-        // and `Command::SwitchPanel`/`Command::OpenSettings`/etc. close the
-        // search before doing anything else (F8.11, F8.12's "Opening
-        // Settings closes any open search").
-        if self.search.is_some() && !is_quick_search_command(&cmd) {
+        if self.search.is_some() && !is_quick_search_command(cmd) {
             self.search = None;
         }
-
-        // F20.3/5.8 "Dispatch": any command that isn't a `DriveMenu*` one
-        // closes an open drive menu first. The keyboard never reaches this
-        // case (keys go to the menu instead, 5.8 "Keyboard"), but direct
-        // callers can. Since `Command::BookmarkMenu` isn't a `DriveMenu*`
-        // command, this already closes the drive menu for it too (5.10).
-        if self.drive_menu.is_some() && !is_drive_menu_command(&cmd) {
+        if self.drive_menu.is_some() && !is_drive_menu_command(cmd) {
             self.drive_menu = None;
         }
-
-        // 5.10 "Dispatch": the bookmark popup's own version of the rule
-        // above - any command that isn't a `Bookmark*` one closes it first.
-        // Since `Command::DriveMenu(..)` isn't a `Bookmark*` command, this
-        // already closes the bookmark popup for it too, so at most one of
-        // the two popups is ever open (the keyboard never sends either
-        // across - each popup takes every key - but direct callers and
-        // tests can).
-        if self.bookmark_menu.is_some() && !is_bookmark_command(&cmd) {
+        if self.bookmark_menu.is_some() && !is_bookmark_command(cmd) {
             self.bookmark_menu = None;
         }
-
-        // 5.17 "Dispatch" (F30): the history popup's own version of the two
-        // rules above - any command that isn't a `History*` one closes it
-        // first. Since neither `Command::DriveMenu(..)` nor
-        // `Command::BookmarkMenu` is a `History*` command, this already
-        // closes the history popup for them too, and since
-        // `Command::HistoryMenu` isn't a `DriveMenu*` or `Bookmark*`
-        // command, the two rules above already close the drive menu and the
-        // bookmark popup for it - so at most one of the three popups is ever
-        // open (the keyboard never sends any of them across - each popup
-        // takes every key - but direct callers and tests can).
-        if self.history_menu.is_some() && !is_history_command(&cmd) {
+        if self.history_menu.is_some() && !is_history_command(cmd) {
             self.history_menu = None;
         }
+        self.cancel_path_edit();
+    }
+
+    /// Applies one command to the active panel (or, for `SwitchPanel`, to
+    /// `self.active`). Ignored entirely while a dialog is open, per the
+    /// "Keyboard" rule in DESIGN.md section 5 (while a dialog is open only
+    /// the dialog gets input).
+    pub fn dispatch(&mut self, cmd: Command) {
+        if self.dialog.is_some() {
+            return;
+        }
+
+        self.end_sweep_and_close_popups(&cmd);
 
         // F23.14 "Working in the share list" (T81): while the active panel
         // shows a share list, marking, `MkDir`, `Copy`, `Move`, `Delete`,
@@ -2822,6 +2856,12 @@ impl AppState {
                     text: self.last_group_mask.clone(),
                 });
             }
+            // F50.1: opens the (non-modal) Find Files window, or brings it
+            // to the front if one is already open (Q290). Works in every
+            // panel kind (F50.1) - not blocked by `is_blocked_in_share_list`/
+            // `is_blocked_in_archive` above, since what can be searched is
+            // only checked on Start (F50.5).
+            Command::FindFiles => self.open_find(),
             // F10.1/F10.3: opens the (non-modal) Settings window with a
             // draft copy of the current settings (F6.3 - the window edits a
             // draft, never `self.settings` directly), unless it is already
@@ -6768,13 +6808,21 @@ impl AppState {
     ///   filesystem above it (a real Windows UNC mount's own path already
     ///   stops `resolve_cd_target`'s anchor there on its own, so this is a
     ///   no-op for it);
-    /// - a network result (`mounts.is_network`) navigates there directly -
-    ///   the worker does the existence/directory checks, with the F23.8
-    ///   texts;
+    /// - a network result (`mounts.is_network`) that is already mounted
+    ///   (`mounts.containing`) navigates there directly - the worker does the
+    ///   existence/directory checks, with the F23.8 texts; one with no mount
+    ///   of our own yet connects first, with no credentials, via
+    ///   [`AppState::start_open`] (F23.3), rather than handing `navigate`
+    ///   something unmounted;
     /// - a local result is checked to exist and be a directory first
     ///   (F12.8), then navigated to - `navigate`'s own error for a directory
     ///   that exists but can't be read is the F1.11 text (F12.8's third
     ///   case).
+    ///
+    /// The last two bullets are actually [`AppState::open_path_with_landing`]'s
+    /// own routing (shared with [`AppState::find_go_to`], F50.16, T256) -
+    /// this method just computes `target` and `landing` and hands them
+    /// to it.
     ///
     /// `Ok(())` (including an async start) is F12.7's success: the caller
     /// (`run_command_line`) clears the field and ends the shift sweep/an
@@ -6877,18 +6925,62 @@ impl AppState {
             }
         }
 
-        // T184, 5.20 "open_typed_path"/"Order of checks": an archive check
-        // always comes before `is_network` below, since a path inside an
-        // archive (or one that merely names an archive component, not yet
-        // located) can be "network" too.
+        // The rest of the routing (archive/UNC/local) is shared with
+        // `AppState::find_go_to` (F50.16, T256) via `open_path_with_landing`
+        // below - this call site's own `landing` (`cd_landing`) is the only
+        // thing that was ever specific to a typed path, so this keeps every
+        // existing `open_typed_path` test's behaviour unchanged.
+        let landing = cd_landing(&current, &target);
+        self.open_path_with_landing(side, &target, landing)
+    }
+
+    /// The path field's routing (F23.1-F23.3, F40.2) for a *resolved, real*
+    /// path, with a caller-chosen `landing` rather than whatever
+    /// [`AppState::open_typed_path`] itself always computes (`cd_landing`):
+    ///
+    /// - an archive (`archive_target`/`archive_candidates`) -> `navigate`;
+    /// - a UNC path under an open mount -> `navigate` (T184, 5.20
+    ///   "open_typed_path"/"Order of checks": the archive check always comes
+    ///   first, since a path inside an archive, or one that merely names an
+    ///   archive component not yet located, can be "network" too);
+    /// - a UNC path with no mount -> connects first, with no credentials
+    ///   (F23.3/F50.16's "connects as F23.3 does, with no credentials
+    ///   first"), via [`AppState::start_open`], rather than handing
+    ///   `navigate` something unmounted;
+    /// - otherwise a local path, checked to exist and be a directory first
+    ///   (F12.8's texts) before `navigate`.
+    ///
+    /// This is `open_typed_path`'s own tail, pulled out so [`AppState::
+    /// find_go_to`] (F50.16) can land on a result's name (`Landing::Focus`)
+    /// instead of whatever `open_typed_path` itself always uses -
+    /// `open_typed_path` calls this with its own `cd_landing`, so its
+    /// behaviour (and its own tests) are unchanged. Never parses URLs,
+    /// server-only UNC text or relative text: `open_typed_path` has already
+    /// dealt with those above this call, and F50's own results never
+    /// produce them (`FoundItem::folder` is always a real, resolved path).
+    pub fn open_path_with_landing(
+        &mut self,
+        side: Side,
+        path: &Path,
+        landing: Landing,
+    ) -> Result<(), String> {
+        let target = path.to_path_buf();
+
         if self.archive_target(&target).is_some() || !archive_candidates(&target).is_empty() {
-            let landing = cd_landing(&current, &target);
             return self.navigate(side, target, landing);
         }
 
         if self.mounts.is_network(&target) {
-            let landing = cd_landing(&current, &target);
-            return self.navigate(side, target, landing);
+            if self.mounts.containing(&target).is_some() {
+                return self.navigate(side, target, landing);
+            }
+            // A genuine UNC path with no mount of our own yet - `is_network`
+            // is `true` for any UNC-shaped path on Windows regardless
+            // (`Mounts::is_network`), so this is reached only when
+            // `containing` just above found none.
+            let unc = parse_unc(&target.to_string_lossy())?;
+            self.start_open(side, unc, None, landing);
+            return Ok(());
         }
 
         let metadata = std::fs::metadata(&target).map_err(|e| {
@@ -6902,7 +6994,6 @@ impl AppState {
             return Err(format!("\"{}\" is not a directory.", target.display()));
         }
 
-        let landing = cd_landing(&current, &target);
         self.navigate(side, target, landing)
     }
 
@@ -7927,6 +8018,12 @@ impl AppState {
                 // `has_work_in_progress` never looks at `key_help_window`
                 // either way, so it can never block the exit itself).
                 self.key_help_window = false;
+                // F50.2: a running search does not count as work in
+                // progress for F17 and is stopped silently, dropped here
+                // along with the rest of the window (never joined, Q187) -
+                // Settings' and Queue's own windows stay untouched either
+                // way, same as `key_help_window`'s own note above.
+                self.find = None;
                 self.dialog = None;
                 return;
             }
@@ -8368,6 +8465,184 @@ session only."
     /// Never asks for confirmation.
     pub fn close_key_help(&mut self) {
         self.key_help_window = false;
+    }
+
+    /// F50.2/F50.3: opens the (non-modal) Find Files window, or - if one is
+    /// already open - brings it to the front and changes nothing else in it
+    /// (Q290), mirroring `AppState::open_queue_window`'s own "already open
+    /// -> focus request" shape. Otherwise the form starts from `find_last_
+    /// form` (this session's last one, F50.3) or `FindForm::default()`,
+    /// with `root` always refilled from the active panel's shown folder
+    /// (`display_path`, F23.6) - the same "active panel's folder" every
+    /// folder-scoped command uses (F1.13). The mask field gets the keyboard
+    /// focus with its text selected on the window's first frame
+    /// (`focus_mask`).
+    pub fn open_find(&mut self) {
+        if self.find.is_some() {
+            self.find_focus_request = true;
+            return;
+        }
+        let mut form = self.find_last_form.clone().unwrap_or_default();
+        form.root = self.display_path(&self.active_panel().path);
+        self.find = Some(FindWindow {
+            form,
+            error: None,
+            results: Vec::new(),
+            cursor: None,
+            scroll_to_cursor: false,
+            status: FindStatus::Idle,
+            job: None,
+            focus_mask: true,
+        });
+    }
+
+    /// F50.17: closes the Find Files window - `ui/find_view.rs::show_window`
+    /// calls this for Esc, the native close button and `Close`. Remembers
+    /// the form for the rest of the session (F50.3: everything but `root`,
+    /// which `open_find` always refills) and discards the results.
+    /// Dropping `find` drops any running `FindJob` with it, cancelling it
+    /// without ever joining its thread (Q187) - a running search is
+    /// "stopped silently" (F50.2/F50.17), never waited on.
+    pub fn close_find(&mut self) {
+        let Some(find) = self.find.take() else {
+            return;
+        };
+        self.find_last_form = Some(find.form);
+    }
+
+    /// F50.5: validates the form (`FindForm::validate`) and, on success,
+    /// clears the old results/cursor/error and starts the search on its own
+    /// thread (`worker::FindJob::spawn`); on failure sets the inline error
+    /// and starts nothing. A no-op while a search is already running
+    /// (`find.job.is_some()`) - the form is disabled then anyway (F50.4),
+    /// but direct callers (tests) could otherwise reach this.
+    pub fn find_start(&mut self) {
+        let repaint = self.repaint();
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        if find.job.is_some() {
+            return;
+        }
+        match find.form.validate() {
+            Ok(query) => {
+                find.error = None;
+                find.results.clear();
+                find.cursor = None;
+                find.status = FindStatus::Running {
+                    stats: FindStats::default(),
+                    current: query.root_shown.clone(),
+                    stopping: false,
+                };
+                find.job = Some(FindJob::spawn(query, repaint));
+            }
+            Err(message) => {
+                find.error = Some(message);
+            }
+        }
+    }
+
+    /// F50.15: asks the running search to stop (the `Stop` button) - the
+    /// status line shows `Stopping...` until `poll_find` sees the eventual
+    /// `Finished(FindEnd::Stopped(..))`; the results found so far stay in
+    /// the list. A no-op while no search is running.
+    pub fn find_stop(&mut self) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let Some(job) = &find.job else {
+            return;
+        };
+        job.stop();
+        if let FindStatus::Running { stopping, .. } = &mut find.status {
+            *stopping = true;
+        }
+    }
+
+    /// Drains the running job, if any, and applies its messages in order
+    /// (F50.14/F50.15): `Found` appends to `results`, `Progress` updates
+    /// the running stats/current folder, and `Finished` ends the search
+    /// (`FindStatus::Ended`) and drops the job. A disconnect with no
+    /// `Finished` message (the worker thread panicked) ends it as
+    /// `FindStatus::Crashed`, with the last stats `Progress` reported,
+    /// instead. `ui/mod.rs` calls this every frame while `find` is `Some`,
+    /// before `find_view::show_window`.
+    pub fn poll_find(&mut self) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let Some(job) = &find.job else {
+            return;
+        };
+        let (messages, disconnected) = job.drain();
+        let mut ended = false;
+        for msg in messages {
+            match msg {
+                FindMsg::Found(items) => find.results.extend(items),
+                FindMsg::Progress { stats, current } => {
+                    if let FindStatus::Running {
+                        stats: s,
+                        current: c,
+                        ..
+                    } = &mut find.status
+                    {
+                        *s = stats;
+                        *c = current;
+                    }
+                }
+                FindMsg::Finished(end) => {
+                    find.status = FindStatus::Ended(end);
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            find.job = None;
+        } else if disconnected {
+            let stats = match &find.status {
+                FindStatus::Running { stats, .. } => *stats,
+                _ => FindStats::default(),
+            };
+            find.status = FindStatus::Crashed(stats);
+            find.job = None;
+        }
+    }
+
+    /// F50.16: Go to (Enter or a double-click on a result). Sets
+    /// `main_focus_request` first, unconditionally, so the main window
+    /// comes to the front regardless of what follows - including when a
+    /// modal dialog is open there (F50.16: "nothing happens except that the
+    /// main window is brought to the front, so the user sees the dialog").
+    /// Otherwise runs the same preamble `dispatch` does
+    /// (`end_sweep_and_close_popups`: ends a Shift sweep, closes the quick
+    /// search and the three popups, and cancels the path field's edit mode)
+    /// and navigates the active panel to `results[index]`'s folder, with
+    /// the cursor on its name (`Landing::Focus`, F1.10) - through the same
+    /// routing `open_typed_path` uses for a typed path
+    /// (`open_path_with_landing`). `index` out of range, or `find` itself
+    /// `None` (neither reachable from the window's own UI), is a silent
+    /// no-op past the focus request. A navigation failure (F1.11) shows
+    /// `Dialog::Error`; a deleted item is `open_path_with_landing`'s/
+    /// `navigate`'s own miss rule (the folder, with the cursor on row 0).
+    pub fn find_go_to(&mut self, index: usize) {
+        self.main_focus_request = true;
+        if self.dialog.is_some() {
+            return;
+        }
+        self.end_sweep_and_close_popups(&Command::FindFiles);
+        let Some(item) = self
+            .find
+            .as_ref()
+            .and_then(|find| find.results.get(index).cloned())
+        else {
+            return;
+        };
+        let side = self.active;
+        if let Err(message) =
+            self.open_path_with_landing(side, &item.folder, Landing::Focus(item.name.clone()))
+        {
+            self.show_error(message);
+        }
     }
 
     /// F36.4 (T131): closes exactly one viewer window - `ui/viewer_view.rs::
@@ -8818,6 +9093,9 @@ session only."
         // for T219 specifically - it is not a general "every child window
         // closes on exit" rule (Queue's and Settings' own windows do not).
         self.key_help_window = false;
+        // F50.2: see the matching note on the `ConfirmExit` Yes handling
+        // above - a running search is stopped silently, never waited on.
+        self.find = None;
         CloseDecision::Close
     }
 

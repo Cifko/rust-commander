@@ -334,6 +334,11 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::F1, Alt), (Key::F2, Alt)]),
             },
             HelpRow {
+                keys: "Alt+F7",
+                action: "Find files by name, optionally by content",
+                chords: Keys(&[(Key::F7, Alt)]),
+            },
+            HelpRow {
                 keys: "Ctrl+D",
                 action: "Open the bookmark popup",
                 chords: Keys(&[(Key::D, Ctrl)]),
@@ -492,6 +497,11 @@ pub const KEY_HELP: &[HelpSection] = &[
                 keys: "Alt+F2",
                 action: "Open the right drive menu; the command line keeps its text",
                 chords: Keys(&[(Key::F2, Alt)]),
+            },
+            HelpRow {
+                keys: "Alt+F7",
+                action: "Find files; the command line keeps its text",
+                chords: Keys(&[(Key::F7, Alt)]),
             },
         ],
     },

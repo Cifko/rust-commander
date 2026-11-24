@@ -4,15 +4,17 @@
 //! `mask` (T252, F50.6/F50.7) and `content` (T253, F50.9-F50.11) are the name
 //! and content matchers this module's [`FindForm::validate`] builds into one
 //! [`FindQuery`]; `walk` (T254, F50.8/F50.13) is the synchronous walker that
-//! consumes it. The worker thread (`worker::FindJob`) and the `AppState`/
-//! `ui/find_view.rs` wiring come later (T256-T258): [`FindWindow::job`] is a
-//! placeholder (`Option<()>`) until then.
+//! consumes it; `worker` (T256) runs it on its own thread, batching its
+//! [`FindMsg`]s for [`FindWindow::job`]. The `AppState`/`ui/find_view.rs`
+//! wiring (`AppState::open_find`/`poll_find`/etc., the window itself) comes
+//! later (T256-T258).
 //!
 //! See docs/DESIGN.md section 5.27.
 
 pub mod content;
 pub mod mask;
 pub mod walk;
+pub mod worker;
 
 use std::path::{Path, PathBuf};
 
@@ -307,9 +309,13 @@ pub struct FindWindow {
     pub cursor: Option<usize>,
     pub scroll_to_cursor: bool,
     pub status: FindStatus,
-    /// Placeholder until `worker::FindJob` exists (T256); becomes
-    /// `Option<worker::FindJob>` then.
-    pub job: Option<()>,
+    /// `Some` while a search is running or has just ended but not yet been
+    /// drained into `status` (T256): `AppState::find_start` spawns it,
+    /// `AppState::poll_find` drains it (and drops it once `Finished`/a
+    /// disconnect is seen), and `AppState::close_find` drops it outright -
+    /// cancelling it either way (`worker::FindJob`'s own `Drop`), never
+    /// joining its thread.
+    pub job: Option<worker::FindJob>,
     /// The first frame: focus and select-all the mask field (F50.3).
     pub focus_mask: bool,
 }

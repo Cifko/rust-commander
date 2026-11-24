@@ -29,6 +29,7 @@ use commander::archive::{
 };
 use commander::command::Command;
 use commander::dnd::{DragError, DragOut};
+use commander::findfiles::{FindEnd, FindStatus, FoundItem};
 use commander::format::format_status;
 use commander::fs::{EntryKind, SortColumn, SortDirection, SortOrder};
 use commander::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobRun};
@@ -12157,6 +12158,43 @@ fn cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares() {
     assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
 }
 
+/// Review fix-up (T256, MINOR 1): a *relative* `cd` from a panel already
+/// showing a UNC path with no recorded mount (`mounts.containing` finds
+/// nothing for it, only `is_network`'s literal `\\`-prefix check does) never
+/// reaches `looks_like_unc`'s own branch (the typed text is `..`, not a UNC
+/// path) - it is `cmdline::resolve_cd_target` that produces the UNC target,
+/// which then falls into `AppState::open_path_with_landing`'s unmounted-UNC
+/// branch: it connects first, with no credentials, via `start_open`, exactly
+/// as typing `cd \\srv\share` itself would (`AppState::open_unc`), rather
+/// than handing `navigate` something unmounted.
+#[test]
+fn cd_dotdot_from_an_unmounted_unc_path_connects_via_start_open() {
+    let mut net = net_rig(None, false);
+    let root = share_root(&net);
+    net.state.left.path = PathBuf::from(r"\\srv\share\docs");
+
+    net.state.command_line = "cd ..".to_string();
+    net.state.run_command_line(net.state.active);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.calls.lock().expect("calls").as_slice(),
+        [("share".to_string(), None)],
+        "no mount recorded: connects fresh with no credentials, as \
+         `open_unc` does for an unmounted share"
+    );
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(
+        net.state.left.entries[net.state.left.cursor].name, "docs",
+        "cd_landing's own rule: the folder left behind"
+    );
+    assert_eq!(net.state.dialog, None);
+}
+
 /// `cd \\?\C:\x` gives the F23.1 not-supported error - unchanged by F23.14 -
 /// and never calls the fake backend (`net::parse_unc_target` rejects it
 /// before any `navigate`/`start_open`/`start_share_list` call). `cd \\srv`
@@ -22483,4 +22521,467 @@ fn mark_group_never_touches_the_inactive_panels_marks() {
         0,
         "the inactive panel's marks must never change"
     );
+}
+
+// T256 (F50): `Command::FindFiles`'s dispatch arm (`AppState::open_find`),
+// `close_find`/`find_start`/`poll_find`/`find_go_to`, and `open_path_with_
+// landing` (the `open_typed_path` refactor - that function's own, unrelated
+// tests above are unchanged and still pass, confirming the refactor kept its
+// behaviour).
+
+/// Opens the Find Files window (`Command::FindFiles`) and replaces its
+/// results list directly - the common first step of most `find_go_to` tests
+/// below, which only care about navigating an already-populated list, not
+/// about running a real search to populate it (`find_start`/`poll_find`'s
+/// own tests cover that).
+fn open_find_with_results(state: &mut AppState, results: Vec<FoundItem>) {
+    state.dispatch(Command::FindFiles);
+    state.find.as_mut().expect("find should be open").results = results;
+}
+
+#[test]
+fn dispatch_find_files_opens_the_window_with_f50_3s_defaults_and_the_local_root() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::FindFiles);
+
+    let find = state.find.as_ref().expect("find should open");
+    assert_eq!(find.form.mask, "*");
+    assert!(!find.form.regex);
+    assert_eq!(find.form.root, state.display_path(left_dir.path()));
+    assert!(find.form.subfolders);
+    assert!(!find.form.archives);
+    assert!(!find.form.content_on);
+    assert_eq!(find.form.needle, "");
+    assert!(!find.form.hex);
+    assert!(!find.form.case_sensitive);
+    assert!(find.focus_mask);
+    assert_eq!(find.status, FindStatus::Idle);
+    assert!(find.results.is_empty());
+    assert!(find.job.is_none());
+    assert!(find.error.is_none());
+}
+
+/// F50.3: the root is the active panel's shown folder *at open time*, which
+/// for an archive panel is the archive's own shown path.
+#[test]
+fn dispatch_find_files_root_is_the_active_archive_panels_shown_path() {
+    let (_left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let expected_root = state.display_path(&state.left.path);
+
+    state.dispatch(Command::FindFiles);
+
+    assert_eq!(
+        state.find.expect("find should open").form.root,
+        expected_root
+    );
+}
+
+/// F50.3: a share list's own root (`\\srv`), exactly as F50.3's own example
+/// ("`\\srv` in a share list") shows.
+#[test]
+fn dispatch_find_files_root_is_the_share_lists_own_path() {
+    let mut net = net_rig(None, false);
+    net.state
+        .open_typed_path(Side::Left, r"\\srv")
+        .expect("a bare server name must be accepted");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::FindFiles);
+
+    assert_eq!(
+        net.state.find.expect("find should open").form.root,
+        r"\\srv"
+    );
+}
+
+/// Q290: a second `dispatch(FindFiles)` while the window is already open
+/// only sets `find_focus_request` - the form, results and root are left
+/// exactly as they were, even though the active panel has since changed.
+#[test]
+fn dispatch_find_files_twice_only_sets_the_focus_request() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::FindFiles);
+    {
+        let find = state.find.as_mut().expect("find should open");
+        find.form.mask = "*.rs".to_string();
+        find.results.push(FoundItem {
+            folder: left_dir.path().to_path_buf(),
+            name: "a.txt".to_string(),
+            is_dir: false,
+            shown: "a.txt".to_string(),
+        });
+    }
+    assert!(
+        !state.find_focus_request,
+        "sanity: not set by the first open"
+    );
+    let root_before = state.find.as_ref().unwrap().form.root.clone();
+
+    state.active = Side::Right;
+    state.dispatch(Command::FindFiles);
+
+    assert!(state.find_focus_request);
+    let find = state.find.as_ref().expect("find stays open");
+    assert_eq!(find.form.mask, "*.rs");
+    assert_eq!(find.results.len(), 1);
+    assert_eq!(
+        find.form.root, root_before,
+        "the root must not be refilled from the now-active right panel"
+    );
+    let _ = right_dir;
+}
+
+/// `dispatch` is ignored entirely while a dialog is open (the same guard
+/// every other command gets).
+#[test]
+fn dispatch_find_files_does_nothing_while_a_dialog_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::Error {
+        message: "x".to_string(),
+    });
+
+    state.dispatch(Command::FindFiles);
+
+    assert!(state.find.is_none());
+}
+
+/// F50.3's session memory: `close_find` then `open_find` keeps every field
+/// except `root`, which is always refilled from the active panel.
+#[test]
+fn close_find_then_open_find_keeps_the_form_except_the_root() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::FindFiles);
+    {
+        let find = state.find.as_mut().unwrap();
+        find.form.mask = "*.rs".to_string();
+        find.form.regex = true;
+        find.form.subfolders = false;
+        find.form.archives = true;
+        find.form.content_on = true;
+        find.form.needle = "needle".to_string();
+        find.form.hex = true;
+        find.form.case_sensitive = true;
+    }
+    state.close_find();
+    assert!(state.find.is_none());
+
+    // Move the active panel elsewhere so the root would differ from before
+    // if it were remembered instead of refilled.
+    state
+        .navigate(Side::Left, right_dir.path().to_path_buf(), Landing::Top)
+        .expect("navigate");
+    state.dispatch(Command::FindFiles);
+
+    let find = state.find.as_ref().expect("find should reopen");
+    assert_eq!(find.form.mask, "*.rs");
+    assert!(find.form.regex);
+    assert!(!find.form.subfolders);
+    assert!(find.form.archives);
+    assert!(find.form.content_on);
+    assert_eq!(find.form.needle, "needle");
+    assert!(find.form.hex);
+    assert!(find.form.case_sensitive);
+    assert_eq!(find.form.root, state.display_path(right_dir.path()));
+    assert_ne!(find.form.root, state.display_path(left_dir.path()));
+}
+
+/// F50.5: an invalid form (here, an empty root) sets the inline error and
+/// starts nothing.
+#[test]
+fn find_start_with_an_invalid_form_sets_the_error_and_starts_nothing() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::FindFiles);
+    state.find.as_mut().unwrap().form.root = String::new();
+
+    state.find_start();
+
+    let find = state.find.as_ref().unwrap();
+    assert_eq!(find.error.as_deref(), Some("Enter a folder to search in."));
+    assert!(find.job.is_none());
+    assert_eq!(find.status, FindStatus::Idle);
+}
+
+/// F50.5: a valid form clears the old error/results/cursor and starts the
+/// search on its own thread.
+#[test]
+fn find_start_with_a_valid_form_clears_old_results_and_starts_a_job() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::FindFiles);
+    {
+        let find = state.find.as_mut().unwrap();
+        find.error = Some("stale error".to_string());
+        find.results.push(FoundItem {
+            folder: left_dir.path().to_path_buf(),
+            name: "stale".to_string(),
+            is_dir: false,
+            shown: "stale".to_string(),
+        });
+        find.cursor = Some(0);
+    }
+
+    state.find_start();
+
+    let find = state.find.as_ref().unwrap();
+    assert!(find.error.is_none());
+    assert!(find.results.is_empty());
+    assert!(find.cursor.is_none());
+    assert!(find.job.is_some());
+    assert!(matches!(find.status, FindStatus::Running { .. }));
+}
+
+/// `poll_find`, looped until `Ended`, gives the same results T254's own
+/// `*.txt` example does (F50.6): `a.txt`, `b.TXT`, then `sub\e.txt`.
+#[test]
+fn find_start_and_poll_find_loop_match_t254s_star_txt_example() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    File::create(dir.path().join("a.txt")).expect("create a.txt");
+    File::create(dir.path().join("b.TXT")).expect("create b.TXT");
+    File::create(dir.path().join("c.log")).expect("create c.log");
+    std::fs::create_dir(dir.path().join("sub")).expect("mkdir sub");
+    File::create(dir.path().join("sub").join("e.txt")).expect("create e.txt");
+
+    let left = PanelState::open(dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.dispatch(Command::FindFiles);
+    state.find.as_mut().unwrap().form.mask = "*.txt".to_string();
+
+    state.find_start();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        state.poll_find();
+        if matches!(state.find.as_ref().unwrap().status, FindStatus::Ended(_)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "search never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let find = state.find.as_ref().unwrap();
+    let names: Vec<String> = find.results.iter().map(|i| i.name.clone()).collect();
+    assert_eq!(names, vec!["a.txt", "b.TXT", "e.txt"]);
+    match &find.status {
+        FindStatus::Ended(FindEnd::Done(stats)) => {
+            assert_eq!(stats.found, 3);
+        }
+        other => panic!("expected Ended(Done(..)), got {other:?}"),
+    }
+}
+
+/// F50.16: Go to on a local file leaves the active panel in its folder,
+/// cursor on its name, clears marks (`Landing::Focus`), sets
+/// `main_focus_request`, and leaves `find` open.
+#[test]
+fn find_go_to_on_a_local_file_moves_the_active_panel_there() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir sub");
+    File::create(left_dir.path().join("sub").join("e.txt")).expect("create e.txt");
+
+    state.active = Side::Right;
+    state.right.set_mark_at(0, true);
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: left_dir.path().join("sub"),
+            name: "e.txt".to_string(),
+            is_dir: false,
+            shown: "sub\\e.txt".to_string(),
+        }],
+    );
+
+    state.find_go_to(0);
+
+    assert!(state.main_focus_request);
+    assert_eq!(state.right.path, left_dir.path().join("sub"));
+    assert_eq!(state.right.entries[state.right.cursor].name, "e.txt");
+    assert_eq!(
+        state.right.summary().marked_files + state.right.summary().marked_dirs,
+        0,
+        "Landing::Focus clears marks (F1.10)"
+    );
+    assert!(state.find.is_some(), "the Find Files window stays open");
+}
+
+/// F50.16: Go to on an archive member opens the archive in the background
+/// (F40.2) when it is not already open, then lands the cursor once the
+/// background read completes.
+#[test]
+fn find_go_to_on_an_archive_member_opens_it_in_the_background_then_lands_the_cursor() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: zip_path.join("docs"),
+            name: "a.txt".to_string(),
+            is_dir: false,
+            shown: "docs\\a.txt".to_string(),
+        }],
+    );
+
+    state.find_go_to(0);
+    assert!(state.main_focus_request);
+    assert_ne!(
+        state.left.path,
+        zip_path.join("docs"),
+        "the panel keeps its old listing while the archive is read"
+    );
+
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.left.path, zip_path.join("docs"));
+    assert_eq!(state.left.entries[state.left.cursor].name, "a.txt");
+    assert!(state.find.is_some());
+}
+
+/// F50.16: with a modal dialog open, Go to does nothing except set
+/// `main_focus_request`.
+#[test]
+fn find_go_to_with_a_dialog_open_only_sets_the_focus_request() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: left_dir.path().to_path_buf(),
+            name: "a.txt".to_string(),
+            is_dir: false,
+            shown: "a.txt".to_string(),
+        }],
+    );
+    let path_before = state.left.path.clone();
+    let cursor_before = state.left.cursor;
+    state.dialog = Some(Dialog::Error {
+        message: "x".to_string(),
+    });
+
+    state.find_go_to(0);
+
+    assert!(state.main_focus_request);
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.left.cursor, cursor_before);
+    assert!(state.dialog.is_some());
+}
+
+/// F50.16: Go to closes an open quick search and bookmark popup first, the
+/// same preamble `dispatch` runs.
+#[test]
+fn find_go_to_closes_an_open_quick_search_and_bookmark_popup_first() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir sub");
+    File::create(left_dir.path().join("sub").join("e.txt")).expect("create e.txt");
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: left_dir.path().join("sub"),
+            name: "e.txt".to_string(),
+            is_dir: false,
+            shown: "sub\\e.txt".to_string(),
+        }],
+    );
+    state.search = Some(QuickSearch {
+        query: "a".to_string(),
+        status: SearchStatus::Empty,
+    });
+    state.bookmark_menu = Some(BookmarkMenu {
+        side: Side::Left,
+        highlighted: 0,
+        error: None,
+        nav_generation: 0,
+    });
+
+    state.find_go_to(0);
+
+    assert!(state.search.is_none());
+    assert!(state.bookmark_menu.is_none());
+    assert_eq!(state.left.path, left_dir.path().join("sub"));
+}
+
+/// Review fix-up (T256, MINOR 3): Go to also cancels an in-progress path
+/// edit first, the same `end_sweep_and_close_popups` preamble as the search/
+/// bookmark-popup test above - `begin_path_edit` runs after the Find window
+/// is already open (it does not itself close `find`), so the edit is still
+/// open when `find_go_to` runs.
+#[test]
+fn find_go_to_cancels_an_in_progress_path_edit_first() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir sub");
+    File::create(left_dir.path().join("sub").join("e.txt")).expect("create e.txt");
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: left_dir.path().join("sub"),
+            name: "e.txt".to_string(),
+            is_dir: false,
+            shown: "sub\\e.txt".to_string(),
+        }],
+    );
+    state.begin_path_edit(Side::Left);
+    assert!(state.path_edit.is_some(), "sanity: the edit is open");
+
+    state.find_go_to(0);
+
+    assert_eq!(
+        state.path_edit, None,
+        "F50.16 cancels the path edit, exactly like the search/bookmark popup"
+    );
+    assert_eq!(state.left.path, left_dir.path().join("sub"));
+    assert_eq!(state.left.entries[state.left.cursor].name, "e.txt");
+}
+
+/// F50.16/F1.10's miss rule: a file deleted since the search ran lands the
+/// cursor on row 0 of its (still-existing) folder, with no error.
+#[test]
+fn find_go_to_on_a_file_deleted_since_lands_on_row_0() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: left_dir.path().to_path_buf(),
+            name: "deleted.txt".to_string(),
+            is_dir: false,
+            shown: "deleted.txt".to_string(),
+        }],
+    );
+    // Review fix-up (T256, MINOR 2): the panel already sits in `left_dir`
+    // before `find_go_to` runs, so starting it on row 0 too would let this
+    // test pass even if `find_go_to` did nothing at all. Moving the cursor
+    // away first means row 0 below can only be `find_go_to`'s own landing.
+    state.left.cursor = 2;
+
+    state.find_go_to(0);
+
+    assert_eq!(state.left.path, left_dir.path());
+    assert_eq!(state.left.cursor, 0);
+    assert!(state.dialog.is_none());
+}
+
+/// F50.16/F1.11: a folder deleted since the search ran shows the existing
+/// Error dialog instead of navigating anywhere.
+#[test]
+fn find_go_to_on_a_folder_deleted_since_shows_f1_11s_error() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let gone = left_dir.path().join("gone");
+    open_find_with_results(
+        &mut state,
+        vec![FoundItem {
+            folder: gone.clone(),
+            name: "x.txt".to_string(),
+            is_dir: false,
+            shown: "x.txt".to_string(),
+        }],
+    );
+
+    state.find_go_to(0);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                &format!("The directory \"{}\" does not exist.", gone.display())
+            )
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
 }
