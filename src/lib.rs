@@ -26,6 +26,7 @@ pub mod mask;
 pub mod net;
 pub mod ops;
 pub mod panel;
+pub mod panic_retry;
 pub mod remote;
 pub mod search;
 pub mod settings;

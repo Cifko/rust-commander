@@ -35,9 +35,41 @@ fn main() -> anyhow::Result<()> {
     // else, so even a panic very early in startup still lands in
     // `crash.log` - a release build has no console
     // (`windows_subsystem = "windows"` above) for a panic's message and
-    // backtrace to go to otherwise.
+    // backtrace to go to otherwise. Run exactly once, outside the retry
+    // below (T263) - never inside `run_ui_once`, which would stack a new
+    // hook on top of the previous one on every retry.
     commander::crash_log::install();
 
+    // T263 (diagnostics, no F-number): runs `run_ui_once` under
+    // `panic_retry`'s policy instead of calling it directly, so a panic that
+    // escapes `eframe::run_native` (e.g. the egui-wgpu shared-staging-buffer
+    // race T263 documents in DESIGN.md) restarts the UI instead of ending
+    // the process - the one thing the user ruled out after a real crash in
+    // everyday use. `cleanup_session` below still runs exactly once, after
+    // the whole retry loop, whatever its outcome.
+    let result = commander::panic_retry::run_with_panic_retry(
+        commander::panic_retry::DEFAULT_POLICY,
+        run_ui_once,
+    );
+
+    // T186 (F40.8, Q208, 5.20 "Temporary files"): best-effort removal of
+    // this process's whole F40.8 temp-file session, after the event loop
+    // has fully exited - whether it ran cleanly or returned an error below.
+    // A file still locked by another program, or a leftover from a crashed
+    // session, is an explicit non-goal; `cleanup_session` itself swallows
+    // its own errors.
+    commander::archive::temp::cleanup_session();
+
+    result
+}
+
+/// Everything from reading the startup cwd through `eframe::run_native`
+/// returning, moved out of `main` (T263) so `run_with_panic_retry` can call
+/// it again from scratch - a fresh window, `AppState` and `CommanderApp`,
+/// and freshly reloaded settings - after a panic escapes `run_native`.
+/// Nothing from a failed attempt can be reused anyway: `run_native`'s
+/// creation closure below is a one-shot that consumes what it captures.
+fn run_ui_once() -> anyhow::Result<()> {
     // Both panels start at the process's current working directory (F1.1,
     // Q17).
     let cwd = std::env::current_dir()
@@ -134,6 +166,20 @@ fn main() -> anyhow::Result<()> {
     // drag-and-drop.
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut native_options = eframe::NativeOptions::default();
+    // T263: explicit, even though it is eframe's own default today, because
+    // `run_with_panic_retry` depends on it - eframe keeps winit's
+    // `EventLoop` in a `thread_local` and only reuses it across repeated
+    // `run_native` calls in the same process when `run_and_return` is
+    // `true` (`native/run.rs`); winit refuses to create a second one
+    // otherwise, so a retry after a panic would itself fail to open a
+    // window. Not folded into the `default()` call above (clippy's
+    // `field_reassign_with_default` default suggestion) so this stays a
+    // single, clearly-commented line rather than restating every other
+    // `NativeOptions` default alongside it.
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        native_options.run_and_return = true;
+    }
     // F1/T118 (UX review finding 27): the main window has no floor below
     // which it gets narrow enough that `ui/panel_view.rs::show`'s table can
     // end up wider than its own panel again - the Date-column overflow
@@ -519,14 +565,6 @@ fn main() -> anyhow::Result<()> {
             Ok(Box::new(app))
         }),
     );
-
-    // T186 (F40.8, Q208, 5.20 "Temporary files"): best-effort removal of
-    // this process's whole F40.8 temp-file session, after the event loop
-    // has fully exited - whether it ran cleanly or returned an error below.
-    // A file still locked by another program, or a leftover from a crashed
-    // session, is an explicit non-goal; `cleanup_session` itself swallows
-    // its own errors.
-    commander::archive::temp::cleanup_session();
 
     result.map_err(|e| anyhow::anyhow!("failed to run commander: {e}"))
 }

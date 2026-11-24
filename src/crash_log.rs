@@ -32,13 +32,16 @@ fn log_path() -> PathBuf {
     resolve_log_path(default_app_dir(), std::env::temp_dir())
 }
 
-/// A panic's message, decoded from `info.payload()` - a `dyn Any` that is
-/// almost always a `&'static str` (`panic!("literal")`) or a `String`
-/// (`panic!("{}", ...)`/a `.expect(...)` message); anything else (e.g.
-/// `panic_any` with a custom payload type) falls back to a fixed placeholder
-/// rather than losing the rest of the log entry.
-fn panic_message(info: &PanicHookInfo<'_>) -> String {
-    let payload = info.payload();
+/// A panic payload's message, decoded from a `dyn Any` that is almost always
+/// a `&'static str` (`panic!("literal")`) or a `String` (`panic!("{}", ...)`/
+/// a `.expect(...)` message); anything else (e.g. `panic_any` with a custom
+/// payload type) falls back to a fixed placeholder rather than losing the
+/// rest of the log entry or the caller having to `unwrap`/`expect` on it.
+/// Shared by [`panic_message`] (the panic hook) and `panic_retry` (T263,
+/// which has no `PanicHookInfo` of its own, only `catch_unwind`'s raw
+/// payload), so there is exactly one safe downcast, not two hand-rolled
+/// copies.
+pub(crate) fn payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -46,6 +49,11 @@ fn panic_message(info: &PanicHookInfo<'_>) -> String {
     } else {
         "<non-string panic payload>".to_string()
     }
+}
+
+/// A panic's message, decoded from `info.payload()` via [`payload_message`].
+fn panic_message(info: &PanicHookInfo<'_>) -> String {
+    payload_message(info.payload())
 }
 
 /// One log entry's text: a timestamp, the panic's message and location, and
@@ -124,6 +132,28 @@ fn install_at(path: PathBuf) {
         );
         previous(info);
     }));
+}
+
+/// Appends one short, timestamped note line to the real crash log (T263,
+/// Q313): `panic_retry` uses this to record a caught panic's recovery -
+/// "reopening the window (consecutive panic k of N)" or "giving up after N
+/// consecutive panics" - so crash.log can tell "the process died here" apart
+/// from "the app recovered here", which a bare panic entry (already written
+/// by [`install`]'s hook before this ever runs) cannot do on its own.
+/// Swallows its own I/O errors, like [`append_entry`] already does, since
+/// this can run from the same place a just-caught panic is being handled.
+pub fn note(text: &str) {
+    note_at(log_path(), text);
+}
+
+/// [`note`]'s real body, taking the log path explicitly so this module's own
+/// tests can point it at a throwaway file - the same split [`install`]/
+/// [`install_at`] already use.
+fn note_at(path: PathBuf, text: &str) {
+    let timestamp = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
+    append_entry(&path, &format!("[{timestamp}] {text}\n\n"));
 }
 
 #[cfg(test)]
@@ -281,5 +311,42 @@ mod tests {
             PREVIOUS_HOOK_CALLED.load(Ordering::SeqCst),
             "install_at's hook must still call the previously-installed hook"
         );
+    }
+
+    #[test]
+    fn payload_message_decodes_a_str_payload() {
+        let payload: &str = "boom";
+        assert_eq!(payload_message(&payload), "boom");
+    }
+
+    #[test]
+    fn payload_message_decodes_a_string_payload() {
+        let payload: String = "boom".to_string();
+        assert_eq!(payload_message(&payload), "boom");
+    }
+
+    #[test]
+    fn payload_message_falls_back_for_a_non_string_payload() {
+        let payload: i32 = 42;
+        assert_eq!(payload_message(&payload), "<non-string panic payload>");
+    }
+
+    #[test]
+    fn note_at_appends_a_timestamped_line_and_does_not_truncate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CRASH_LOG_FILE_NAME);
+
+        note_at(path.clone(), "first note");
+        note_at(path.clone(), "second note");
+
+        let contents = std::fs::read_to_string(&path).expect("log file should exist");
+        assert!(contents.contains("first note"));
+        assert!(contents.contains("second note"));
+        // Both lines must still be there - appended, not overwritten by the
+        // second call.
+        let first_at = contents.find("first note").expect("first note present");
+        let second_at = contents.find("second note").expect("second note present");
+        assert!(first_at < second_at);
+        assert!(contents.contains('['), "note_at must prefix a timestamp");
     }
 }

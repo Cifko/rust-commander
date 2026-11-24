@@ -23968,6 +23968,281 @@ hand check) needs the user's explicit permission, asked up front, before it star
     done.
   Deps: T258.
 
+### Tasks for crash recovery (T263)
+
+Diagnostics/robustness, no F-number - the same footing as T231: it is not part of the reference
+app's observed behavior and is not in SPEC.md, but was requested directly by the user after a real
+crash in everyday use. The user's instruction, which outranks everything else in this subsection:
+**a visible crash (the process disappearing) must never happen, even if the rendering glitch that
+causes it is not fixed yet.** T263 touches no `src/ui/**` file, so it needs only the code review
+and the tester, not the ux-reviewer. No crate is added. Q309-Q314 below are the designer's judgment
+calls and are not yet confirmed by the user; T263 may proceed on them.
+
+**Finding (2026-11-24, from real use).** T231's panic hook caught two panics, 38 seconds apart, in
+`%APPDATA%\Commander\crash.log`:
+
+```
+[2026-11-24 13:18:27.436] panic at .../egui-wgpu-0.36.2/src/renderer.rs:984:17: Failed to create
+staging buffer for index data. Index count: 11940. Required index buffer size: 47760. Actual size
+115008 and capacity: 115008 (bytes)
+  (backtrace: egui_wgpu::renderer::Renderer::update_buffers
+   <- egui_wgpu::winit::Painter::paint_and_update_textures
+   <- eframe::native::wgpu_integration::WgpuWinitApp <- winit window_event <- CallWindowProcW
+   <- ... <- commander::main <- std::rt::lang_start_internal)
+
+[2026-11-24 13:19:05.487] panic at .../renderer.rs:984:17 (same site). Index count: 10212.
+Required index buffer size: 40848. Actual size 55584 and capacity: 55584 (bytes)
+```
+
+Separately, the user screenshotted a visible flicker the first time the built-in viewer (F36,
+`ui/viewer_view.rs`) opened on a large file (the app's own ~25 MB exe, Text mode). At that moment
+the *main window's* panel listing, behind the viewer, showed garbled glyphs in its Name column
+instead of real file names - a different window and widget from the viewer.
+
+Cause, from reading egui-wgpu 0.36.2's own source (`renderer.rs:944-1006`, `winit.rs:1-46` - a
+dependency's published source, not the reference binary):
+- `egui_wgpu::winit::Painter` documents that "all egui viewports share the same painter". The main
+  window and every immediate-viewport child window (the viewers, Settings, Queue, Find Files -
+  Q174, 5.4 "Deferred viewports are not used") paint through one `Renderer`, with one shared
+  index buffer and one shared vertex buffer.
+- `Renderer::update_buffers` grows the index buffer when a frame needs more than its capacity,
+  then asks `queue.write_buffer_with(...)` for a staging buffer to copy the mesh into. That call
+  can return `None` when wgpu has no free staging chunk yet - for example because another
+  viewport's paint, earlier in the same host frame and through the same `Renderer`, has not been
+  reclaimed. egui-wgpu then `panic!`s at `renderer.rs:984`. The buffers involved are small (under
+  50 KB), so this is a timing race in shared staging memory, not running out of GPU memory. That
+  is why it is intermittent.
+- The garbled panel text is the same race when it does not panic. The shared buffers are
+  rewritten by one viewport's paint and then read by another viewport's draw, so one window is
+  drawn with another window's geometry. Dear ImGui's wgpu backend has a confirmed bug of the same
+  shape (a viewport drawn with the geometry of a different viewport painted earlier in the same
+  frame, because the buffer cache is shared).
+- The easiest trigger is the viewer's *first* open on a large file. That one pass combines a
+  sudden large mesh (a big file's first screenful of glyphs) with the one-time font install in
+  `install_viewer_fonts_from` (F36.10, Q177).
+- Switching the viewer to a deferred viewport would not help: deferred viewports go through the
+  same shared `Painter` too.
+
+Why it kills the process today: `main.rs` calls `eframe::run_native` once. On Windows, winit
+0.30.13 catches a panic inside its window procedure, and after `DispatchMessageW` returns it calls
+`runner.reset_runner()` and then `panic::resume_unwind(payload)` (`platform_impl/windows/
+event_loop.rs:423-426`). The panic therefore unwinds out of `run_native` and out of `main`, and
+`std::rt::lang_start_internal` ends the process. T231's hook only *logs*: panic hooks run before
+unwinding starts, and `resume_unwind` does not call the hook again, so each panic is logged exactly
+once.
+
+Decision: **do not try to fix the upstream race in this task.** It is an intermittent timing bug
+inside egui-wgpu/wgpu that application code may not be able to fix at all. It sits in the same
+dependency area as T145 (F1, UX_REVIEW.md Finding 44, the external-`SetWindowPos`-resize crash -
+a different panic site and trigger, but also an egui-wgpu/winit rendering-path crash). T145 got
+three repro attempts and no fix (see the note after T187), which shows how unpromising that route
+is. Instead, T263 makes such a panic non-fatal: `main` catches the unwind and starts the UI again.
+Two facts from the dependencies' own source make this possible:
+- eframe 0.36.2 keeps winit's `EventLoop` in a `thread_local` and reuses it on every `run_native`
+  call when `NativeOptions::run_and_return` is `true`, its default (`native/run.rs:55-62`, "so we
+  can support closing and opening an eframe window multiple times");
+- winit resets its runner before it re-raises the panic (above).
+
+**The visible flicker and the garbled text stay open.** They are cosmetic, lower priority, and not
+filed as a task here. T263 only stops the race from ending the process.
+
+Judgment calls (the user's request leaves these open; each is an assumption, not a confirmed
+answer):
+- **Q309 - Where the helper lives.** *Assumption:* a new top-level module, `src/panic_retry.rs`
+  (`pub mod panic_retry;` in `lib.rs`), laid out like `src/crash_log.rs`:
+  - one small public entry point that `main.rs` calls;
+  - a private body that takes its side effects (clock, sleep, logging) as parameters, so this
+    module's own tests can drive it. This is the same split as crash_log's `install`/
+    `install_at`.
+  - *Alternatives:* inline in `main.rs` (cannot be tested, because `main.rs` has no test harness);
+    inside `crash_log.rs` (mixes logging with control flow).
+- **Q310 - How many retries.** *Assumption:* give up after **3 consecutive quick panics**. A panic
+  counts as "quick" when its attempt ran for less than **30 seconds** before panicking. A panic
+  after 30 seconds or more resets the count, so it counts as the first of a new run.
+  - A plain lifetime cap (say "3 attempts per process") would break the user's rule. The race can
+    happen again an hour later on another viewer open, and a long session would then still crash
+    on its third race. The two real panics above were 38 seconds apart, including the time it
+    took the user to relaunch by hand.
+  - 3 quick panics in a row means the panic is almost certainly deterministic (for example a
+    startup bug, or a poisoned global lock left by the first panic). Retrying forever would only
+    make the window flash in a loop, which looks hung. 3 attempts is enough to ride out a
+    transient GPU-timing hiccup with room to spare.
+  - 30 seconds is longer than any startup (a deterministic startup panic happens within a second
+    or two, so it hits the cap quickly). It is also shorter than a human-paced repeat of "reopen
+    and trigger it again".
+  - Panics that only happen when the user acts (for example "open the viewer again") can repeat
+    without limit, at the user's own pace. That is accepted: it is never a spin.
+  - *Alternatives:* a fixed total count (the orchestrator's starting sketch,
+    `max_attempts: u32`) - rejected for the lifetime-cap reason above; unlimited retries -
+    rejected because it can loop with no end.
+- **Q311 - A pause between attempts.** *Assumption:* sleep **500 ms** before each retry.
+  - The retry builds a fresh `Painter`/`Renderer`, so the pause is not about the staging race
+    itself. It gives the OS and the GPU driver time to finish tearing down the dead window's
+    surface and swapchain before a new one is created.
+  - It also keeps a deterministic failure from spinning in a tight loop. At most about 1 s is
+    added before giving up.
+  - *Alternatives:* no pause (risks creating a surface while the old one is still being torn
+    down); a growing back-off (more complex, with no benefit at 3 attempts).
+- **Q312 - What the user sees.** *Assumption:* the window from the panicked attempt is gone by the
+  time `run_native` unwinds. `WgpuWinitApp`, and with it the winit `Window`, is dropped during the
+  unwind. After the pause, a **new** main window opens. This is a visible event - the window
+  disappears and comes back - and it is *not* a seamless recovery:
+  - the new window starts as at a fresh launch: both panels at the startup folder (F1.1, Q17),
+    with settings, the password cache and `known_hosts` reloaded from disk;
+  - open viewers, dialogs, the Find Files window and Queue are gone;
+  - window geometry from the dead session is not saved, because its `on_exit` never ran (F33). The
+    new window opens at the geometry last saved to disk;
+  - anything the dead `AppState` held only in memory is lost.
+  This is still far better than the process vanishing, which is the one thing the user ruled
+  out. No dialog in the new window says what happened, and nothing beyond crash.log records it
+  (Q313). *Alternatives:* tell the user in the new window (an Error dialog through the existing
+  startup-error path) - left for the user to decide; it would be new user-facing text.
+- **Q313 - What crash.log gets.** *Assumption:* besides the panic entry T231's hook already writes,
+  one short note line per caught panic: either "reopening the window (consecutive panic k of 3)"
+  or "giving up after 3 consecutive panics". Each note uses T231's own timestamp format and goes
+  through T231's own append/fallback path. Without the note, crash.log cannot tell "the process
+  died here" apart from "the app recovered here". *Alternatives:* no note (crash.log looks exactly
+  like today's, which hides the recovery).
+- **Q314 - Giving up.** *Assumption:* after the third consecutive quick panic, `main` runs
+  `archive::temp::cleanup_session()` as today and returns an `anyhow::Error`. The error names the
+  count and the last panic's message and points to crash.log. A release build has no console
+  (`windows_subsystem = "windows"`), so the user sees the process end - unavoidable for a
+  deterministic bug. No native message box is added. *Alternatives:* a Win32 `MessageBoxW` before
+  exiting (new UI text, and a new `unsafe` call site - left for the user to decide).
+
+- [x] T263 (diagnostics, no F-number - not part of the reference app's observed behavior; requested
+  directly by the user after the 2026-11-24 crash above; Q309-Q314): Catch a panic that escapes
+  `eframe::run_native` and start the UI again, instead of letting it end the process. There is no
+  F-number for the same reason as T231: this is process-level robustness, not an observed feature,
+  and it has no behavior in the reference app to trace back to.
+  - Files expected to change, and no others:
+    - `src/panic_retry.rs` (new);
+    - `src/lib.rs` (`pub mod panic_retry;`);
+    - `src/main.rs`;
+    - `src/crash_log.rs` (the two small additions below - its existing behavior must not change).
+  - `src/crash_log.rs`:
+    - Factor the payload downcast out of `panic_message` into
+      `pub(crate) fn payload_message(payload: &(dyn std::any::Any + Send)) -> String`. Keep the
+      same `&str` -> `String` -> `"<non-string panic payload>"` order. `panic_message` then calls
+      it with `info.payload()`.
+    - This gives the hook and `panic_retry` one shared copy of the safe downcast, with no second
+      hand-rolled one and no `unwrap`/`expect` on a payload.
+    - Add `pub fn note(text: &str)`, plus a private `note_at(path, text)` for tests, the same
+      split as `install`/`install_at`. It appends one timestamped line (`[<timestamp>] <text>`
+      followed by a blank line) to the log path from `log_path()`, through the existing
+      `append_entry` (with its directory creation and temp-dir fallback). It swallows its own I/O
+      errors, like `append_entry`.
+  - `src/panic_retry.rs`:
+    - A `RetryPolicy { max_consecutive_panics: u32, healthy_after: Duration, delay: Duration }`
+      and a `pub const DEFAULT_POLICY` (3, 30 s, 500 ms; Q310, Q311). A `max_consecutive_panics`
+      of 0 behaves as 1.
+    - `pub fn run_with_panic_retry<T>(policy: RetryPolicy, attempt: impl FnMut() ->
+      anyhow::Result<T>) -> anyhow::Result<T>`. It calls a private body that takes the clock
+      (`FnMut() -> Instant`), the sleep (`FnMut(Duration)`) and the note sink
+      (`FnMut(&str)`) as parameters. The public wrapper passes `Instant::now`,
+      `std::thread::sleep` and `crash_log::note`.
+    - Each attempt runs inside `std::panic::catch_unwind(AssertUnwindSafe(..))`:
+      - the first attempt that returns (`Ok` *or* `Err`) without panicking is returned as-is. An
+        `Err` is not retried, because it is an ordinary startup failure (for example "failed to
+        get the current directory"), not a panic;
+      - on a panic, if the attempt ran for at least `healthy_after`, the consecutive count resets
+        to 0 first. The count then goes up by 1. Below the cap, write the "reopening" note (Q313),
+        sleep `delay`, and retry. At the cap, write the "giving up" note and return an `Err`
+        (Q314) whose text contains the count and the last payload's message, read with
+        `crash_log::payload_message`;
+      - the payload is otherwise dropped, never re-raised (no `resume_unwind`).
+    - The function itself must never panic, and must not `unwrap`/`expect` on any runtime path
+      (CLAUDE.md).
+  - `src/main.rs`:
+    - `main` keeps `commander::crash_log::install()` as its first statement, run **once**, outside
+      the retry - never inside the closure, which would stack a new hook on top of the previous
+      one each retry.
+    - Everything from `std::env::current_dir()` through `eframe::run_native` returning moves,
+      unchanged in behavior, into a new `fn run_ui_once() -> anyhow::Result<()>`. That covers the
+      cwd and `PanelState`s, location/settings/`known_hosts` loading, `startup_error`,
+      `NativeOptions` and its `window_builder`, and the `run_native` call with its creation
+      closure. `run_native`'s error is mapped inside it with the same "failed to run commander:
+      {e}" text as today.
+    - Every retry therefore rebuilds all of it from scratch: a fresh window, `AppState` and
+      `CommanderApp`, and freshly reloaded settings. Nothing from a failed attempt can be reused
+      anyway, because `run_native`'s creation closure is a one-shot that consumes what it
+      captures.
+    - `main` then runs `let result = commander::panic_retry::run_with_panic_retry(
+      commander::panic_retry::DEFAULT_POLICY, run_ui_once);`, then
+      `commander::archive::temp::cleanup_session();` exactly once, after the whole retry loop and
+      whatever the outcome (as today), then returns `result`.
+    - Inside `run_ui_once`, set `native_options.run_and_return = true` explicitly, with a comment
+      saying a retry depends on it. It is eframe's default today, but if it were ever `false`,
+      eframe would not reuse its event loop, and winit refuses to create a second one in the same
+      process.
+    - The ~500 lines of existing comments move with their code unchanged.
+  - Check and report, by reading code only (no live run): does any `Drop` that runs while the
+    dead attempt's `CommanderApp`/`AppState` unwinds *join* a worker thread? Look at the
+    `JobQueue` worker, the remote connector's `tokio` runtime, and the find/unpack workers. If one
+    joins, a long in-flight copy would hold up the retry with no window on screen. Report what
+    happens to an in-flight job in that case. Do not redesign job handling in this task; if a
+    blocking join is found, file it as a follow-up rather than fixing it here.
+  - Tests, all in `src/panic_retry.rs` and `src/crash_log.rs`, headless (no window, no GPU),
+    using a fake clock, a recording sleep and a recording note sink:
+    - an attempt that returns `Ok(7)` at once: `Ok(7)`, called once, no sleep, no note;
+    - an attempt that returns `Err` without panicking: that same error comes back, called once,
+      no retry;
+    - an attempt that panics twice and then returns `Ok`: `Ok`, called exactly 3 times, sleep
+      called exactly twice with `policy.delay`, two "reopening" notes;
+    - an attempt that always panics, with the fake clock never advancing: called exactly 3 times
+      (`DEFAULT_POLICY`), then an `Err` whose text contains `3` and the panic's own message, plus
+      one "giving up" note. The outer call is wrapped in the test's own `catch_unwind` (the
+      pattern of crash_log's `install_writes_a_panic_to_the_log_file_then_calls_the_previous_hook`)
+      to assert the helper itself never panics;
+    - the healthy reset: the fake clock advances 31 s during each of attempts 1-4 and not at all
+      after that, and every attempt panics. Expect exactly 6 calls before the `Err`:
+      - attempts 1-4 each reset the count, so it is 1 after each;
+      - attempt 5 makes it 2 and attempt 6 makes it 3, which gives up;
+    - `max_consecutive_panics: 1`, and also `0`: one call, then `Err`, no sleep;
+    - a non-string payload (`std::panic::panic_any(42_i32)`): handled, and the `Err` text
+      contains `<non-string panic payload>`;
+    - `crash_log::payload_message` for a `&str`, a `String` and an `i32` payload;
+    - `note_at` writing to a `tempfile` path: the line and its timestamp land in the file, and a
+      second call appends rather than truncates;
+    - every existing `crash_log` test still passes unchanged (the hook's behavior is unchanged).
+  - Reviewer notes:
+    - `crash_log::install()` must still run exactly once and still log every attempt's panic,
+      including the last one when giving up. `run_with_panic_retry` never logs the panic itself,
+      only the Q313 note line.
+    - No new `unsafe`, no `unwrap`/`expect` on a runtime path, no new crate.
+    - These tests panic on purpose, so the default hook prints to stderr, as T231's own tests
+      already do. That is expected noise, not a failure.
+  - Not provable headlessly: that a real panic inside a real winit/wgpu event loop is caught and a
+    second real window opens. The dependency facts above (eframe reusing its event loop, winit
+    resetting its runner before re-raising) are the design's basis for it.
+  - An optional live check is not required for done, and needs the user's explicit permission,
+    asked up front (CLAUDE.md). With a temporary, uncommitted panic injected on (say) the first
+    viewer open, confirm:
+    - the window disappears and a new one opens about 0.5 s later;
+    - crash.log has the panic entry plus the "reopening" note;
+    - the process is still running.
+  - The upstream rendering race itself (the flicker and the garbled panel text) is explicitly out
+    of scope. T145 is unchanged.
+  Deps: T231.
+  - **Done.** Implemented exactly as designed, across `src/panic_retry.rs` (new), `src/crash_log.rs`
+    (`payload_message` factored out of `panic_message`; new `note`/`note_at`), `src/lib.rs`
+    (`pub mod panic_retry;`) and `src/main.rs` (`run_ui_once()` wrapped by
+    `panic_retry::run_with_panic_retry(DEFAULT_POLICY, ..)`, `run_and_return = true` set
+    explicitly). `cargo build`/`clippy -D warnings`/`fmt --check` clean; no new crate. 18 new/
+    changed tests (8 in `panic_retry.rs`, 4 new + all pre-existing in `crash_log.rs`) cover every
+    scenario this task lists, including the healthy-reset (6-call) and giving-up paths. Reviewer:
+    APPROVE, no findings. Tester: PASS, independently re-verified both tricky scenarios by hand
+    (confirmed the reset happens *before* the increment, and confirmed via a throwaway probe
+    against the real public entry point - with no `catch_unwind` of its own around the call - that
+    an always-panicking `attempt` truly cannot crash the calling process).
+  - **Read-only check's finding (not fixed here, filed as a follow-up):** `JobQueue`'s `Drop`
+    (`src/jobs.rs`) joins its worker thread with no timeout, and `SystemRemoteConnector`'s Tokio
+    runtime (`src/remote/ssh.rs`) is torn down via ordinary, unbounded `Drop` glue during a panic
+    unwind (its bounded `shutdown(budget)` only runs on the normal, user-approved exit path). A job
+    or remote operation stuck in uncancellable blocking I/O (a hung network/SMB read, a stalled DNS
+    lookup) could therefore hold up a T263 retry indefinitely, with no window on screen. Both
+    `FindJob` and `UnpackCancelGuard` were checked too and are fine (cancel-flag only, no join).
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
