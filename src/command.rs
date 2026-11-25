@@ -256,4 +256,214 @@ pub enum Command {
     /// Alt+F7 to this from T256 onward; the command line keeps its text
     /// either way (Q306).
     FindFiles,
+    /// F51.4: the Connecting view's `Cancel` button, or Esc while the active
+    /// panel shows the view (`ui/keys.rs`, F51.8). Calls
+    /// `AppState::cancel_connect(active)` - a no-op when that panel has no
+    /// request showing the view. `ui/keys.rs::map_key` maps this from T270
+    /// onward; this task (T269) only adds the variant and `AppState::
+    /// dispatch`'s arm.
+    CancelConnect,
+}
+
+impl Command {
+    /// F51.8 (Q322): whether this command only ever reads/changes the
+    /// active panel's listing, cursor or marks - exactly the set that must
+    /// do nothing while that panel shows the Connecting view (F51.1), since
+    /// the listing underneath is not what the user currently sees. Every
+    /// other command (navigation that replaces the pending request, Tab,
+    /// the global commands, and - deliberately - `CancelConnect` itself)
+    /// stays live; `AppState::dispatch`/`context_click` are the only two
+    /// callers (5.28 "The `Command` guard").
+    ///
+    /// This `match` has **no `_` arm on purpose**: a new `Command` variant
+    /// that is not explicitly classified here fails to compile, rather than
+    /// silently defaulting to either answer.
+    pub fn reads_listing(&self) -> bool {
+        match self {
+            // Cursor and page moves, Home/End.
+            Command::CursorUp
+            | Command::CursorDown
+            | Command::PageUp
+            | Command::PageDown
+            | Command::Home
+            | Command::End => true,
+            // Marking: Insert/Space, Shift sweeps, Num+/Num-.
+            Command::ToggleMark
+            | Command::ToggleMarkAndDown
+            | Command::SelectUp
+            | Command::SelectDown
+            | Command::SelectPageUp
+            | Command::SelectPageDown
+            | Command::MarkGroup
+            | Command::UnmarkGroup => true,
+            // Quick search.
+            Command::QuickSearchType(_)
+            | Command::QuickSearchBackspace
+            | Command::QuickSearchNext
+            | Command::QuickSearchPrev
+            | Command::QuickSearchClose => true,
+            // Enter/Ctrl+PageDown (both map to this one variant).
+            Command::Enter => true,
+            // F3/F4/F5/F6/F8/Alt+F5.
+            Command::View
+            | Command::Edit
+            | Command::Copy
+            | Command::Move
+            | Command::Delete
+            | Command::Pack => true,
+            // Shift+F2.
+            Command::Compare => true,
+            // Everything else: navigation that replaces the pending request
+            // (`GoUp`/`GoRoot`), Tab, the global commands, and every other
+            // command F51.8 does not list - including `CancelConnect`
+            // itself, which must stay live precisely while the guard would
+            // otherwise apply.
+            Command::SwitchPanel
+            | Command::GoUp
+            | Command::GoRoot
+            | Command::MkDir
+            | Command::OpenSettings
+            | Command::DriveMenu(_)
+            | Command::DriveMenuUp
+            | Command::DriveMenuDown
+            | Command::DriveMenuHome
+            | Command::DriveMenuEnd
+            | Command::DriveMenuChoose
+            | Command::DriveMenuClose
+            | Command::DriveMenuLetter(_)
+            | Command::BookmarkMenu
+            | Command::BookmarkUp
+            | Command::BookmarkDown
+            | Command::BookmarkHome
+            | Command::BookmarkEnd
+            | Command::BookmarkJump
+            | Command::BookmarkClose
+            | Command::BookmarkAdd
+            | Command::BookmarkRemove
+            | Command::BookmarkMoveUp
+            | Command::BookmarkMoveDown
+            | Command::BookmarkTogglePassword
+            | Command::SortBy(_)
+            | Command::HistoryMenu
+            | Command::HistoryOlder
+            | Command::HistoryNewer
+            | Command::HistoryChoose
+            | Command::HistoryClose
+            | Command::CopyCurrentPath
+            | Command::SyncPanelPath(_)
+            | Command::ShowKeyHelp
+            | Command::FindFiles
+            | Command::CancelConnect => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::SortColumn;
+
+    /// T269's own sanity check for `reads_listing` (5.28 "The `Command`
+    /// guard"): calls it for one sample of every `Command` variant and
+    /// checks nothing panics. The actual exhaustiveness guarantee is the
+    /// `match` itself, which has no `_` arm - a new variant left
+    /// unclassified fails to *compile*, not just this test, and this list
+    /// must then be extended too so the new variant is still exercised here.
+    #[test]
+    fn reads_listing_handles_every_command_variant() {
+        let samples = [
+            Command::CursorUp,
+            Command::CursorDown,
+            Command::PageUp,
+            Command::PageDown,
+            Command::Home,
+            Command::End,
+            Command::SwitchPanel,
+            Command::Enter,
+            Command::GoUp,
+            Command::GoRoot,
+            Command::ToggleMark,
+            Command::ToggleMarkAndDown,
+            Command::MkDir,
+            Command::Copy,
+            Command::Move,
+            Command::Delete,
+            Command::OpenSettings,
+            Command::SelectUp,
+            Command::SelectDown,
+            Command::SelectPageUp,
+            Command::SelectPageDown,
+            Command::QuickSearchType('a'),
+            Command::QuickSearchBackspace,
+            Command::QuickSearchNext,
+            Command::QuickSearchPrev,
+            Command::QuickSearchClose,
+            Command::DriveMenu(Side::Left),
+            Command::DriveMenuUp,
+            Command::DriveMenuDown,
+            Command::DriveMenuHome,
+            Command::DriveMenuEnd,
+            Command::DriveMenuChoose,
+            Command::DriveMenuClose,
+            Command::DriveMenuLetter('A'),
+            Command::View,
+            Command::Edit,
+            Command::BookmarkMenu,
+            Command::BookmarkUp,
+            Command::BookmarkDown,
+            Command::BookmarkHome,
+            Command::BookmarkEnd,
+            Command::BookmarkJump,
+            Command::BookmarkClose,
+            Command::BookmarkAdd,
+            Command::BookmarkRemove,
+            Command::BookmarkMoveUp,
+            Command::BookmarkMoveDown,
+            Command::BookmarkTogglePassword,
+            Command::SortBy(SortColumn::Name),
+            Command::HistoryMenu,
+            Command::HistoryOlder,
+            Command::HistoryNewer,
+            Command::HistoryChoose,
+            Command::HistoryClose,
+            Command::CopyCurrentPath,
+            Command::SyncPanelPath(Side::Left),
+            Command::Compare,
+            Command::ShowKeyHelp,
+            Command::Pack,
+            Command::MarkGroup,
+            Command::UnmarkGroup,
+            Command::FindFiles,
+            Command::CancelConnect,
+        ];
+        for cmd in samples {
+            // Just must not panic - see the doc comment above.
+            let _ = cmd.reads_listing();
+        }
+
+        // F51.8's inert set must come back `true`; everything that stays
+        // live while the guard applies must come back `false` - a wrong
+        // classification here would otherwise still pass the loop above.
+        for cmd in [
+            Command::CancelConnect,
+            Command::SwitchPanel,
+            Command::GoUp,
+            Command::GoRoot,
+            Command::FindFiles,
+            Command::ShowKeyHelp,
+        ] {
+            assert!(!cmd.reads_listing(), "{cmd:?} must stay live");
+        }
+        for cmd in [
+            Command::CursorDown,
+            Command::ToggleMark,
+            Command::QuickSearchType('a'),
+            Command::Enter,
+            Command::Delete,
+            Command::Compare,
+            Command::Pack,
+        ] {
+            assert!(cmd.reads_listing(), "{cmd:?} must be inert");
+        }
+    }
 }

@@ -86,15 +86,27 @@ fn open_panels() -> (PanelState, PanelState, tempfile::TempDir, tempfile::TempDi
     (left, right, left_dir, right_dir)
 }
 
-/// Waits (10s deadline, never a fixed sleep) until `repaints` reaches at
-/// least `target`.
-fn wait_for_repaint(repaints: &AtomicUsize, target: usize) {
+/// Waits (10s deadline, never a fixed sleep) until `state` has actually
+/// popped and applied `count` background results in total
+/// (`AppState::results_applied`), calling `poll_net` on every spin so a
+/// result sitting in a channel is picked up as soon as it arrives.
+///
+/// F51.3 note (why this isn't a plain repaint-counter wait): a connecting
+/// job's `ConnectReporter::line` also calls repaint for every connect log
+/// line it sends (there can be several per connect, all before its own
+/// final result), so a plain repaint count can no longer tell "one more
+/// log line" apart from "the request's own final result" the way it could
+/// when every worker called repaint exactly once. `results_applied` only
+/// counts an actual applied background result, so waiting on it has none
+/// of that ambiguity.
+fn await_result(state: &mut AppState, count: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while repaints.load(Ordering::SeqCst) < target {
+    while state.results_applied() < count {
         assert!(
             Instant::now() < deadline,
-            "the worker did not send a result"
+            "the worker did not send result {count}"
         );
+        state.poll_net(Instant::now());
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -301,15 +313,13 @@ fn disconnect_all_unwinds_two_remote_sessions_an_edit_watch_and_an_owned_smb_mou
     state
         .open_typed_path(Side::Left, "sftp://bob:pw@srv1")
         .expect("ok");
-    wait_for_repaint(&repaints, 1);
-    state.poll_net(Instant::now());
+    await_result(&mut state, 1);
     assert_eq!(state.dialog, None, "left open must have succeeded");
 
     state
         .open_typed_path(Side::Right, "sftp://bob:pw@srv2")
         .expect("ok");
-    wait_for_repaint(&repaints, 2);
-    state.poll_net(Instant::now());
+    await_result(&mut state, 2);
     assert_eq!(state.dialog, None, "right open must have succeeded");
 
     // A running edit watch on srv1's file.
@@ -320,8 +330,7 @@ fn disconnect_all_unwinds_two_remote_sessions_an_edit_watch_and_an_owned_smb_mou
     });
     focus_row(&mut state.left, "notes.txt");
     state.dispatch(Command::Edit);
-    wait_for_repaint(&repaints, 3);
-    state.poll_net(Instant::now());
+    await_result(&mut state, 3);
     assert_eq!(
         requests.borrow().len(),
         1,
@@ -476,8 +485,7 @@ fn an_smb_disconnect_that_hangs_forever_blocks_the_session_close_behind_it_but_s
     state
         .open_typed_path(Side::Left, "sftp://bob:pw@srv")
         .expect("ok");
-    wait_for_repaint(&repaints, 1);
-    state.poll_net(Instant::now());
+    await_result(&mut state, 1);
     assert_eq!(state.dialog, None, "the open must have succeeded");
 
     let (tx, rx) = mpsc::channel::<()>();
@@ -632,8 +640,7 @@ fn disconnect_all_called_twice_in_a_row_does_not_panic_and_never_double_closes_a
     state
         .open_typed_path(Side::Left, "sftp://bob:pw@srv")
         .expect("ok");
-    wait_for_repaint(&repaints, 1);
-    state.poll_net(Instant::now());
+    await_result(&mut state, 1);
     assert_eq!(state.dialog, None, "the open must have succeeded");
 
     // First call: the real close.

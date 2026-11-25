@@ -160,18 +160,33 @@ fn rig() -> Rig {
     }
 }
 
-/// Waits (with a 10s deadline, never a fixed sleep) until the worker threads
-/// have sent `count` results in total, then applies them with `poll_net`.
+/// Waits (with a 10s deadline, never a fixed sleep) until `rig.state` has
+/// actually popped and applied `count` background results in total
+/// (`AppState::results_applied`), calling `poll_net` on every spin so a
+/// result sitting in a channel is picked up as soon as it arrives.
+///
+/// F51.3 note (why this isn't a plain repaint-counter wait): a connecting
+/// job's `ConnectReporter::line` also calls repaint for every connect log
+/// line it sends (there can be several per connect, all before its own
+/// final result), so a plain repaint count can no longer tell "one more
+/// log line" apart from "the request's own final result" the way it could
+/// when every worker called repaint exactly once. `results_applied` only
+/// counts an actual `NetResult`/`ArchiveResult`/`RemoteResult` popped off
+/// its channel, so waiting on it has none of that ambiguity. This always
+/// drains unconditionally with `poll_net`, so it is never the right choice
+/// for a test that deliberately wants to see a result sitting in its
+/// channel, still unapplied, because a dialog is open (F23.9) - no test in
+/// this file currently needs that.
 fn await_result(rig: &mut Rig, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while rig.repaints.load(Ordering::SeqCst) < count {
+    while rig.state.results_applied() < count as u64 {
         assert!(
             Instant::now() < deadline,
             "the worker did not send result {count}"
         );
+        rig.state.poll_net(Instant::now());
         std::thread::sleep(Duration::from_millis(1));
     }
-    rig.state.poll_net(Instant::now());
 }
 
 fn names_of(state: &AppState, side: Side) -> Vec<String> {
@@ -1535,13 +1550,14 @@ fn connected(rig: &mut Rig, side: Side) {
     await_next(rig);
 }
 
-/// Waits for the *next* worker repaint, whatever `rig.repaints`'s current
-/// count already is, then applies it with `poll_net` (via `await_result`) -
-/// the same wait, made relative so a test doesn't have to track an absolute
-/// repaint count across `connected`/several background steps of its own.
+/// Waits for the *next* applied background result, whatever `rig.state.
+/// results_applied()` already is, then applies it (via `await_result`) -
+/// the same wait, made relative so a test doesn't have to track an
+/// absolute result count across `connected`/several background steps of
+/// its own.
 fn await_next(rig: &mut Rig) {
-    let target = rig.repaints.load(Ordering::SeqCst) + 1;
-    await_result(rig, target);
+    let target = rig.state.results_applied() + 1;
+    await_result(rig, target as usize);
 }
 
 /// Waits (10s deadline, default by the caller) until `rig.state.dialog` is

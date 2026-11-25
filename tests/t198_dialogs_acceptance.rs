@@ -26,7 +26,6 @@
 //! an external integration test such as this file cannot reach.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,7 +70,6 @@ fn bob_pw() -> Credentials {
 /// server, and host key `K1` already offered.
 struct Rig {
     state: AppState,
-    repaints: Arc<AtomicUsize>,
     connector: Arc<FakeConnector>,
     srv_fs: Arc<LocalDirFs>,
     _dirs: Vec<tempfile::TempDir>,
@@ -113,39 +111,40 @@ fn rig() -> Rig {
     let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
     let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
 
-    let repaints = Arc::new(AtomicUsize::new(0));
-    let counter = repaints.clone();
-    let mut state = AppState::new_with_repaint(
-        left,
-        right,
-        Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }),
-    );
+    let mut state = AppState::new_with_repaint(left, right, Arc::new(|| {}));
     state.remote_connector = connector.clone();
 
     Rig {
         state,
-        repaints,
         connector,
         srv_fs: local_fs,
         _dirs: vec![root, left_dir, right_dir],
     }
 }
 
-/// Waits (with a 10s deadline, never a fixed sleep) until the worker threads
-/// have sent `count` results in total, then applies them with `poll_net` -
-/// the same pattern `tests/remote.rs::await_result` already uses.
+/// Waits (with a 10s deadline, never a fixed sleep) until `rig.state` has
+/// actually popped and applied `count` background results in total
+/// (`AppState::results_applied`), calling `poll_net` on every spin so a
+/// result sitting in a channel is picked up as soon as it arrives.
+///
+/// F51.3 note (why this isn't a plain repaint-counter wait): a connecting
+/// job's `ConnectReporter::line` also calls repaint for every connect log
+/// line it sends (there can be several per connect, all before its own
+/// final result), so a plain repaint count can no longer tell "one more
+/// log line" apart from "the request's own final result" the way it could
+/// when every worker called repaint exactly once. `results_applied` only
+/// counts an actual applied background result, so waiting on it has none
+/// of that ambiguity.
 fn await_result(rig: &mut Rig, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while rig.repaints.load(Ordering::SeqCst) < count {
+    while rig.state.results_applied() < count as u64 {
         assert!(
             Instant::now() < deadline,
             "the worker did not send result {count}"
         );
+        rig.state.poll_net(Instant::now());
         std::thread::sleep(Duration::from_millis(1));
     }
-    rig.state.poll_net(Instant::now());
 }
 
 /// F41.4's own worked-example rule, taken to its second step: "The key the

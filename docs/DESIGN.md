@@ -25000,7 +25000,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     once" tie (now only the already-cancelled-at-start case is deterministic); this is accepted,
     since T269 drops lines and late results for cancelled ids regardless.
 
-- [ ] T269 (F51): The `AppState` side: state, log channel, Cancel, late results, key guard
+- [x] T269 (F51): The `AppState` side: state, log channel, Cancel, late results, key guard
   (F51.1, F51.3-F51.8, F51.10; Q315, Q316, Q319, Q320, Q322, Q323).
   - Files:
     - `src/app.rs`;
@@ -25069,6 +25069,33 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     16. Dropping the whole `AppState` while a cancellable held connect is running:
         `was_unblocked` becomes true within 500 ms.
   Deps: T267.
+  - **Done.** `PendingNav` gained `connect_cancel`/`log`/`view_shown`; `AppState` gained
+    `connect_log_tx`/`connect_log_rx`/`cancelled_ids`. `start_read`/`start_remote_read` build real
+    `ConnectReporter`s (a `RemoteDownload` shares one `Arc` between `unpack_cancel` and
+    `connect_cancel`); `begin_transfer_check` and the edit-watch reconnect job stay on
+    `ConnectReporter::silent()` (commented why). New `drain_connect_log` runs first and
+    unconditionally in `poll_net` (even under a modal dialog, per F51's exception to F23.9),
+    drains the log channel, caps at `MAX_LOG_LINES`, drops lines for stale/silent ids, and latches
+    `view_shown`. New `AppState::connecting_view`/`cancel_connect`/`dispose_cancelled_mount`
+    (F51.5's 3-condition SMB rule, checked against both panel's own pending slots, not just the
+    other side's); late results check `cancelled_ids` before `mounts.add`/`sessions.insert` and
+    dispose via `teardown::spawn_detached` otherwise. `net_repaint_after` gained the F51.10 term.
+    `dispatch`/`context_click` gained the `reads_listing()` guard; new `Command::CancelConnect`;
+    `disconnect_all` clears `cancelled_ids`. `Command::reads_listing` is an exhaustive match (no
+    `_` arm) per F51.8's inert list, with an explicit-value test. All 16 scenarios are covered in
+    the new `tests/connecting.rs` (17 tests after a same-side-retry case was added for F51.5's
+    third condition), plus wait-helper updates in `tests/app.rs`/`tests/remote.rs`/
+    `tests/remote_t206_acceptance.rs`/`tests/t198_dialogs_acceptance.rs` (workers now repaint once
+    per log line, not just once per final result). Reviewer required 2 fix rounds (4 tests that
+    passed without exercising their claimed behaviour, plus several test-only timing races) before
+    APPROVE; tester independently probed cancel-returns-promptly, the key-guard's scope, and both
+    SMB-disposal outcomes, each sanity-checked by deliberately breaking the guard and confirming
+    the probe fails. `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean. No `src/ui/**`
+    file touched (T270's scope).
+  - **Design note (not fixed here, no task filed):** review found `dispose_cancelled_mount` only
+    checked the *other* panel's pending for F51.5's third condition, missing the case where the
+    same panel immediately retries the same share after its own cancel; fixed during review as
+    part of this task rather than filed separately, since it was within T269's own diff.
 
 - [ ] T270 (F51): The Connecting view in the panel, the Cancel button, Esc, and KEY_HELP (F51.2,
   F51.4, F51.8, F51.11; Q322, Q324, Q325).

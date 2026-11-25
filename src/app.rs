@@ -32,7 +32,9 @@ use crate::archive::{
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::compare::Compare;
-use crate::connecting::ConnectReporter;
+use crate::connecting::{
+    ConnectLine, ConnectLogEvent, ConnectReporter, CONNECTING_VIEW_DELAY, MAX_LOG_LINES,
+};
 use crate::dnd::{drag_out_items, plan_drop, DragError, DragOut, DropPlan};
 use crate::findfiles::worker::FindJob;
 use crate::findfiles::{FindForm, FindMsg, FindStats, FindStatus, FindWindow};
@@ -44,8 +46,8 @@ use crate::mask::NameMask;
 use crate::net::worker::{self, NetFailure, NetJob, NetResult};
 use crate::net::{
     join_server, looks_like_unc, net_error_message, no_shares_message, parse_unc, parse_unc_target,
-    server_of_path, share_list_error_message, timeout_message, Credentials, Mounts, NetBackend,
-    NetError, NoNetBackend, ShareName, UncPath, UncTarget, NET_TIMEOUT,
+    server_of_path, share_list_error_message, timeout_message, Credentials, Mount, Mounts,
+    NetBackend, NetError, NoNetBackend, ShareName, UncPath, UncTarget, NET_TIMEOUT,
 };
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, PermanentDelete, Trasher};
@@ -82,6 +84,7 @@ use crate::settings::{
     WindowSettings,
 };
 use crate::shellmenu::{menu_items, ContextTarget, MenuOutcome, MenuRequest, ShellMenuError};
+use crate::teardown;
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
 use crate::ui::keys::FindAction;
 use crate::viewer::embed::{
@@ -1553,6 +1556,39 @@ pub struct AppState {
     /// out. Deliberately not part of `net_pending` (see `remote_check_tx`
     /// above).
     transfer_check: Option<TransferCheck>,
+    /// F51.3's connect log events, on their own channel, kept apart from
+    /// `net_tx`/`archive_tx`/`remote_tx` on purpose (5.28 "Log events
+    /// travel on their own channel"): a log line changes no panel and opens
+    /// nothing, so `poll_net` drains this one first and unconditionally,
+    /// even while a dialog is open - unlike every other channel above,
+    /// which `poll_net` only drains once `self.dialog.is_none()` (F23.9).
+    /// Every real `ConnectReporter` (`start_read`/`start_remote_read`) is
+    /// built with a clone of `connect_log_tx`; `ConnectReporter::silent()`
+    /// (`begin_transfer_check`, the edit-watch reconnect job) never sends on
+    /// it at all.
+    connect_log_tx: Sender<ConnectLogEvent>,
+    connect_log_rx: Receiver<ConnectLogEvent>,
+    /// F51.5/F51.4 (Q320): every request id `AppState::cancel_connect` has
+    /// explicitly cancelled, so a late result for it (on `net_rx`/
+    /// `remote_rx`) is recognized and disposed of (never applied to a
+    /// panel, never opens a dialog) instead of just silently dropped the
+    /// way an ordinary stale id already is - its own mount/session still
+    /// needs disposing of, which a plain "wrong id, ignore" drop would
+    /// miss. An id whose result never arrives at all stays in here forever
+    /// (a few bytes each, 5.28's own accepted trade-off); `disconnect_all`
+    /// clears the whole set at exit.
+    cancelled_ids: HashSet<u64>,
+    /// How many `net_rx`/`archive_rx`/`remote_rx`/`remote_check_rx`
+    /// messages `poll_net`/`poll_transfer_check` have taken off their
+    /// channel in total (whether stale, cancelled or current), exposed
+    /// read-only via `AppState::results_applied`. This exists purely so
+    /// integration tests (`tests/app.rs`, `tests/remote.rs`, ...) have an
+    /// unambiguous "a real background result just landed" signal to wait
+    /// on - unlike the app's own `repaint` callback, which (since T269)
+    /// also fires once per F51.3 connect-log line, so a plain repaint
+    /// count can no longer tell "one more line" apart from "the request's
+    /// own final result". Never read by any production code path.
+    results_applied: u64,
     /// F41, Q218/Q219: connects to SFTP/SCP/FTPS servers for the background
     /// reads (5.21 "Test seam"). `new`/`new_with_repaint` install a
     /// `NoRemoteConnector` that refuses every server, so a test can never
@@ -1798,6 +1834,18 @@ impl PendingKind {
     }
 }
 
+/// F51.5's third disposal condition ("the other panel has no pending
+/// `Open`/`List` on that share"): the share a `PendingKind::List`/`Open`
+/// is reading or connecting to, or `None` for every other kind (nothing
+/// else ever contends for an SMB mount the same way).
+fn pending_share(kind: &PendingKind) -> Option<&ShareName> {
+    match kind {
+        PendingKind::List(share) => Some(share),
+        PendingKind::Open(unc) => Some(&unc.share),
+        _ => None,
+    }
+}
+
 /// Which of F40.8's two triggers a [`PendingKind::Unpack`]'s result goes on
 /// to do with the temporary file, once extraction succeeds (5.20 "Unpack"):
 /// F3's `View` (the built-in viewer, or F22's launcher) or Enter/F38's
@@ -1873,6 +1921,30 @@ struct PendingNav {
     /// panel) sets the worker's own cancel flag - see [`UnpackCancelGuard`]'s
     /// own doc comment. `None` for every other kind.
     unpack_cancel: Option<UnpackCancelGuard>,
+    /// F51 (Q315, 5.28 "No new panel-state enum"): the cancel flag for this
+    /// request's own `ConnectReporter`, set the moment this `PendingNav` is
+    /// dropped for any reason - Cancel (`AppState::cancel_connect`), a
+    /// replacing navigation, the F23.9 timeout, `disconnect_all`, or the
+    /// whole `AppState` dropping. `start_read`/`start_remote_read` set this
+    /// for every request they start (reusing `unpack_cancel`'s own `Arc`
+    /// for a `RemoteDownload`, whose reconnect step shares one flag with
+    /// its download loop - "the programmer's choice", 5.28). `None` only
+    /// for a kind that never reaches either of those two (`Archive`/
+    /// `Unpack`, started through `start_archive_read` instead, which opens
+    /// no network connection of its own).
+    connect_cancel: Option<UnpackCancelGuard>,
+    /// F51.3's connect log for this request, drained from `connect_log_rx`
+    /// by `poll_net`'s own drain step. Always empty for a silent request
+    /// (F51's drain rule drops every line for one) and for a kind that
+    /// never opens a connection (an already-open share/session, a reused
+    /// one, `Archive`/`Unpack`). Capped at `MAX_LOG_LINES`, oldest first.
+    log: Vec<ConnectLine>,
+    /// F51.1/F51.10: latched `true` once `poll_net(now)` has seen `now >=
+    /// started + CONNECTING_VIEW_DELAY` for a non-silent request whose
+    /// `log` is non-empty - never computed live from `now` again afterwards
+    /// (`AppState::connecting_view` just reads this), so it can never flip
+    /// back to `false` on its own.
+    view_shown: bool,
 }
 
 impl PendingNav {
@@ -1898,6 +1970,9 @@ impl PendingNav {
             status,
             creds: None,
             unpack_cancel: None,
+            connect_cancel: None,
+            log: Vec::new(),
+            view_shown: false,
         }
     }
 
@@ -2323,6 +2398,17 @@ const DEFAULT_PAGE_ROWS: usize = 20;
 /// either side.
 const COMPARE_CURSOR_ERROR: &str = "To compare, put the cursor on a file in both panels.";
 
+/// F51's read-only view of `side`'s pending connect (5.28, Q315):
+/// `AppState::connecting_view` is the only way to get one. `title` is the
+/// same text `AppState::pending_status` already shows on the status line
+/// (`PendingNav::status`); `lines` is the request's own connect log so far,
+/// oldest first. `ui/panel_view.rs` (T270) is the one place that renders
+/// this.
+pub struct ConnectingView<'a> {
+    pub title: &'a str,
+    pub lines: &'a [ConnectLine],
+}
+
 impl AppState {
     /// Builds the initial app state from two already-opened panels (F1.1):
     /// left active, no dialog open, no jobs. `jobs` is built with a no-op
@@ -2357,6 +2443,7 @@ impl AppState {
         let (archive_tx, archive_rx) = mpsc::channel();
         let (remote_tx, remote_rx) = mpsc::channel();
         let (remote_check_tx, remote_check_rx) = mpsc::channel();
+        let (connect_log_tx, connect_log_rx) = mpsc::channel();
         let (edit_tx, edit_rx) = mpsc::channel();
         let (embed_tx, embed_rx) = mpsc::channel();
         let job_repaint = repaint.clone();
@@ -2427,6 +2514,10 @@ impl AppState {
             remote_check_tx,
             remote_check_rx,
             transfer_check: None,
+            connect_log_tx,
+            connect_log_rx,
+            cancelled_ids: HashSet::new(),
+            results_applied: 0,
             remote_connector: Arc::new(NoRemoteConnector),
             known_hosts: KnownHosts::default(),
             secrets: Arc::new(NoSecretStore),
@@ -2561,6 +2652,18 @@ impl AppState {
     /// the dialog gets input).
     pub fn dispatch(&mut self, cmd: Command) {
         if self.dialog.is_some() {
+            return;
+        }
+
+        // F51.8 (Q322, 5.28 "The `Command` guard"): while the active panel
+        // shows the Connecting view, a command that only reads/changes its
+        // listing, cursor or marks does nothing at all - not even the
+        // shift-sweep/quick-search/popup bookkeeping below, since the
+        // listing underneath is not what the user currently sees.
+        // `Command::CancelConnect` itself is explicitly not in that set
+        // (`Command::reads_listing`), so it is never blocked by its own
+        // guard.
+        if cmd.reads_listing() && self.connecting_view(self.active).is_some() {
             return;
         }
 
@@ -3332,6 +3435,14 @@ impl AppState {
             // popup, same as every other command. Not in
             // `is_blocked_in_share_list` (F44.1 applies everywhere).
             Command::ShowKeyHelp => self.open_key_help(),
+            // F51.4: the Connecting view's own Cancel action (the `Cancel`
+            // button, or Esc while the view is shown, F51.8) - a no-op
+            // when the active panel has none showing (`cancel_connect`'s
+            // own return value is not needed here; `ui/mod.rs`'s Esc path,
+            // T270, reads it directly instead of going through `dispatch`).
+            Command::CancelConnect => {
+                self.cancel_connect(self.active);
+            }
         }
     }
 
@@ -4286,6 +4397,14 @@ impl AppState {
         {
             return;
         }
+        // F51.8 (5.28 "The `Command` guard"): the right-click shell menu is
+        // one of F51.8's inert commands - `side`'s own click always
+        // activates that panel first (`click_row`/`activate_panel` below),
+        // so checking `side`'s view here is the same thing as checking the
+        // panel the click is about to make active.
+        if self.connecting_view(side).is_some() {
+            return;
+        }
         match target {
             ContextTarget::Row(row) => self.click_row(side, row),
             ContextTarget::Background => self.activate_panel(side),
@@ -4781,6 +4900,12 @@ impl AppState {
         self.net_next_id += 1;
         pending.id = id;
         pending.started = Instant::now();
+        // F51 ("One cancel flag per request"): a fresh flag for every
+        // request - `List`/`Open`/`Shares` never also has an
+        // `unpack_cancel` to share one with (only `Archive`/`Unpack`/
+        // `RemoteDownload` do, and none of those reach `start_read`).
+        let cancel = Arc::new(AtomicBool::new(false));
+        pending.connect_cancel = Some(UnpackCancelGuard(cancel.clone()));
         self.net_pending[net_slot(side)] = Some(pending);
         worker::spawn(
             id,
@@ -4789,9 +4914,13 @@ impl AppState {
             self.net_backend.clone(),
             self.net_tx.clone(),
             self.repaint.clone(),
-            // T269 wires up a real, per-request reporter; every request is
-            // silent for now, so F51 changes no real behaviour yet.
-            ConnectReporter::silent(),
+            ConnectReporter::new(
+                id,
+                side,
+                cancel,
+                self.connect_log_tx.clone(),
+                self.repaint.clone(),
+            ),
         );
     }
 
@@ -4822,14 +4951,32 @@ impl AppState {
         self.net_next_id += 1;
         pending.id = id;
         pending.started = Instant::now();
+        // F51 ("One cancel flag per request"): a `RemoteDownload` already
+        // has its own `unpack_cancel` flag for the download loop
+        // (`start_remote_download`, set on `pending` before this call) -
+        // its reconnect step shares that same `Arc` rather than getting a
+        // second, independent one (5.28: "the two may share one `Arc`").
+        // Every other kind reaching here (`RemoteOpen`/`RemoteList`/
+        // `RemoteMkdir`) has no `unpack_cancel` of its own, so this gets a
+        // fresh flag instead.
+        let cancel = pending
+            .unpack_cancel
+            .as_ref()
+            .map(|guard| guard.0.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        pending.connect_cancel = Some(UnpackCancelGuard(cancel.clone()));
         self.net_pending[net_slot(side)] = Some(pending);
         let ctx = WorkerContext {
             sessions: self.sessions.clone(),
             connector: self.remote_connector.clone(),
             trust: self.known_hosts.clone(),
-            // T269 wires up a real, per-request reporter; every request is
-            // silent for now, so F51 changes no real behaviour yet.
-            reporter: ConnectReporter::silent(),
+            reporter: ConnectReporter::new(
+                id,
+                side,
+                cancel,
+                self.connect_log_tx.clone(),
+                self.repaint.clone(),
+            ),
         };
         remote_worker::spawn(
             id,
@@ -5092,8 +5239,10 @@ impl AppState {
             sessions: self.sessions.clone(),
             connector: self.remote_connector.clone(),
             trust: self.known_hosts.clone(),
-            // T269 wires up a real, per-request reporter; every request is
-            // silent for now, so F51 changes no real behaviour yet.
+            // F51.1: deliberately silent, not a stub - a `CheckTarget`
+            // never lives in `net_pending` at all (see `TransferCheck`'s
+            // own doc comment), so it has no `AppState::connecting_view` to
+            // ever show, and must never show the Connecting view.
             reporter: ConnectReporter::silent(),
         };
         remote_worker::spawn(
@@ -5287,8 +5436,22 @@ impl AppState {
     /// draining already follow: a result whose id is not the panel's
     /// current pending one is dropped, and a session the result carries is
     /// always stored first, even for a stale result (F41.16).
+    ///
+    /// F51.5 (Q320): a result for an id `cancel_connect` already cancelled
+    /// is the one exception to "always stored first" above - its session
+    /// (if any) is never put into `Sessions` at all, and is instead closed
+    /// on a detached thread (`teardown::spawn_detached`, never joined),
+    /// before this even reaches the ordinary `is_current`/stale-id check
+    /// below (which would have dropped it anyway, just without ever
+    /// closing it).
     fn apply_remote_result(&mut self, result: RemoteResult) {
         let side = result.side;
+        if self.cancelled_ids.remove(&result.id) {
+            if let Some((_, fs)) = result.session {
+                teardown::spawn_detached("commander-late-close", move || fs.close());
+            }
+            return;
+        }
         if let Some((server, fs)) = result.session {
             self.sessions.insert(server, fs);
         }
@@ -5526,9 +5689,10 @@ impl AppState {
                         sessions: self.sessions.clone(),
                         connector: self.remote_connector.clone(),
                         trust: self.known_hosts.clone(),
-                        // T269 wires up a real, per-request reporter; every
-                        // request is silent for now, so F51 changes no real
-                        // behaviour yet.
+                        // F51.1: deliberately silent, not a stub - this
+                        // reconnect runs on a `JobQueue` worker thread, not
+                        // a `net_pending` panel request, so there is no
+                        // panel for it to ever show the Connecting view on.
                         reporter: ConnectReporter::silent(),
                     },
                     loc.server.clone(),
@@ -5563,6 +5727,7 @@ impl AppState {
     /// else for it to go while that same dialog is what's still open.
     fn poll_transfer_check(&mut self, now: Instant) {
         while let Ok(result) = self.remote_check_rx.try_recv() {
+            self.results_applied += 1;
             if let Some((server, fs)) = result.session {
                 self.sessions.insert(server, fs);
             }
@@ -6164,6 +6329,55 @@ impl AppState {
         Ok(())
     }
 
+    /// F51.1/F51.3/F51.10 (5.28 "Log events travel on their own channel"):
+    /// drains `connect_log_rx` and appends each line to the matching
+    /// pending's own `log`, then latches `view_shown` for every pending
+    /// that has earned it. Called by `poll_net`, first and unconditionally
+    /// (before even its own dialog check) - a log line never has anything
+    /// to do with a dialog.
+    ///
+    /// A line is appended only when its id matches `net_pending[slot].id`
+    /// and that pending is not silent (`PendingNav::silent`); anything else
+    /// (a stale id - the request was replaced, cancelled or already timed
+    /// out - or a silent refresh's own lines) is dropped outright, never
+    /// even counted against `MAX_LOG_LINES`. A kept line still beyond that
+    /// cap drops the oldest one first (F51.3's "at most 100 lines").
+    ///
+    /// Then, for each side, `view_shown` becomes `true` once both: the
+    /// pending is non-silent with a non-empty `log` (F51.1's "whose worker
+    /// has reported at least one connect-log line for its own id"), and
+    /// `now >= started + CONNECTING_VIEW_DELAY`. It never flips back once
+    /// set (`PendingNav::view_shown`'s own doc comment) - this only ever
+    /// sets it, never clears it.
+    fn drain_connect_log(&mut self, now: Instant) {
+        while let Ok(event) = self.connect_log_rx.try_recv() {
+            let slot = net_slot(event.side);
+            let Some(pending) = &mut self.net_pending[slot] else {
+                continue;
+            };
+            if pending.id != event.id || pending.silent() {
+                continue;
+            }
+            if pending.log.len() >= MAX_LOG_LINES {
+                pending.log.remove(0);
+            }
+            pending.log.push(event.line);
+        }
+        for side in [Side::Left, Side::Right] {
+            let slot = net_slot(side);
+            let Some(pending) = &mut self.net_pending[slot] else {
+                continue;
+            };
+            if !pending.view_shown
+                && !pending.silent()
+                && !pending.log.is_empty()
+                && now >= pending.started + CONNECTING_VIEW_DELAY
+            {
+                pending.view_shown = true;
+            }
+        }
+    }
+
     /// Applies the background reads that finished since the last call (F23.9).
     /// Called by `ui/mod.rs` every frame, after `on_job_events`, with the
     /// current time (a test passes a later one to reach the timeout).
@@ -6185,7 +6399,14 @@ impl AppState {
     /// alongside `poll_transfer_check`: an edit watch's settled-save upload
     /// has nothing to do with panel navigation or any open dialog, so it
     /// must never wait for one to close.
+    ///
+    /// F51's own connect log (5.28 "Log events travel on their own
+    /// channel") is drained first of all, and just as unconditionally as
+    /// `poll_transfer_check`/`poll_edit_watches`: a log line changes no
+    /// panel and opens nothing, so F23.9's "wait for the dialog" rule does
+    /// not apply to it either.
     pub fn poll_net(&mut self, now: Instant) {
+        self.drain_connect_log(now);
         self.poll_transfer_check(now);
         self.poll_edit_watches();
 
@@ -6196,6 +6417,19 @@ impl AppState {
             let Ok(result) = self.net_rx.try_recv() else {
                 break;
             };
+            self.results_applied += 1;
+            // F51.5 (Q320): a result for an id `cancel_connect` already
+            // cancelled is disposed of by its own rule, before today's
+            // `mounts.add` even runs - it is always stale by now (its
+            // `PendingNav` is already gone), so the `is_current` check
+            // below would only ever drop it anyway, but a plain drop would
+            // never apply the mount's own disposal rule at all.
+            if self.cancelled_ids.remove(&result.id) {
+                if let Some(mount) = result.mount {
+                    self.dispose_cancelled_mount(mount);
+                }
+                continue;
+            }
             // Captured before `result.mount` is moved into `mounts.add`
             // below (review fix-up, finding 1): whether *this* result's
             // `Open`/`Shares` actually connected, independently of whether
@@ -6404,6 +6638,7 @@ impl AppState {
             let Ok(result) = self.archive_rx.try_recv() else {
                 break;
             };
+            self.results_applied += 1;
             self.apply_archive_result(result);
         }
 
@@ -6411,6 +6646,7 @@ impl AppState {
             let Ok(result) = self.remote_rx.try_recv() else {
                 break;
             };
+            self.results_applied += 1;
             self.apply_remote_result(result);
         }
 
@@ -6605,6 +6841,19 @@ impl AppState {
     /// of `self.dialog` - it keeps progressing, and can still time out,
     /// while that very dialog is open (`poll_transfer_check`'s own doc
     /// comment), so `ui/mod.rs` still needs a repaint scheduled for it.
+    ///
+    /// F51.10 (5.28 "Repaint"): also folds in, the same way, the moment
+    /// each still-unshown Connecting view is due (`started +
+    /// CONNECTING_VIEW_DELAY`) - only for a non-silent pending that has
+    /// already earned a line (`!log.is_empty()`) but has not yet latched
+    /// `view_shown`, so the view actually appears on schedule with no
+    /// input event, instead of only on the next one that happens to come
+    /// in. Unlike the timeout term just above, this one is *not* folded in
+    /// while a dialog is open: `drain_connect_log` itself still runs first
+    /// and unconditionally in `poll_net` even then, so `view_shown` can
+    /// still latch under a dialog - but per 5.28's "Repaint" rule, a
+    /// repaint is only ever requested for it "when no dialog is open", the
+    /// same reasoning `pending_repaint` below already gets.
     pub fn net_repaint_after(&self, now: Instant) -> Option<Duration> {
         let check_repaint = self
             .transfer_check
@@ -6631,7 +6880,17 @@ impl AppState {
             })
             .map(|pending| (pending.started + self.net_timeout).saturating_duration_since(now))
             .min();
-        [check_repaint, pending_repaint].into_iter().flatten().min()
+        let connecting_repaint = self
+            .net_pending
+            .iter()
+            .flatten()
+            .filter(|pending| !pending.view_shown && !pending.silent() && !pending.log.is_empty())
+            .map(|pending| (pending.started + CONNECTING_VIEW_DELAY).saturating_duration_since(now))
+            .min();
+        [check_repaint, pending_repaint, connecting_repaint]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// The F23.3 status text of `side`'s pending read, or `None` when it has
@@ -6641,6 +6900,101 @@ impl AppState {
             .as_ref()
             .filter(|pending| !pending.silent())
             .map(|pending| pending.status.as_str())
+    }
+
+    /// F51.1 (Q315, Q316): `side`'s Connecting view, once `poll_net` has
+    /// latched `view_shown` for its pending request - `None` while nothing
+    /// is pending, for a silent request, or before `CONNECTING_VIEW_DELAY`
+    /// has passed since a non-silent request got its first log line
+    /// (`PendingNav::view_shown`/`log`). Read-only and takes no `now`
+    /// (F51.10): the decision of *when* to show the view is `poll_net`'s
+    /// alone, so every caller (`ui/panel_view.rs`, `AppState::dispatch`/
+    /// `context_click`'s own guard, every test) sees the exact same answer
+    /// between polls, however many times it asks.
+    pub fn connecting_view(&self, side: Side) -> Option<ConnectingView<'_>> {
+        let pending = self.net_pending[net_slot(side)].as_ref()?;
+        if !pending.view_shown {
+            return None;
+        }
+        Some(ConnectingView {
+            title: &pending.status,
+            lines: &pending.log,
+        })
+    }
+
+    /// F51.4 (Q319): cancels `side`'s pending connect, returning whether
+    /// there was one showing the view to cancel at all - a no-op (`false`)
+    /// otherwise, exactly as F51.4 asks. Drops the `PendingNav` outright
+    /// (never touching either panel: the listing underneath was never
+    /// changed in the first place, Q315), which sets `connect_cancel`'s
+    /// flag via `UnpackCancelGuard::drop` - the worker notices at its next
+    /// check and the real connector's own `select!` wakes within about
+    /// 50 ms (5.28) - and records the id in `cancelled_ids` so a late
+    /// result is disposed of instead of silently ignored (F51.5). The UI
+    /// thread never waits for any of that.
+    pub fn cancel_connect(&mut self, side: Side) -> bool {
+        if self.connecting_view(side).is_none() {
+            return false;
+        }
+        let slot = net_slot(side);
+        let Some(pending) = self.net_pending[slot].take() else {
+            return false;
+        };
+        self.cancelled_ids.insert(pending.id);
+        true
+    }
+
+    /// How many `net_rx`/`archive_rx`/`remote_rx`/`remote_check_rx`
+    /// messages `poll_net`/`poll_transfer_check` have popped and applied in
+    /// total so far (see `results_applied`'s own field doc comment) -
+    /// test-only, for an integration test to wait on an unambiguous "a
+    /// real background result just landed" signal, unlike the app's own
+    /// repaint callback (which also fires per F51.3 connect-log line).
+    pub fn results_applied(&self) -> u64 {
+        self.results_applied
+    }
+
+    /// Whether a session for `server` is currently open (`Sessions::
+    /// is_open`) - test-only, for an integration test to directly check
+    /// F51.5's "never put into `Sessions`" rule for a late result after
+    /// Cancel, the same way `results_applied` exists purely to give tests
+    /// an unambiguous signal.
+    pub fn session_is_open(&self, server: &ServerKey) -> bool {
+        self.sessions.is_open(server)
+    }
+
+    /// F51.5's SMB disposal rule for a result whose id `poll_net`'s
+    /// `net_rx` loop already found in `cancelled_ids`: `mount` is
+    /// disconnected on a detached thread (`teardown::spawn_detached`, never
+    /// joined - the UI thread never waits for it) when all three hold -
+    /// the app made it (`owned`), no mount for that share is recorded yet
+    /// (`self.mounts.by_share`), and *neither* panel has a pending
+    /// `Open`/`List` on that same share (`pending_share`) - condition 3
+    /// covers the cancelled side retrying the very same share just as much
+    /// as the other panel already using it, since by the time this runs
+    /// the cancelled pending itself is already gone from `net_pending`
+    /// (`cancel_connect` took it before the result could ever be disposed
+    /// of here), so any pending still found in either slot is necessarily a
+    /// newer, still-live one. Otherwise the mount is recorded exactly as
+    /// today (`self.mounts.add`), to be closed at exit like any other mount
+    /// (F23.10) - Windows keys a share connection by its remote name, so
+    /// tearing one down a panel might still be using would break it.
+    fn dispose_cancelled_mount(&mut self, mount: Mount) {
+        let pending_same_share = self
+            .net_pending
+            .iter()
+            .flatten()
+            .filter_map(|pending| pending_share(&pending.kind))
+            .any(|share| *share == mount.share);
+        let already_recorded = self.mounts.by_share(&mount.share).is_some();
+        if mount.owned && !already_recorded && !pending_same_share {
+            let backend = self.net_backend.clone();
+            teardown::spawn_detached("commander-late-disconnect", move || {
+                backend.disconnect(&mount);
+            });
+        } else {
+            self.mounts.add(mount);
+        }
     }
 
     /// A path as the user sees it (F23.6). See [`Mounts::display_path`].
@@ -6752,6 +7106,10 @@ impl AppState {
         self.session_credentials.clear();
         self.edit_watches.clear();
         self.remote_credentials.clear();
+        // F51.5/5.28: "`cancelled_ids` only grows by explicit Cancels...
+        // `disconnect_all` clears it" - the app is exiting, so there is no
+        // later result left to still dispose of.
+        self.cancelled_ids.clear();
 
         let owned = self.mounts.take_owned();
         let sessions = self.sessions.close_all();

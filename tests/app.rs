@@ -11308,6 +11308,13 @@ impl NetBackend for FakeNet {
 /// `local` (holding `b.txt`), a count of every repaint request, every
 /// `connect` the fake has seen so far (T68), every `list_shares` call
 /// (T80), and every `disconnect` (T72).
+///
+/// `repaints` is only for a test that genuinely needs "has *anything* at
+/// all happened yet" (the gated-release tests below, via `wait_for_results`,
+/// which see its own doc comment for why it's a *relative* wait, not an
+/// absolute repaint count, since F51.3). `await_result` instead waits on
+/// `state.results_applied()`, which only counts an actual applied
+/// background result, never a connect-log line.
 struct Net {
     share: tempfile::TempDir,
     locked: tempfile::TempDir,
@@ -11398,24 +11405,64 @@ fn mount_share_directly(net: &mut Net, share: ShareName) -> tempfile::TempDir {
     dir
 }
 
-/// Waits (with a deadline, never a fixed sleep) until the worker threads have
-/// sent `count` results in total. Each result is sent before its repaint runs,
-/// so once the count is reached the result is in the channel.
-fn wait_for_results(net: &Net, count: usize) {
+/// Waits (with a deadline, never a fixed sleep) until `net.state` has
+/// actually popped and applied `count` background results in total
+/// (`AppState::results_applied`), calling `poll_net` on every spin so a
+/// result sitting in a channel is picked up as soon as it arrives.
+///
+/// F51.3 note (why this isn't a plain repaint-counter wait any more): a
+/// connecting job's `ConnectReporter::line` also calls repaint for every
+/// connect log line it sends (there can be several per connect, all before
+/// its own final result), so `net.repaints` alone can no longer tell "one
+/// more log line" apart from "the request's own final result" the way it
+/// could when every worker called repaint exactly once. `results_applied`
+/// only counts an actual `NetResult`/`ArchiveResult`/`RemoteResult` popped
+/// off its channel, so waiting on it (while repeatedly draining via
+/// `poll_net`) has none of that ambiguity.
+///
+/// This always drains with `poll_net`, unconditionally - unlike
+/// [`wait_for_results`] below, it is never meant to observe "a result is
+/// waiting, but a dialog is open so it is not applied yet" (F23.9); every
+/// caller here wants the result applied as soon as it is available.
+fn await_result(net: &mut Net, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while net.repaints.load(Ordering::SeqCst) < count {
+    while net.state.results_applied() < count as u64 {
         assert!(
             Instant::now() < deadline,
             "the worker did not send result {count}"
         );
+        net.state.poll_net(Instant::now());
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// Waits for `count` results in total, then applies them with `poll_net`.
-fn await_result(net: &mut Net, count: usize) {
-    wait_for_results(net, count);
-    net.state.poll_net(Instant::now());
+/// Waits (with a deadline, never a fixed sleep) until `net.repaints`
+/// reaches at least `target` - *without* calling `poll_net` at all, unlike
+/// [`await_result`] above. For the handful of tests that deliberately want
+/// to observe a result sitting in its channel, still unapplied, because a
+/// dialog is open (F23.9) - `await_result`'s own unconditional `poll_net`
+/// would apply it the moment it arrived, defeating the point.
+///
+/// `target` must be computed *relative* to `net.repaints`'s own value right
+/// before the wait (`net.repaints.load(Ordering::SeqCst) + 1`, the
+/// `tests/remote.rs::await_next` pattern), not a bare literal: F51.3's
+/// connect-log lines mean a connecting job's own worker can already have
+/// called repaint one or more times earlier in the test (e.g. once per log
+/// line, before it ever blocks on a test gate), so an absolute target
+/// chosen without accounting for that can already be satisfied before the
+/// event this call actually wants to wait for. Every caller here waits for
+/// exactly one more repaint - the worker's own final send, once a held gate
+/// is released - never for a mid-connect log line (none of the jobs these
+/// callers use ever logs one after the point they gate on).
+fn wait_for_results(net: &Net, target: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.repaints.load(Ordering::SeqCst) < target {
+        assert!(
+            Instant::now() < deadline,
+            "the worker did not send result {target}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The entry names of one panel, in listing order.
@@ -12487,10 +12534,15 @@ fn a_blocked_share_list_keeps_the_panel_usable_then_times_out() {
     );
     assert_eq!(net.state.left.path, local);
 
-    // The late result, once released, changes nothing.
+    // The late result, once released, changes nothing. F51.3: `cd \\srv`'s
+    // own `Shares` job already logged its "Listing the shares of..." line
+    // (and so already called repaint) before it ever blocked on the gate,
+    // so the target has to be relative to `net.repaints`'s value right
+    // now, not a bare `1` - see `wait_for_results`'s own doc comment.
+    let target = net.repaints.load(Ordering::SeqCst) + 1;
     drop(gate_tx);
     net.state.cancel_dialog();
-    wait_for_results(&net, 1);
+    wait_for_results(&net, target);
     net.state.poll_net(Instant::now());
     assert_eq!(net.state.left.path, local);
     assert_eq!(net.state.dialog, None);
@@ -14065,9 +14117,14 @@ fn a_blocked_go_up_keeps_the_panel_usable_then_times_out_and_ignores_the_late_re
     );
     assert_eq!(net.state.left.path, root);
 
+    // F51.3: `GoUp`'s own `Shares` job already logged its own line before
+    // blocking on the gate, same reasoning as `a_blocked_share_list_keeps_
+    // the_panel_usable_then_times_out` above - the target has to be
+    // relative to `net.repaints`'s value right now.
+    let target = net.repaints.load(Ordering::SeqCst) + 1;
     drop(gate_tx);
     net.state.cancel_dialog();
-    wait_for_results(&net, 2);
+    wait_for_results(&net, target);
     net.state.poll_net(Instant::now());
     assert_eq!(net.state.left.path, root, "the late result is ignored");
     assert_eq!(net.state.dialog, None);
@@ -15364,16 +15421,19 @@ fn credentials_dialog_defers_enter_in_the_same_batch_as_the_final_password_chara
     // attempt, the bob/bad retry, and now this one) and apply it - checked
     // on the fake backend's own recorded call, not just "the dialog stayed
     // closed", so a truncated "p" that happened to also get refused
-    // wouldn't be mistaken for success.
+    // wouldn't be mistaken for success. `net.state` has already been moved
+    // into `app` above, so this reaches `app.state.results_applied()`/
+    // `poll_net` directly rather than through `wait_for_results(&mut net,
+    // ..)`, which would need `net` itself, not just `app`.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while net.repaints.load(Ordering::SeqCst) < 3 {
+    while app.state.results_applied() < 3 {
         assert!(
             Instant::now() < deadline,
             "the worker did not send the retry's result"
         );
+        app.state.poll_net(Instant::now());
         std::thread::sleep(Duration::from_millis(1));
     }
-    app.state.poll_net(Instant::now());
     assert!(
         app.state.dialog.is_none(),
         "the retried connect with the full, correctly-spelled password \
@@ -18049,7 +18109,10 @@ fn drop_during_a_pending_share_open_still_targets_the_still_shown_share_list() {
     }
 
     // Let the pending open land so it cannot leak a late worker result
-    // into a later test.
+    // into a later test - `poll_net` only drains `net_rx` while no dialog
+    // is open (F23.9), so the still-open Error dialog above is closed
+    // first.
+    net.state.cancel_dialog();
     await_result(&mut net, 2);
 }
 
