@@ -181,6 +181,32 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     }
 }
 
+/// F51.8/T270 (5.28, Q322): whether a bare Esc, while the panels have the
+/// keyboard (no dialog, drive menu, bookmark popup, path edit or history
+/// popup has it - the only case `ui/mod.rs`'s `handle_panel_keyboard`/
+/// `handle_command_line_keyboard` ever run) and the active side's Connecting
+/// view is shown (`connecting_shown`, `AppState::connecting_view(state.
+/// active).is_some()`), cancels the connect right away (`Command::
+/// CancelConnect`) rather than being left for `map_key`/`map_command_line_
+/// enter_esc_key` (both of which stay exactly as they are: this is not
+/// folded into either, since neither has access to `AppState` to know
+/// `connecting_shown` or the command line's own text on its own).
+/// `command_line_empty` is `state.command_line.is_empty()`: the F12.5
+/// "Esc clears the command line text first" rule keeps priority over
+/// cancelling while there is text to clear - the caller clears it itself
+/// (exactly as it already does today) and does not call this again until a
+/// second, later Esc arrives with the command line now empty. Every other
+/// key, or a held modifier, returns `None`.
+pub fn map_connecting_escape(
+    key: Key,
+    mods: Modifiers,
+    connecting_shown: bool,
+    command_line_empty: bool,
+) -> Option<Command> {
+    (connecting_shown && command_line_empty && key == Key::Escape && mods.is_none())
+        .then_some(Command::CancelConnect)
+}
+
 /// F49.1, Q286: whether `key`/`physical_key` is genuinely the numeric
 /// keypad's `+` or `-`, not the main row's. Egui reports both the keypad's
 /// and the main row's `+`/`-` as the same logical [`Key::Plus`]/
@@ -976,6 +1002,41 @@ mod tests {
         assert_eq!(
             map_key(Key::F1, Modifiers::NONE),
             Some(Command::ShowKeyHelp)
+        );
+    }
+
+    /// F51.8/T270 (Q322): `map_connecting_escape`'s own full truth table -
+    /// only a bare Esc, with the view shown and the command line already
+    /// empty, maps to `Some(Command::CancelConnect)`; every other input
+    /// (no view, text still in the command line, a held modifier, or any
+    /// other key) maps to `None`, leaving `map_key` to decide as today
+    /// (which, per `unmapped_keys_return_none` above, still maps a bare Esc
+    /// to `None` on its own).
+    #[test]
+    fn map_connecting_escape_only_fires_for_a_bare_esc_with_the_view_shown_and_no_text() {
+        assert_eq!(
+            map_connecting_escape(Key::Escape, Modifiers::NONE, true, true),
+            Some(Command::CancelConnect)
+        );
+        assert_eq!(
+            map_connecting_escape(Key::Escape, Modifiers::NONE, false, true),
+            None,
+            "no view shown"
+        );
+        assert_eq!(
+            map_connecting_escape(Key::Escape, Modifiers::NONE, true, false),
+            None,
+            "command line still has text - F12.5 clears it first"
+        );
+        assert_eq!(
+            map_connecting_escape(Key::Escape, Modifiers::SHIFT, true, true),
+            None,
+            "a held modifier"
+        );
+        assert_eq!(
+            map_connecting_escape(Key::A, Modifiers::NONE, true, true),
+            None,
+            "not Escape"
         );
     }
 

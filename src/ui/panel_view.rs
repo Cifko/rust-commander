@@ -18,10 +18,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
+use egui::{Align, Color32, FontId, Label, Layout, RichText, TextStyle, Ui};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
-use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
+use crate::app::{BookmarkMenu, ConnectingView, DriveMenu, QuickSearch, SearchStatus, Side};
+use crate::connecting::format_line;
 use crate::format::{elide_path_front, format_date, format_size, format_status, ELLIPSIS};
 use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
@@ -195,6 +196,13 @@ pub struct PanelOutput {
     /// last row ([`ContextClick`]'s own doc comment). `ui/mod.rs` turns a
     /// `Some` into `AppState::context_click(side, c.target, c.shift, ..)`.
     pub context_click: Option<ContextClick>,
+    /// F51.4/T270 (5.28, Q322): the user clicked this panel's `Cancel`
+    /// button this frame, while [`PanelChrome::connecting`] was `Some` -
+    /// reported the same way as `click` rather than applied directly (see
+    /// the module doc comment); `ui/mod.rs` turns a `true` into
+    /// `AppState::cancel_connect(side)`. Always `false` while `connecting`
+    /// is `None` (there is no button to click).
+    pub cancel_connect: bool,
 }
 
 /// [`show`]'s per-frame rendering context beyond the panel's own state,
@@ -275,6 +283,14 @@ pub struct PanelChrome<'a> {
     /// when this is `true`, and nothing extra at all otherwise. Existing
     /// tests pass `false`.
     pub drop_target: bool,
+    /// F51.1/F51.2/T270 (5.28, Q315/Q316/Q324): `Some` exactly while this
+    /// side's pending request has `AppState::connecting_view` latched -
+    /// `show` then draws the Connecting view (heading, scrolling log,
+    /// `Cancel`) inside the table area instead of the `TableBuilder`, in
+    /// exactly the rect the table would otherwise take; the path header,
+    /// drive selector and status line are unaffected (unchanged, read from
+    /// `shown_path`/`pending` as always). `None` is today's plain table.
+    pub connecting: Option<ConnectingView<'a>>,
 }
 
 /// [`PanelChrome::path_edit`]'s payload (F23.2): the field's current text
@@ -344,6 +360,7 @@ pub fn show(
         path_edit,
         mut icons,
         drop_target,
+        connecting,
     } = chrome;
     // F39.1/F39.2/T175: captured before anything else below is drawn, so
     // this is exactly the column `ui/mod.rs`'s `Ui::columns` call handed
@@ -422,6 +439,10 @@ pub fn show(
     let mut click = None;
     let mut context_click: Option<ContextClick> = None;
     let mut page_rows = 1;
+    // F51.4/T270: set from [`connecting_view`]'s return value, inside the
+    // strip cell below, only while `connecting` is `Some` - stays `false`
+    // otherwise (`PanelOutput::cancel_connect`'s own doc comment).
+    let mut cancel_connect = false;
 
     // F39.6/Q199/T177 (5.19 "Drag out"): the raw pointer state this frame -
     // read once, here, rather than per row, since none of it depends on
@@ -551,583 +572,602 @@ pub fn show(
                     (ui.available_height() - HEADER_HEIGHT - row_spacing).max(row_height);
                 page_rows = compute_page_rows(table_body_height, row_height, row_spacing);
 
-                // Only reserve layout width for the scrollbar when the rows
-                // actually don't fit (F1.7: "if there is a scrollbar the
-                // column size should shift") - `TableBuilder::
-                // available_width` always subtracts the scrollbar width
-                // while `vscroll` is enabled, regardless of whether a
-                // scrollbar ends up being drawn.
-                let needs_scroll = needs_vscroll(
-                    panel.entries.len(),
-                    row_height,
-                    row_spacing,
-                    table_body_height,
-                );
-
-                // T58/F1.6 (UX review finding 11): shrink the Date column
-                // into whatever width is actually left once the Name
-                // column's own floor and the Ext/Size columns are
-                // accounted for, instead of leaving it at its full fixed
-                // width and letting the table end up wider than the panel
-                // (the pre-T58 bug: the table-wide clip then cut the Date
-                // text off hard, with no ellipsis, and could also push the
-                // scrollbar out of view). `ui.available_width()` here is
-                // the same width `TableBuilder::available_width` will see
-                // below (nothing between here and `TableBuilder::new`
-                // changes it); subtracting the scrollbar's own reserved
-                // width when one is shown (`needs_scroll`, just computed
-                // above) mirrors exactly what `TableBuilder::vscroll` does
-                // internally, so Date doesn't shrink past what the
-                // scrollbar will actually leave it. [`scrollbar_reserved_width`]
-                // (T120, UX review finding 29, round 2) is the same read
-                // [`measured_min_table_width`] uses for its own scrollbar
-                // term, so the two can't drift apart.
-                let scrollbar_w = if needs_scroll {
-                    scrollbar_reserved_width(ui)
+                // F51.2/T270 (5.28, Q315/Q324): while this side's pending
+                // request has the Connecting view latched, it replaces the
+                // whole table (header, rows, scrollbar, empty-area and
+                // corner mask below) - drawn inside `list_rect`, the exact
+                // rect the table area just painted `list_background` into,
+                // above. `page_rows` keeps whatever `compute_page_rows` just
+                // gave it a moment ago; nothing reads it while the F51.8
+                // guard is on (`Command::reads_listing`), and it is
+                // recomputed correctly again the moment the view goes away.
+                if let Some(view) = &connecting {
+                    cancel_connect = connecting_view(ui, view, palette, list_rect);
                 } else {
-                    0.0
-                };
-                // `egui_extras::Sizing::to_lengths` (what `TableBuilder`
-                // uses internally to turn each column's `Size` into a
-                // width) treats the gaps between columns - one
-                // `item_spacing.x` between each of the 4 columns, 3 gaps in
-                // total - as part of what the Name column's own remainder
-                // arithmetic must leave room for, the same as every other
-                // column's width; subtracting it here too keeps Date's own
-                // shrink budget consistent with that, so the 4 columns plus
-                // their 3 gaps add up to no more than the panel's width
-                // once Name is at its own [`name_min_width`] floor.
-                // [`column_gaps_width`] (T120, UX review finding 29) is the
-                // same helper [`min_table_width`] uses for its own gaps
-                // term, so the two can't drift apart.
-                let column_gaps = column_gaps_width(ui.spacing().item_spacing.x);
-                // T89/F25 (UX review finding 16): with icons on, the Name
-                // column's floor must also fit the icon slot
-                // (`ICON_SIZE.min(row_height)`, same cap `show`'s Name cell
-                // itself applies below) plus the one `item_spacing.x` gap
-                // before the name text - otherwise the slot alone ate
-                // almost all of the icons-off floor, leaving no room for
-                // the name. `icons.as_ref()` only reads whether icons are
-                // on; the row closure further down still owns the cache for
-                // actually drawing/polling it.
-                //
-                // *Changed by T89's fix round 2 (UX review MAJOR
-                // regression):* `name_min_w` below now only feeds
-                // `shrink_date_width`'s own budget, so Date starts shrinking
-                // as soon as Name-at-its-icon-slot-floor needs the room; the
-                // `Column::remainder().at_least(..)` floor actually passed
-                // to the table a few lines down stays the plain
-                // `NAME_MIN_WIDTH` constant, unconditionally, regardless of
-                // icons. Once `date_w` below is already at its own
-                // `min_date_w` floor, `Column::remainder()`'s own arithmetic
-                // (`available_for_columns - ext_w - size_w - date_w`, before
-                // the `at_least` floor is even applied) naturally gives the
-                // icon slot's width back to Name - the same "give back the
-                // slot rather than overflow" behaviour fix round 2 had to
-                // add a dedicated function for, here for free, because the
-                // remainder column was never told to hold onto the
-                // icon-slot-sized floor in the first place.
-                let shows_icons = icons.as_ref().is_some_and(|c| c.shows_icons());
-                let icon_slot_w = ICON_SIZE.min(row_height) + ui.spacing().item_spacing.x;
-                let name_min_w = name_min_width(shows_icons, icon_slot_w);
-                let available_for_columns = ui.available_width() - scrollbar_w - column_gaps;
-                let date_w = shrink_date_width(
-                    available_for_columns,
-                    name_min_w,
-                    ext_w,
-                    size_w,
-                    full_date_w,
-                    min_date_w,
-                );
+                    // Only reserve layout width for the scrollbar when the rows
+                    // actually don't fit (F1.7: "if there is a scrollbar the
+                    // column size should shift") - `TableBuilder::
+                    // available_width` always subtracts the scrollbar width
+                    // while `vscroll` is enabled, regardless of whether a
+                    // scrollbar ends up being drawn.
+                    let needs_scroll = needs_vscroll(
+                        panel.entries.len(),
+                        row_height,
+                        row_spacing,
+                        table_body_height,
+                    );
 
-                // DESIGN.md 5.2 "Colours (F9)": inside the table's `Ui` only,
-                // `selection.bg_fill` (what `egui_extras::TableBuilder` paints
-                // a `set_selected(true)` row's background with) becomes
-                // `cursor_background`, kept separate from `accent` (which
-                // `visuals_for` already put there for every other selection
-                // highlight, e.g. text-field selections). `Ui::visuals_mut`
-                // only affects this `Ui` and the widgets built inside it
-                // below, not the app-wide style.
-                ui.visuals_mut().selection.bg_fill = palette.cursor_background;
-
-                // 5.5 "Panel scrollbar" (T48, F1.7/F9.10, Q58): still inside
-                // this same table-scoped `Ui`, make the table's vertical
-                // scrollbar's track and thumb visually distinct from each
-                // other. Without this, both `extreme_bg_color` (the track)
-                // and `widgets.inactive.bg_fill` (the thumb) come from
-                // `visuals_for`'s app-wide mapping, which gives both the
-                // same `widget_background` - so a thumb drawn over the
-                // track is nearly invisible (UX review finding 5). Setting
-                // these on `ui.visuals_mut()` here, like the
-                // `selection.bg_fill` override just above, only reaches this
-                // `Ui` and the `TableBuilder`/`ScrollArea` built from it
-                // below - not the app-wide style, so every other scrollbar
-                // (the Queue window, the Settings Theme tab) and every other
-                // widget that reads `extreme_bg_color` or
-                // `widgets.inactive/hovered/active.bg_fill` (for example a
-                // `TextEdit`'s background) keeps `widget_background`.
-                //
-                // `widgets.hovered` is also exactly what `egui_extras` used
-                // to read to paint a non-selected row's hover highlight
-                // (`egui_extras::layout::StripLayout::add`, gated on the
-                // table's `Sense::CLICK` above being interactive and on the
-                // row not having called `set_hovered(false)`) - from this
-                // *same* `Ui`, since the `ScrollArea`/`TableBody` built from
-                // `ui` below are its descendants. Before F27 (T95), leaving
-                // this unaddressed meant hovering any row painted it with
-                // this scrollbar thumb-hover colour instead of the row's
-                // own hover tint (UX review follow-up to finding 5).
-                //
-                // *Changed by F27 (T95):* rows no longer have a hover tint
-                // to protect (each row calls `row.set_hovered(false)`
-                // below), so `base_widgets`/`base_extreme` and the
-                // `TableBody::ui_mut()` restore below are no longer needed
-                // for that reason. They stay anyway, as a defensive guard:
-                // so these scrollbar-only overrides (`widgets.inactive`/
-                // `hovered`/`active.bg_fill`, `extreme_bg_color`) can never
-                // reach row painting through some other field egui_extras
-                // might start reading from this `Ui` in the future, while
-                // the scrollbar itself (painted from this outer `ui` once
-                // the whole table/body closure has returned, by
-                // `egui::containers::scroll_area::Prepared::end`) still
-                // sees the overrides set just below.
-                let base_widgets = ui.visuals().widgets.clone();
-                let base_extreme = ui.visuals().extreme_bg_color;
-                // F19.6/5.5 "Track colour inside the rounded table area"
-                // (T51, Q68): the track is `list_background`, not
-                // `background` - since T51 the table area behind it is a
-                // rounded `list_background` surface, and a `background`
-                // track would square off that rounded corner where the two
-                // meet at the top right and bottom.
-                ui.visuals_mut().extreme_bg_color = palette.list_background;
-                ui.visuals_mut().widgets.inactive.bg_fill = palette.muted_text;
-                let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
-                ui.visuals_mut().widgets.hovered.bg_fill = active_thumb;
-                ui.visuals_mut().widgets.active.bg_fill = active_thumb;
-
-                let mut builder = TableBuilder::new(ui)
-                    // Distinct per side, so the left and right panels'
-                    // tables (and their internal `ScrollArea`, which
-                    // derives its own id from the table's - see the `show`
-                    // doc comment) never collide, even though both panels
-                    // build the exact same widgets in the exact same order.
-                    .id_salt(match side {
-                        Side::Left => "panel_left_table",
-                        Side::Right => "panel_right_table",
-                    })
-                    .striped(true)
-                    // `Sense::CLICK | Sense::DRAG` (unlike `Sense::
-                    // click_and_drag()`) doesn't add `Sense::FOCUSABLE`, so
-                    // table rows never become egui focus-traversal targets
-                    // for Tab/arrow keys - the same reason plain `Sense::
-                    // CLICK` was already used here before T177/F39 added the
-                    // `DRAG` half for the drag-out gesture (5.19 "Drag out":
-                    // "rows sense `Sense::CLICK | Sense::DRAG` and must not
-                    // add `FOCUSABLE`"). This does not reintroduce the
-                    // selectable-label-steals-the-click bug `ui/mod.rs`'s
-                    // `row_click_through_label_tests` module documents
-                    // (`main.rs` turns `selectable_labels` off globally, so a
-                    // cell's own `Label` only ever senses hover now, win or
-                    // lose, regardless of what `Sense` the row around it
-                    // carries) - the drag-start gesture itself is detected
-                    // below from the raw pointer state directly, not from
-                    // any `Response::dragged()` these per-cell widgets might
-                    // otherwise compete over.
-                    .sense(egui::Sense::CLICK | egui::Sense::DRAG)
-                    // F39.6/T177 (5.19 "Drag out", "No drag-to-scroll"): a
-                    // row-drag gesture must never scroll the table (Q24
-                    // stands). `egui_extras`' own default
-                    // (`DragScroll::OnTouch`) already never scrolls for a
-                    // mouse - only a detected touch screen - but this is set
-                    // explicitly rather than relying on that default, so the
-                    // table never starts drag-scrolling regardless of what a
-                    // test or a future pointer backend reports through
-                    // `i.has_touch_screen()`.
-                    .drag_to_scroll(egui::scroll_area::DragScroll::Never)
-                    // Each cell's `Ui` takes this layout (egui_extras
-                    // `TableBuilder::new` otherwise inherits the enclosing
-                    // `Ui`'s top-down layout, which pins every cell's text
-                    // to the cell's top edge). `left_to_right(Align::Center)`
-                    // centres the text vertically; the Name column stays
-                    // left-aligned, the Ext/Size/Date cells centre
-                    // horizontally in `table_cell_centered`.
-                    .cell_layout(Layout::left_to_right(Align::Center))
-                    .vscroll(needs_scroll)
-                    .column(Column::remainder().at_least(NAME_MIN_WIDTH).clip(true))
-                    .column(Column::exact(ext_w))
-                    .column(Column::exact(size_w))
-                    .column(Column::exact(date_w))
-                    .max_scroll_height(table_body_height)
-                    .min_scrolled_height(row_height.min(table_body_height));
-                if !panel.entries.is_empty() && scroll_to_cursor {
-                    // Keep the cursor row scrolled into view (F1.8), with
-                    // the minimal scroll needed rather than forcing it to
-                    // the center every frame - but only when the cursor/
-                    // directory actually changed this frame, so a manual
-                    // mouse-wheel scroll isn't undone next frame.
-                    builder = builder.scroll_to_row(panel.cursor, None);
-                }
-
-                // F28.7: the header of the column this panel is sorted by
-                // (`panel.sort_order()`) gets its direction's mark; the
-                // other three get none.
-                let order = panel.sort_order();
-                let mark_for =
-                    |column: SortColumn| (order.column == column).then_some(order.direction);
-                let table = builder.header(HEADER_HEIGHT, |mut header| {
-                    header.col(|ui| {
-                        header_title(ui, "Name", mark_for(SortColumn::Name));
-                    });
-                    header.col(|ui| {
-                        table_cell_centered(ui, |ui| {
-                            header_title(ui, "Ext", mark_for(SortColumn::Ext));
-                        })
-                    });
-                    header.col(|ui| {
-                        table_cell_centered(ui, |ui| {
-                            header_title(ui, "Size", mark_for(SortColumn::Size));
-                        })
-                    });
-                    header.col(|ui| {
-                        table_cell_centered(ui, |ui| {
-                            header_title(ui, "Date", mark_for(SortColumn::Date));
-                        })
-                    });
-                });
-
-                table.body(|mut body| {
-                    // Restore the row-painting `Ui`'s `widgets`/
-                    // `extreme_bg_color` to their pre-scrollbar-override
-                    // values (`base_widgets`/`base_extreme`, captured
-                    // above) before any row is painted. `TableBody::
-                    // ui_mut()` (egui_extras 0.36.2 `table.rs:948`) returns
-                    // `&mut egui::Ui` for exactly the `Ui` `egui_extras`'s
-                    // row-painting code (`layout.rs:145-150`) reads
-                    // `selection.bg_fill` from (and, before F27, read
-                    // `widgets.hovered.bg_fill` from too) - a descendant of
-                    // this cell's `ui` created by the table's own
-                    // `ScrollArea`, separate from the `ui` the scrollbar
-                    // itself paints from (see the comment above
-                    // `base_widgets`).
+                    // T58/F1.6 (UX review finding 11): shrink the Date column
+                    // into whatever width is actually left once the Name
+                    // column's own floor and the Ext/Size columns are
+                    // accounted for, instead of leaving it at its full fixed
+                    // width and letting the table end up wider than the panel
+                    // (the pre-T58 bug: the table-wide clip then cut the Date
+                    // text off hard, with no ellipsis, and could also push the
+                    // scrollbar out of view). `ui.available_width()` here is
+                    // the same width `TableBuilder::available_width` will see
+                    // below (nothing between here and `TableBuilder::new`
+                    // changes it); subtracting the scrollbar's own reserved
+                    // width when one is shown (`needs_scroll`, just computed
+                    // above) mirrors exactly what `TableBuilder::vscroll` does
+                    // internally, so Date doesn't shrink past what the
+                    // scrollbar will actually leave it. [`scrollbar_reserved_width`]
+                    // (T120, UX review finding 29, round 2) is the same read
+                    // [`measured_min_table_width`] uses for its own scrollbar
+                    // term, so the two can't drift apart.
+                    let scrollbar_w = if needs_scroll {
+                        scrollbar_reserved_width(ui)
+                    } else {
+                        0.0
+                    };
+                    // `egui_extras::Sizing::to_lengths` (what `TableBuilder`
+                    // uses internally to turn each column's `Size` into a
+                    // width) treats the gaps between columns - one
+                    // `item_spacing.x` between each of the 4 columns, 3 gaps in
+                    // total - as part of what the Name column's own remainder
+                    // arithmetic must leave room for, the same as every other
+                    // column's width; subtracting it here too keeps Date's own
+                    // shrink budget consistent with that, so the 4 columns plus
+                    // their 3 gaps add up to no more than the panel's width
+                    // once Name is at its own [`name_min_width`] floor.
+                    // [`column_gaps_width`] (T120, UX review finding 29) is the
+                    // same helper [`min_table_width`] uses for its own gaps
+                    // term, so the two can't drift apart.
+                    let column_gaps = column_gaps_width(ui.spacing().item_spacing.x);
+                    // T89/F25 (UX review finding 16): with icons on, the Name
+                    // column's floor must also fit the icon slot
+                    // (`ICON_SIZE.min(row_height)`, same cap `show`'s Name cell
+                    // itself applies below) plus the one `item_spacing.x` gap
+                    // before the name text - otherwise the slot alone ate
+                    // almost all of the icons-off floor, leaving no room for
+                    // the name. `icons.as_ref()` only reads whether icons are
+                    // on; the row closure further down still owns the cache for
+                    // actually drawing/polling it.
                     //
-                    // *Changed by F27 (T95):* now that every row calls
-                    // `row.set_hovered(false)`, there is no row hover tint
-                    // left for this restore to protect - `selection.bg_fill`
-                    // (the cursor row) was never touched by the scrollbar
-                    // override above, so nothing here is strictly needed any
-                    // more. It stays as a defensive guard anyway, so the
-                    // scrollbar's `widgets`/`extreme_bg_color` overrides can
-                    // never leak into row painting through some other field.
-                    body.ui_mut().visuals_mut().widgets = base_widgets;
-                    body.ui_mut().visuals_mut().extreme_bg_color = base_extreme;
+                    // *Changed by T89's fix round 2 (UX review MAJOR
+                    // regression):* `name_min_w` below now only feeds
+                    // `shrink_date_width`'s own budget, so Date starts shrinking
+                    // as soon as Name-at-its-icon-slot-floor needs the room; the
+                    // `Column::remainder().at_least(..)` floor actually passed
+                    // to the table a few lines down stays the plain
+                    // `NAME_MIN_WIDTH` constant, unconditionally, regardless of
+                    // icons. Once `date_w` below is already at its own
+                    // `min_date_w` floor, `Column::remainder()`'s own arithmetic
+                    // (`available_for_columns - ext_w - size_w - date_w`, before
+                    // the `at_least` floor is even applied) naturally gives the
+                    // icon slot's width back to Name - the same "give back the
+                    // slot rather than overflow" behaviour fix round 2 had to
+                    // add a dedicated function for, here for free, because the
+                    // remainder column was never told to hold onto the
+                    // icon-slot-sized floor in the first place.
+                    let shows_icons = icons.as_ref().is_some_and(|c| c.shows_icons());
+                    let icon_slot_w = ICON_SIZE.min(row_height) + ui.spacing().item_spacing.x;
+                    let name_min_w = name_min_width(shows_icons, icon_slot_w);
+                    let available_for_columns = ui.available_width() - scrollbar_w - column_gaps;
+                    let date_w = shrink_date_width(
+                        available_for_columns,
+                        name_min_w,
+                        ext_w,
+                        size_w,
+                        full_date_w,
+                        min_date_w,
+                    );
 
-                    body.rows(row_height, panel.entries.len(), |mut row| {
-                        let idx = row.index();
-                        let Some(entry) = panel.entries.get(idx) else {
-                            return;
-                        };
-                        let marked = panel.is_marked(idx);
-                        let is_cursor_row = active && idx == panel.cursor;
-                        row.set_selected(is_cursor_row);
-                        // F27/5.15 (T95): turn off `egui_extras`' own hover
-                        // fill for this row's cells. SPEC item 27: the mouse
-                        // pointer must change nothing on a row. This is the
-                        // crate's public switch for exactly that fill - it
-                        // does not touch the row's `Sense` or its
-                        // click/double-click/Ctrl+click response below
-                        // (`row.response()`), and it leaves `set_selected`'s
-                        // cursor-row fill (read from `selection.bg_fill`,
-                        // untouched by hover) alone.
-                        row.set_hovered(false);
+                    // DESIGN.md 5.2 "Colours (F9)": inside the table's `Ui` only,
+                    // `selection.bg_fill` (what `egui_extras::TableBuilder` paints
+                    // a `set_selected(true)` row's background with) becomes
+                    // `cursor_background`, kept separate from `accent` (which
+                    // `visuals_for` already put there for every other selection
+                    // highlight, e.g. text-field selections). `Ui::visuals_mut`
+                    // only affects this `Ui` and the widgets built inside it
+                    // below, not the app-wide style.
+                    ui.visuals_mut().selection.bg_fill = palette.cursor_background;
 
-                        row.col(|ui| {
-                            // F25.1/F25.6 (5.12 "Name cell"): a small icon
-                            // slot to the left of the name text, inside the
-                            // row's own height - only when icons are on and
-                            // this row's key has an answer. `Sense::hover()`
-                            // takes no clicks, so the row's own
-                            // `Sense::CLICK` (set on the whole `TableBuilder`
-                            // above) still gets a click, double-click or
-                            // Ctrl+click anywhere on the slot, same as the
-                            // rest of the row.
-                            if let Some(cache) = icons.as_mut() {
-                                if cache.shows_icons() {
-                                    let side = ICON_SIZE.min(row_height);
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(side, side),
-                                        egui::Sense::hover(),
-                                    );
-                                    if let Some(id) = cache.get(&icon_key(entry)) {
-                                        // `rect` (the `allocate_exact_size`d
-                                        // slot, centred by the cell's own
-                                        // `Align::Center` layout) routinely
-                                        // lands on a fractional pixel y -
-                                        // `paint_icon` (F26: also used by the
-                                        // drive widgets) snaps just the
-                                        // painted rect's top-left corner to
-                                        // the pixel grid, so a crisp 16x16
-                                        // image doesn't get smeared across
-                                        // two pixel rows under
-                                        // `TextureOptions::LINEAR` filtering
-                                        // (`rect` itself is left alone, since
-                                        // hit-testing/layout still use it).
-                                        paint_icon(ui, id, rect);
+                    // 5.5 "Panel scrollbar" (T48, F1.7/F9.10, Q58): still inside
+                    // this same table-scoped `Ui`, make the table's vertical
+                    // scrollbar's track and thumb visually distinct from each
+                    // other. Without this, both `extreme_bg_color` (the track)
+                    // and `widgets.inactive.bg_fill` (the thumb) come from
+                    // `visuals_for`'s app-wide mapping, which gives both the
+                    // same `widget_background` - so a thumb drawn over the
+                    // track is nearly invisible (UX review finding 5). Setting
+                    // these on `ui.visuals_mut()` here, like the
+                    // `selection.bg_fill` override just above, only reaches this
+                    // `Ui` and the `TableBuilder`/`ScrollArea` built from it
+                    // below - not the app-wide style, so every other scrollbar
+                    // (the Queue window, the Settings Theme tab) and every other
+                    // widget that reads `extreme_bg_color` or
+                    // `widgets.inactive/hovered/active.bg_fill` (for example a
+                    // `TextEdit`'s background) keeps `widget_background`.
+                    //
+                    // `widgets.hovered` is also exactly what `egui_extras` used
+                    // to read to paint a non-selected row's hover highlight
+                    // (`egui_extras::layout::StripLayout::add`, gated on the
+                    // table's `Sense::CLICK` above being interactive and on the
+                    // row not having called `set_hovered(false)`) - from this
+                    // *same* `Ui`, since the `ScrollArea`/`TableBody` built from
+                    // `ui` below are its descendants. Before F27 (T95), leaving
+                    // this unaddressed meant hovering any row painted it with
+                    // this scrollbar thumb-hover colour instead of the row's
+                    // own hover tint (UX review follow-up to finding 5).
+                    //
+                    // *Changed by F27 (T95):* rows no longer have a hover tint
+                    // to protect (each row calls `row.set_hovered(false)`
+                    // below), so `base_widgets`/`base_extreme` and the
+                    // `TableBody::ui_mut()` restore below are no longer needed
+                    // for that reason. They stay anyway, as a defensive guard:
+                    // so these scrollbar-only overrides (`widgets.inactive`/
+                    // `hovered`/`active.bg_fill`, `extreme_bg_color`) can never
+                    // reach row painting through some other field egui_extras
+                    // might start reading from this `Ui` in the future, while
+                    // the scrollbar itself (painted from this outer `ui` once
+                    // the whole table/body closure has returned, by
+                    // `egui::containers::scroll_area::Prepared::end`) still
+                    // sees the overrides set just below.
+                    let base_widgets = ui.visuals().widgets.clone();
+                    let base_extreme = ui.visuals().extreme_bg_color;
+                    // F19.6/5.5 "Track colour inside the rounded table area"
+                    // (T51, Q68): the track is `list_background`, not
+                    // `background` - since T51 the table area behind it is a
+                    // rounded `list_background` surface, and a `background`
+                    // track would square off that rounded corner where the two
+                    // meet at the top right and bottom.
+                    ui.visuals_mut().extreme_bg_color = palette.list_background;
+                    ui.visuals_mut().widgets.inactive.bg_fill = palette.muted_text;
+                    let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
+                    ui.visuals_mut().widgets.hovered.bg_fill = active_thumb;
+                    ui.visuals_mut().widgets.active.bg_fill = active_thumb;
+
+                    let mut builder = TableBuilder::new(ui)
+                        // Distinct per side, so the left and right panels'
+                        // tables (and their internal `ScrollArea`, which
+                        // derives its own id from the table's - see the `show`
+                        // doc comment) never collide, even though both panels
+                        // build the exact same widgets in the exact same order.
+                        .id_salt(match side {
+                            Side::Left => "panel_left_table",
+                            Side::Right => "panel_right_table",
+                        })
+                        .striped(true)
+                        // `Sense::CLICK | Sense::DRAG` (unlike `Sense::
+                        // click_and_drag()`) doesn't add `Sense::FOCUSABLE`, so
+                        // table rows never become egui focus-traversal targets
+                        // for Tab/arrow keys - the same reason plain `Sense::
+                        // CLICK` was already used here before T177/F39 added the
+                        // `DRAG` half for the drag-out gesture (5.19 "Drag out":
+                        // "rows sense `Sense::CLICK | Sense::DRAG` and must not
+                        // add `FOCUSABLE`"). This does not reintroduce the
+                        // selectable-label-steals-the-click bug `ui/mod.rs`'s
+                        // `row_click_through_label_tests` module documents
+                        // (`main.rs` turns `selectable_labels` off globally, so a
+                        // cell's own `Label` only ever senses hover now, win or
+                        // lose, regardless of what `Sense` the row around it
+                        // carries) - the drag-start gesture itself is detected
+                        // below from the raw pointer state directly, not from
+                        // any `Response::dragged()` these per-cell widgets might
+                        // otherwise compete over.
+                        .sense(egui::Sense::CLICK | egui::Sense::DRAG)
+                        // F39.6/T177 (5.19 "Drag out", "No drag-to-scroll"): a
+                        // row-drag gesture must never scroll the table (Q24
+                        // stands). `egui_extras`' own default
+                        // (`DragScroll::OnTouch`) already never scrolls for a
+                        // mouse - only a detected touch screen - but this is set
+                        // explicitly rather than relying on that default, so the
+                        // table never starts drag-scrolling regardless of what a
+                        // test or a future pointer backend reports through
+                        // `i.has_touch_screen()`.
+                        .drag_to_scroll(egui::scroll_area::DragScroll::Never)
+                        // Each cell's `Ui` takes this layout (egui_extras
+                        // `TableBuilder::new` otherwise inherits the enclosing
+                        // `Ui`'s top-down layout, which pins every cell's text
+                        // to the cell's top edge). `left_to_right(Align::Center)`
+                        // centres the text vertically; the Name column stays
+                        // left-aligned, the Ext/Size/Date cells centre
+                        // horizontally in `table_cell_centered`.
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .vscroll(needs_scroll)
+                        .column(Column::remainder().at_least(NAME_MIN_WIDTH).clip(true))
+                        .column(Column::exact(ext_w))
+                        .column(Column::exact(size_w))
+                        .column(Column::exact(date_w))
+                        .max_scroll_height(table_body_height)
+                        .min_scrolled_height(row_height.min(table_body_height));
+                    if !panel.entries.is_empty() && scroll_to_cursor {
+                        // Keep the cursor row scrolled into view (F1.8), with
+                        // the minimal scroll needed rather than forcing it to
+                        // the center every frame - but only when the cursor/
+                        // directory actually changed this frame, so a manual
+                        // mouse-wheel scroll isn't undone next frame.
+                        builder = builder.scroll_to_row(panel.cursor, None);
+                    }
+
+                    // F28.7: the header of the column this panel is sorted by
+                    // (`panel.sort_order()`) gets its direction's mark; the
+                    // other three get none.
+                    let order = panel.sort_order();
+                    let mark_for =
+                        |column: SortColumn| (order.column == column).then_some(order.direction);
+                    let table = builder.header(HEADER_HEIGHT, |mut header| {
+                        header.col(|ui| {
+                            header_title(ui, "Name", mark_for(SortColumn::Name));
+                        });
+                        header.col(|ui| {
+                            table_cell_centered(ui, |ui| {
+                                header_title(ui, "Ext", mark_for(SortColumn::Ext));
+                            })
+                        });
+                        header.col(|ui| {
+                            table_cell_centered(ui, |ui| {
+                                header_title(ui, "Size", mark_for(SortColumn::Size));
+                            })
+                        });
+                        header.col(|ui| {
+                            table_cell_centered(ui, |ui| {
+                                header_title(ui, "Date", mark_for(SortColumn::Date));
+                            })
+                        });
+                    });
+
+                    table.body(|mut body| {
+                        // Restore the row-painting `Ui`'s `widgets`/
+                        // `extreme_bg_color` to their pre-scrollbar-override
+                        // values (`base_widgets`/`base_extreme`, captured
+                        // above) before any row is painted. `TableBody::
+                        // ui_mut()` (egui_extras 0.36.2 `table.rs:948`) returns
+                        // `&mut egui::Ui` for exactly the `Ui` `egui_extras`'s
+                        // row-painting code (`layout.rs:145-150`) reads
+                        // `selection.bg_fill` from (and, before F27, read
+                        // `widgets.hovered.bg_fill` from too) - a descendant of
+                        // this cell's `ui` created by the table's own
+                        // `ScrollArea`, separate from the `ui` the scrollbar
+                        // itself paints from (see the comment above
+                        // `base_widgets`).
+                        //
+                        // *Changed by F27 (T95):* now that every row calls
+                        // `row.set_hovered(false)`, there is no row hover tint
+                        // left for this restore to protect - `selection.bg_fill`
+                        // (the cursor row) was never touched by the scrollbar
+                        // override above, so nothing here is strictly needed any
+                        // more. It stays as a defensive guard anyway, so the
+                        // scrollbar's `widgets`/`extreme_bg_color` overrides can
+                        // never leak into row painting through some other field.
+                        body.ui_mut().visuals_mut().widgets = base_widgets;
+                        body.ui_mut().visuals_mut().extreme_bg_color = base_extreme;
+
+                        body.rows(row_height, panel.entries.len(), |mut row| {
+                            let idx = row.index();
+                            let Some(entry) = panel.entries.get(idx) else {
+                                return;
+                            };
+                            let marked = panel.is_marked(idx);
+                            let is_cursor_row = active && idx == panel.cursor;
+                            row.set_selected(is_cursor_row);
+                            // F27/5.15 (T95): turn off `egui_extras`' own hover
+                            // fill for this row's cells. SPEC item 27: the mouse
+                            // pointer must change nothing on a row. This is the
+                            // crate's public switch for exactly that fill - it
+                            // does not touch the row's `Sense` or its
+                            // click/double-click/Ctrl+click response below
+                            // (`row.response()`), and it leaves `set_selected`'s
+                            // cursor-row fill (read from `selection.bg_fill`,
+                            // untouched by hover) alone.
+                            row.set_hovered(false);
+
+                            row.col(|ui| {
+                                // F25.1/F25.6 (5.12 "Name cell"): a small icon
+                                // slot to the left of the name text, inside the
+                                // row's own height - only when icons are on and
+                                // this row's key has an answer. `Sense::hover()`
+                                // takes no clicks, so the row's own
+                                // `Sense::CLICK` (set on the whole `TableBuilder`
+                                // above) still gets a click, double-click or
+                                // Ctrl+click anywhere on the slot, same as the
+                                // rest of the row.
+                                if let Some(cache) = icons.as_mut() {
+                                    if cache.shows_icons() {
+                                        let side = ICON_SIZE.min(row_height);
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(side, side),
+                                            egui::Sense::hover(),
+                                        );
+                                        if let Some(id) = cache.get(&icon_key(entry)) {
+                                            // `rect` (the `allocate_exact_size`d
+                                            // slot, centred by the cell's own
+                                            // `Align::Center` layout) routinely
+                                            // lands on a fractional pixel y -
+                                            // `paint_icon` (F26: also used by the
+                                            // drive widgets) snaps just the
+                                            // painted rect's top-left corner to
+                                            // the pixel grid, so a crisp 16x16
+                                            // image doesn't get smeared across
+                                            // two pixel rows under
+                                            // `TextureOptions::LINEAR` filtering
+                                            // (`rect` itself is left alone, since
+                                            // hit-testing/layout still use it).
+                                            paint_icon(ui, id, rect);
+                                        }
                                     }
                                 }
+                                cell_label(
+                                    ui,
+                                    &row_name_text(entry),
+                                    marked,
+                                    is_cursor_row,
+                                    palette,
+                                )
+                            });
+                            row.col(|ui| {
+                                table_cell_centered(ui, |ui| {
+                                    cell_label(ui, entry.ext(), marked, is_cursor_row, palette)
+                                })
+                            });
+                            row.col(|ui| {
+                                table_cell_centered(ui, |ui| {
+                                    cell_label(
+                                        ui,
+                                        &row_size_text(entry),
+                                        marked,
+                                        is_cursor_row,
+                                        palette,
+                                    )
+                                })
+                            });
+                            row.col(|ui| {
+                                table_cell_centered(ui, |ui| {
+                                    cell_label(
+                                        ui,
+                                        &row_date_text(entry),
+                                        marked,
+                                        is_cursor_row,
+                                        palette,
+                                    )
+                                })
+                            });
+
+                            let resp = row.response();
+                            // ux review round 3 (MINOR 1, T243): the empty
+                            // area's own top edge, below, needs this row's real
+                            // bottom - rows are painted in increasing `idx`
+                            // order, so the last one's is always the largest,
+                            // but `max` keeps that true even if that ever
+                            // changed.
+                            last_row_bottom = Some(
+                                last_row_bottom
+                                    .map_or(resp.rect.bottom(), |b| b.max(resp.rect.bottom())),
+                            );
+                            if let Some(outcome) = click_outcome(
+                                idx,
+                                resp.double_clicked(),
+                                resp.clicked(),
+                                ctrl_held,
+                                shift_held,
+                            ) {
+                                click = Some(outcome);
                             }
-                            cell_label(ui, &row_name_text(entry), marked, is_cursor_row, palette)
-                        });
-                        row.col(|ui| {
-                            table_cell_centered(ui, |ui| {
-                                cell_label(ui, entry.ext(), marked, is_cursor_row, palette)
-                            })
-                        });
-                        row.col(|ui| {
-                            table_cell_centered(ui, |ui| {
-                                cell_label(
-                                    ui,
-                                    &row_size_text(entry),
-                                    marked,
-                                    is_cursor_row,
-                                    palette,
-                                )
-                            })
-                        });
-                        row.col(|ui| {
-                            table_cell_centered(ui, |ui| {
-                                cell_label(
-                                    ui,
-                                    &row_date_text(entry),
-                                    marked,
-                                    is_cursor_row,
-                                    palette,
-                                )
-                            })
-                        });
 
-                        let resp = row.response();
-                        // ux review round 3 (MINOR 1, T243): the empty
-                        // area's own top edge, below, needs this row's real
-                        // bottom - rows are painted in increasing `idx`
-                        // order, so the last one's is always the largest,
-                        // but `max` keeps that true even if that ever
-                        // changed.
-                        last_row_bottom = Some(
-                            last_row_bottom
-                                .map_or(resp.rect.bottom(), |b| b.max(resp.rect.bottom())),
+                            // F46.1/F46.5/T243 (5.25 "`ui/panel_view.rs`"):
+                            // `secondary_clicked()` is egui's own right-button
+                            // release-over-press-origin detection (the same
+                            // "released less than the click distance from where
+                            // it was pressed" rule `clicked()` uses for the
+                            // primary button, 5.25/F46.1) - this leaves
+                            // `click_outcome` above completely unchanged, since
+                            // `clicked()`/`double_clicked()` only ever answer for
+                            // the primary button in egui, never the secondary
+                            // one. `interact_pos` (read once per panel above,
+                            // alongside `press_origin`/`drag_distance`) is the
+                            // release point: it is the one global pointer
+                            // position for this frame's click/drag, the same
+                            // value every row's own `Response::
+                            // interact_pointer_pos()` would answer for the row
+                            // actually hit, so there is no need to ask `resp`
+                            // itself for it. The `unwrap_or` fallback can only
+                            // matter if egui ever reports `secondary_clicked()`
+                            // true with no interact position at all, which this
+                            // version of egui never does for a real click.
+                            if resp.secondary_clicked() {
+                                context_click = Some(ContextClick {
+                                    target: ContextTarget::Row(idx),
+                                    pos: interact_pos.unwrap_or(resp.rect.center()),
+                                    shift: shift_held,
+                                });
+                            }
+
+                            // F39.6/Q199/T177 (5.19 "Drag out"):
+                            // `resp.is_pointer_button_down_on()` is egui's own
+                            // layer-aware hit test result from press time
+                            // onwards ("true if the pointer is pressing down or
+                            // dragging a widget, even when dragging outside the
+                            // widget" - its own doc comment), not a geometric
+                            // `resp.rect.contains(press_origin)` check - a
+                            // code-review MAJOR found the geometric check also
+                            // fires for a press that egui itself attributed to
+                            // a popup painted over this row (the bookmark
+                            // popup, the drive menu, the command-line history
+                            // popup can all sit on top of table rows, and a
+                            // geometry-only check can't tell the two apart,
+                            // since none of them is `state.dialog`). `[..]`
+                            // (`EntryKind::Parent`) and a share list's rows are
+                            // never draggable (F39.6); `drag_start_row`
+                            // additionally guards "at most once per press" and
+                            // the 6pt distance threshold.
+                            let draggable = !is_share_list && entry.kind != EntryKind::Parent;
+                            if drag_start_row(
+                                draggable,
+                                already_fired,
+                                resp.is_pointer_button_down_on(),
+                                drag_distance,
+                            ) {
+                                drag_start = Some(idx);
+                            }
+                        });
+                    });
+                    // F39.6/Q199/T177: remember that this press already started
+                    // a drag, keyed on the press's own origin (see
+                    // `fired_for_press` above), so a later row in this same
+                    // frame's loop (there can be at most one: a press has one
+                    // origin) - or, more to the point, a later *frame* of this
+                    // same still-held press - never fires `drag_start_row` a
+                    // second time for this press.
+                    if drag_start.is_some() {
+                        ui.data_mut(|d| d.insert_temp(drag_fired_key, press_origin));
+                    }
+
+                    // F46.1/F46.4/T243 (5.25 "`ui/panel_view.rs`", "The empty
+                    // area"): after the table body above, the empty part of the
+                    // list below the last drawn row, when the rows don't fill
+                    // the list - a right-click there is the folder's background
+                    // menu (F46.4). `rows_bottom` is derived from
+                    // `last_row_bottom` (set inside the row loop above, from
+                    // each row's own real `resp.rect`), not from
+                    // `compute_page_rows`/`needs_vscroll`'s own row-pitch
+                    // arithmetic ("`n` rows need `n * (row_height +
+                    // row_spacing) - row_spacing`") this used to use instead.
+                    //
+                    // ux review round 3 (MINOR 2, T243): the real gap this is
+                    // closing is not the pitch arithmetic disagreeing with the
+                    // real row bottom - the two were already within ~0.03pt of
+                    // each other even before round 1's fix. It is that
+                    // `egui_extras` widens each row's selection/cursor *fill*
+                    // (its `gapless_rect`) by half the row spacing past
+                    // `resp.rect.bottom()` on the way to the next row, so the
+                    // fill's real bottom is `resp.rect.bottom() + 0.5 *
+                    // row_spacing`. Between two interior rows this never
+                    // matters: row `i`'s own (unexpanded) `resp.rect` ends at
+                    // some `Y`, row `i + 1`'s starts a full `row_spacing` later
+                    // at `Y + row_spacing` (ordinary widget layout - `egui_
+                    // extras::layout::StripLayout::add` advances its cursor by
+                    // the *full* `item_spacing.y`, only the *fill* is expanded
+                    // by half of it on each side), so egui's nearest-widget hit
+                    // test - which, absent a direct hit, gives the point to
+                    // whichever widget's own `rect` is geometrically closer -
+                    // splits that gap at its midpoint, `Y + 0.5 * row_spacing`,
+                    // which is exactly where the two rows' fills meet. The
+                    // *last* row has nothing below it except the empty area, so
+                    // to get that same midpoint "for free" the empty area's own
+                    // top edge has to start a full `row_spacing` below the last
+                    // row's `resp.rect.bottom()` too - *not* just half of it,
+                    // which would put the empty area's own edge closer to that
+                    // midpoint than the row is and so still win the tie. Short
+                    // of that, a right-click (or even a left-click) anywhere in
+                    // the last row's own lower half-gap of highlighted fill hit
+                    // the empty area's interact instead of the row's - the
+                    // folder's background menu instead of that file's item
+                    // menu, and a left click there failing to move the cursor
+                    // at all (a real F46.14 regression). With no rows at all,
+                    // `last_row_bottom` is `None` (the row loop above never
+                    // ran), so this falls back to `body_top`, making the empty
+                    // area the whole list body, as F46.1 asks for.
+                    let body_top = list_rect.top() + HEADER_HEIGHT + row_spacing;
+                    let rows_bottom = last_row_bottom.map_or(body_top, |b| b + row_spacing);
+                    // ux review round 3 (MAJOR 1, T243): only build the empty
+                    // area at all when the rows don't already fill (or exceed)
+                    // the list - i.e. `!needs_scroll`, the same flag computed
+                    // above for the table's own scrollbar. When the rows do fill
+                    // the list (`needs_scroll` is `true` and the table got its
+                    // own scrollbar), rounding in `last_row_bottom` can still
+                    // land a point or two *above* `list_rect.bottom()` - e.g. 61
+                    // entries, ppp 1.0, window height 653.3 painted a last row
+                    // bottom of 621.1 against a list bottom of 621.3 - which
+                    // used to build a sliver-thin empty area spanning the full
+                    // row width, *including the scrollbar column*, that
+                    // F46.1 says must never count as empty area. Gating on
+                    // `!needs_scroll` restores the guarantee explicitly (the old,
+                    // pre-round-1 pitch-arithmetic formula had it implicitly,
+                    // because `needs_vscroll`'s own `n` counted every entry, so
+                    // its `rows_bottom` was always far past `list_rect.bottom()`
+                    // whenever `needs_scroll` was `true`) instead of relying on
+                    // rounding to keep `rows_bottom` short of
+                    // `list_rect.bottom()`.
+                    if !needs_scroll && rows_bottom < list_rect.bottom() {
+                        let empty_rect = egui::Rect::from_min_max(
+                            egui::pos2(list_rect.left(), rows_bottom.max(body_top)),
+                            egui::pos2(list_rect.right(), list_rect.bottom()),
                         );
-                        if let Some(outcome) = click_outcome(
-                            idx,
-                            resp.double_clicked(),
-                            resp.clicked(),
-                            ctrl_held,
-                            shift_held,
-                        ) {
-                            click = Some(outcome);
+                        // `Sense::CLICK`, never `Sense::click()` - the latter
+                        // adds `FOCUSABLE`, and table widgets must not become
+                        // focus-traversal targets (the same 5.19 "Drag out" note
+                        // the table's own `Sense::CLICK | Sense::DRAG` above
+                        // follows). F47 (5.26, T247): a primary click here no
+                        // longer stays the no-op F46.14 left it as - it now
+                        // reports `PanelClick::Background` below, same as
+                        // `secondary_clicked()` already reports a context click.
+                        // `ui.id()` alone would be the same `Id` for both panels
+                        // here (`show`'s own doc comment: "structurally
+                        // identical code in the same order" for both sides, the
+                        // same reason the table itself needs its own `id_salt`
+                        // a few lines above) - salted on `side` too, so the two
+                        // panels' empty-area interactions never clash.
+                        let empty_id = ui.id().with(match side {
+                            Side::Left => "panel_left_context_empty_area",
+                            Side::Right => "panel_right_context_empty_area",
+                        });
+                        let empty_resp = ui.interact(empty_rect, empty_id, egui::Sense::CLICK);
+                        // F47 (5.26): rows and the empty area never both report a
+                        // click in the same frame, because egui gives the press
+                        // to one widget - but guard with `click.is_none()` anyway
+                        // so a row's click always wins if that ever changed.
+                        if empty_resp.clicked() && click.is_none() {
+                            click = Some(PanelClick::Background);
                         }
-
-                        // F46.1/F46.5/T243 (5.25 "`ui/panel_view.rs`"):
-                        // `secondary_clicked()` is egui's own right-button
-                        // release-over-press-origin detection (the same
-                        // "released less than the click distance from where
-                        // it was pressed" rule `clicked()` uses for the
-                        // primary button, 5.25/F46.1) - this leaves
-                        // `click_outcome` above completely unchanged, since
-                        // `clicked()`/`double_clicked()` only ever answer for
-                        // the primary button in egui, never the secondary
-                        // one. `interact_pos` (read once per panel above,
-                        // alongside `press_origin`/`drag_distance`) is the
-                        // release point: it is the one global pointer
-                        // position for this frame's click/drag, the same
-                        // value every row's own `Response::
-                        // interact_pointer_pos()` would answer for the row
-                        // actually hit, so there is no need to ask `resp`
-                        // itself for it. The `unwrap_or` fallback can only
-                        // matter if egui ever reports `secondary_clicked()`
-                        // true with no interact position at all, which this
-                        // version of egui never does for a real click.
-                        if resp.secondary_clicked() {
+                        if empty_resp.secondary_clicked() {
                             context_click = Some(ContextClick {
-                                target: ContextTarget::Row(idx),
-                                pos: interact_pos.unwrap_or(resp.rect.center()),
+                                target: ContextTarget::Background,
+                                pos: interact_pos.unwrap_or(empty_rect.center()),
                                 shift: shift_held,
                             });
                         }
+                    }
 
-                        // F39.6/Q199/T177 (5.19 "Drag out"):
-                        // `resp.is_pointer_button_down_on()` is egui's own
-                        // layer-aware hit test result from press time
-                        // onwards ("true if the pointer is pressing down or
-                        // dragging a widget, even when dragging outside the
-                        // widget" - its own doc comment), not a geometric
-                        // `resp.rect.contains(press_origin)` check - a
-                        // code-review MAJOR found the geometric check also
-                        // fires for a press that egui itself attributed to
-                        // a popup painted over this row (the bookmark
-                        // popup, the drive menu, the command-line history
-                        // popup can all sit on top of table rows, and a
-                        // geometry-only check can't tell the two apart,
-                        // since none of them is `state.dialog`). `[..]`
-                        // (`EntryKind::Parent`) and a share list's rows are
-                        // never draggable (F39.6); `drag_start_row`
-                        // additionally guards "at most once per press" and
-                        // the 6pt distance threshold.
-                        let draggable = !is_share_list && entry.kind != EntryKind::Parent;
-                        if drag_start_row(
-                            draggable,
-                            already_fired,
-                            resp.is_pointer_button_down_on(),
-                            drag_distance,
-                        ) {
-                            drag_start = Some(idx);
-                        }
-                    });
-                });
-                // F39.6/Q199/T177: remember that this press already started
-                // a drag, keyed on the press's own origin (see
-                // `fired_for_press` above), so a later row in this same
-                // frame's loop (there can be at most one: a press has one
-                // origin) - or, more to the point, a later *frame* of this
-                // same still-held press - never fires `drag_start_row` a
-                // second time for this press.
-                if drag_start.is_some() {
-                    ui.data_mut(|d| d.insert_temp(drag_fired_key, press_origin));
-                }
-
-                // F46.1/F46.4/T243 (5.25 "`ui/panel_view.rs`", "The empty
-                // area"): after the table body above, the empty part of the
-                // list below the last drawn row, when the rows don't fill
-                // the list - a right-click there is the folder's background
-                // menu (F46.4). `rows_bottom` is derived from
-                // `last_row_bottom` (set inside the row loop above, from
-                // each row's own real `resp.rect`), not from
-                // `compute_page_rows`/`needs_vscroll`'s own row-pitch
-                // arithmetic ("`n` rows need `n * (row_height +
-                // row_spacing) - row_spacing`") this used to use instead.
-                //
-                // ux review round 3 (MINOR 2, T243): the real gap this is
-                // closing is not the pitch arithmetic disagreeing with the
-                // real row bottom - the two were already within ~0.03pt of
-                // each other even before round 1's fix. It is that
-                // `egui_extras` widens each row's selection/cursor *fill*
-                // (its `gapless_rect`) by half the row spacing past
-                // `resp.rect.bottom()` on the way to the next row, so the
-                // fill's real bottom is `resp.rect.bottom() + 0.5 *
-                // row_spacing`. Between two interior rows this never
-                // matters: row `i`'s own (unexpanded) `resp.rect` ends at
-                // some `Y`, row `i + 1`'s starts a full `row_spacing` later
-                // at `Y + row_spacing` (ordinary widget layout - `egui_
-                // extras::layout::StripLayout::add` advances its cursor by
-                // the *full* `item_spacing.y`, only the *fill* is expanded
-                // by half of it on each side), so egui's nearest-widget hit
-                // test - which, absent a direct hit, gives the point to
-                // whichever widget's own `rect` is geometrically closer -
-                // splits that gap at its midpoint, `Y + 0.5 * row_spacing`,
-                // which is exactly where the two rows' fills meet. The
-                // *last* row has nothing below it except the empty area, so
-                // to get that same midpoint "for free" the empty area's own
-                // top edge has to start a full `row_spacing` below the last
-                // row's `resp.rect.bottom()` too - *not* just half of it,
-                // which would put the empty area's own edge closer to that
-                // midpoint than the row is and so still win the tie. Short
-                // of that, a right-click (or even a left-click) anywhere in
-                // the last row's own lower half-gap of highlighted fill hit
-                // the empty area's interact instead of the row's - the
-                // folder's background menu instead of that file's item
-                // menu, and a left click there failing to move the cursor
-                // at all (a real F46.14 regression). With no rows at all,
-                // `last_row_bottom` is `None` (the row loop above never
-                // ran), so this falls back to `body_top`, making the empty
-                // area the whole list body, as F46.1 asks for.
-                let body_top = list_rect.top() + HEADER_HEIGHT + row_spacing;
-                let rows_bottom = last_row_bottom.map_or(body_top, |b| b + row_spacing);
-                // ux review round 3 (MAJOR 1, T243): only build the empty
-                // area at all when the rows don't already fill (or exceed)
-                // the list - i.e. `!needs_scroll`, the same flag computed
-                // above for the table's own scrollbar. When the rows do fill
-                // the list (`needs_scroll` is `true` and the table got its
-                // own scrollbar), rounding in `last_row_bottom` can still
-                // land a point or two *above* `list_rect.bottom()` - e.g. 61
-                // entries, ppp 1.0, window height 653.3 painted a last row
-                // bottom of 621.1 against a list bottom of 621.3 - which
-                // used to build a sliver-thin empty area spanning the full
-                // row width, *including the scrollbar column*, that
-                // F46.1 says must never count as empty area. Gating on
-                // `!needs_scroll` restores the guarantee explicitly (the old,
-                // pre-round-1 pitch-arithmetic formula had it implicitly,
-                // because `needs_vscroll`'s own `n` counted every entry, so
-                // its `rows_bottom` was always far past `list_rect.bottom()`
-                // whenever `needs_scroll` was `true`) instead of relying on
-                // rounding to keep `rows_bottom` short of
-                // `list_rect.bottom()`.
-                if !needs_scroll && rows_bottom < list_rect.bottom() {
-                    let empty_rect = egui::Rect::from_min_max(
-                        egui::pos2(list_rect.left(), rows_bottom.max(body_top)),
-                        egui::pos2(list_rect.right(), list_rect.bottom()),
+                    // F19.5/5.6 "Panel table area" (T51): egui does not clip
+                    // content to a rounded container, so the square corners of
+                    // a row's stripe/cursor fill or the scrollbar thumb in the
+                    // last visible row would poke out past the rounded bottom
+                    // edge. Paint an outside stroke in the canvas colour
+                    // (`palette.background`) over just the bottom band of the
+                    // table area: it covers the slivers between the rounded
+                    // edge and the square corners, and the clip keeps the rest
+                    // of the stroke (outside the table) from being painted. The
+                    // stroke is at least 0.42 * radius wide, which is what
+                    // reaches the sliver's furthest point. The top corners need
+                    // no mask (the header has no fill and the body is clipped
+                    // below it).
+                    //
+                    // *Changed by F27 (T95):* rows paint no hover tint any more
+                    // (`row.set_hovered(false)` above), so there is one less
+                    // fill this mask ever needed to cover.
+                    let r = CONTAINER_RADIUS;
+                    let bottom_band = egui::Rect::from_min_max(
+                        egui::pos2(list_rect.left(), list_rect.bottom() - r as f32),
+                        list_rect.max,
                     );
-                    // `Sense::CLICK`, never `Sense::click()` - the latter
-                    // adds `FOCUSABLE`, and table widgets must not become
-                    // focus-traversal targets (the same 5.19 "Drag out" note
-                    // the table's own `Sense::CLICK | Sense::DRAG` above
-                    // follows). F47 (5.26, T247): a primary click here no
-                    // longer stays the no-op F46.14 left it as - it now
-                    // reports `PanelClick::Background` below, same as
-                    // `secondary_clicked()` already reports a context click.
-                    // `ui.id()` alone would be the same `Id` for both panels
-                    // here (`show`'s own doc comment: "structurally
-                    // identical code in the same order" for both sides, the
-                    // same reason the table itself needs its own `id_salt`
-                    // a few lines above) - salted on `side` too, so the two
-                    // panels' empty-area interactions never clash.
-                    let empty_id = ui.id().with(match side {
-                        Side::Left => "panel_left_context_empty_area",
-                        Side::Right => "panel_right_context_empty_area",
-                    });
-                    let empty_resp = ui.interact(empty_rect, empty_id, egui::Sense::CLICK);
-                    // F47 (5.26): rows and the empty area never both report a
-                    // click in the same frame, because egui gives the press
-                    // to one widget - but guard with `click.is_none()` anyway
-                    // so a row's click always wins if that ever changed.
-                    if empty_resp.clicked() && click.is_none() {
-                        click = Some(PanelClick::Background);
-                    }
-                    if empty_resp.secondary_clicked() {
-                        context_click = Some(ContextClick {
-                            target: ContextTarget::Background,
-                            pos: interact_pos.unwrap_or(empty_rect.center()),
-                            shift: shift_held,
-                        });
-                    }
+                    ui.painter_at(bottom_band).rect_stroke(
+                        list_rect,
+                        egui::CornerRadius::same(r),
+                        egui::Stroke::new(r as f32 / 2.0, palette.background),
+                        egui::StrokeKind::Outside,
+                    );
                 }
-
-                // F19.5/5.6 "Panel table area" (T51): egui does not clip
-                // content to a rounded container, so the square corners of
-                // a row's stripe/cursor fill or the scrollbar thumb in the
-                // last visible row would poke out past the rounded bottom
-                // edge. Paint an outside stroke in the canvas colour
-                // (`palette.background`) over just the bottom band of the
-                // table area: it covers the slivers between the rounded
-                // edge and the square corners, and the clip keeps the rest
-                // of the stroke (outside the table) from being painted. The
-                // stroke is at least 0.42 * radius wide, which is what
-                // reaches the sliver's furthest point. The top corners need
-                // no mask (the header has no fill and the body is clipped
-                // below it).
-                //
-                // *Changed by F27 (T95):* rows paint no hover tint any more
-                // (`row.set_hovered(false)` above), so there is one less
-                // fill this mask ever needed to cover.
-                let r = CONTAINER_RADIUS;
-                let bottom_band = egui::Rect::from_min_max(
-                    egui::pos2(list_rect.left(), list_rect.bottom() - r as f32),
-                    list_rect.max,
-                );
-                ui.painter_at(bottom_band).rect_stroke(
-                    list_rect,
-                    egui::CornerRadius::same(r),
-                    egui::Stroke::new(r as f32 / 2.0, palette.background),
-                    egui::StrokeKind::Outside,
-                );
             });
             strip.cell(|ui| {
                 // F1.14's status line, horizontally centered within the
@@ -1225,7 +1265,126 @@ pub fn show(
         panel_rect,
         drag_start,
         context_click,
+        cancel_connect,
     }
+}
+
+/// F51.2/T270 (5.28, Q324/Q325): draws the Connecting view inside `rect` -
+/// the table area `show` already painted with `palette.list_background` and
+/// the container rounding, unconditionally, before this is ever called (so
+/// this function paints no background of its own) - with a 12 px margin:
+/// the heading (`view.title`, the same text `pending_status` shows on the
+/// status line, in `palette.text`, 2 pt larger than the log's own body text
+/// to actually read as a heading - UX review Finding 80/T274, below), a
+/// clean 8 px below it the scrolling, stick-to-bottom log (one
+/// `<elapsed>  <text>` row per `view.lines`, the time right-aligned in a
+/// column, in `palette.muted_text`, the text in `palette.text`, wrapping
+/// instead of being clipped when a line is too long for the row - UX review
+/// Finding 79/T273), and a clean 8 px below the log a `Cancel` button,
+/// left-aligned, with the same plain `egui::Button` the Find Files window's
+/// own `Stop` button uses (`ui/find_view.rs`). Returns whether `Cancel` was
+/// clicked this frame (`PanelOutput::cancel_connect`'s own doc comment) -
+/// this function itself never touches `AppState` (see the module doc
+/// comment).
+fn connecting_view(
+    ui: &mut Ui,
+    view: &ConnectingView<'_>,
+    palette: &Palette,
+    rect: egui::Rect,
+) -> bool {
+    const MARGIN: f32 = 12.0;
+    const GAP: f32 = 8.0;
+
+    let mut cancel = false;
+    let inner = rect.shrink(MARGIN);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::LEFT)),
+        |ui| {
+            // F19.5 (T51, same reasoning as the table area's own clip
+            // below `ui.shrink_clip_rect(list_rect)` in `show`): confines
+            // everything this closure paints to `inner`, regardless of any
+            // rounding in the height budget just below.
+            ui.shrink_clip_rect(inner);
+
+            // UX review Finding 81/T275: a clean 8 px gap, not 8 px plus
+            // the layout's own default `item_spacing.y` stacked on top (the
+            // spacing egui inserts between every pair of sibling widgets
+            // regardless of any `add_space` already between them) - so each
+            // `add_space` below only makes up the *rest* of `GAP` beyond
+            // that automatic spacing.
+            let item_gap = ui.spacing().item_spacing.y;
+            let extra_gap = (GAP - item_gap).max(0.0);
+
+            // UX review Finding 80/T274: egui resolves an explicit
+            // `RichText::color` before `strong` (`WidgetText::get_text_color`
+            // returns early on `Some(text_color)`, never even looking at
+            // `strong`), so `.strong()` after `.color(palette.text)` painted
+            // nothing different from a plain label - a larger font than the
+            // log's own body text is used instead, to actually read as a
+            // heading.
+            let body_font = TextStyle::Body.resolve(ui.style());
+            ui.label(
+                RichText::new(view.title)
+                    .color(palette.text)
+                    .size(body_font.size + 2.0),
+            );
+            ui.add_space(extra_gap);
+
+            // The `Cancel` button's own height, measured the same way its
+            // real rendered size would be (text height plus button padding,
+            // floored at the theme's minimum interactive size) - reserved
+            // now, before the log's `ScrollArea` is built, so the log never
+            // pushes the button out of `inner`.
+            let button_text_h = ui.text_style_height(&TextStyle::Button);
+            let button_h = (button_text_h + 2.0 * ui.spacing().button_padding.y)
+                .max(ui.spacing().interact_size.y);
+            let log_h = (ui.available_height() - GAP - button_h).max(0.0);
+
+            // F51.2: the time column is as wide as this frame's widest
+            // elapsed text, so every row's time lines up on the right
+            // regardless of how many digits it has (`0.4 s` vs `12.0 s`).
+            let row_h = ui.text_style_height(&TextStyle::Body);
+            let time_col_w = view
+                .lines
+                .iter()
+                .map(|line| measure_text(ui, &format_line(line).0, body_font.clone()))
+                .fold(0.0_f32, f32::max);
+
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .max_height(log_h)
+                .show(ui, |ui| {
+                    for line in view.lines {
+                        let (time, text) = format_line(line);
+                        // UX review Finding 79/T273: a plain
+                        // `ui.horizontal` + `colored_label` left egui's
+                        // default `TextWrapMode::Extend` in effect, so a
+                        // long line (e.g. an SSH host-key fingerprint) was
+                        // silently clipped by the `ScrollArea`'s own clip
+                        // rect instead of wrapping - `Layout::left_to_right
+                        // (Align::Min)` plus a wrapping `Label` lets it wrap
+                        // onto extra rows within the row's available width
+                        // instead.
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                            ui.allocate_ui(egui::vec2(time_col_w, row_h), |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.colored_label(palette.muted_text, time);
+                                });
+                            });
+                            ui.add(Label::new(RichText::new(text).color(palette.text)).wrap());
+                        });
+                    }
+                });
+
+            ui.add_space(extra_gap);
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        },
+    );
+    cancel
 }
 
 /// F20.2/F20.4/F20.5 (T61, 5.8 "Drive menu popup"): draws one panel's drive
@@ -3255,6 +3414,7 @@ mod tests {
                             palette,
                             icons: icons.as_deref_mut(),
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -4611,6 +4771,7 @@ mod tests {
                         palette: &test_palette(),
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
                 consumed_height = ui.min_rect().height();
@@ -4685,6 +4846,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -4885,6 +5047,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -4967,6 +5130,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -5047,6 +5211,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -5570,6 +5735,7 @@ mod tests {
                         palette: &test_palette(),
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -5644,6 +5810,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -5730,6 +5897,7 @@ mod tests {
                             palette: &test_palette(),
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                     page_rows = out.page_rows;
@@ -5789,6 +5957,7 @@ mod tests {
                             palette: &test_palette(),
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                     consumed_height = ui.min_rect().height();
@@ -5874,6 +6043,7 @@ mod tests {
             palette: &palette,
             icons: None,
             drop_target: false,
+            connecting: None,
         };
 
         fn secondary_click_input(pos: egui::Pos2) -> egui::RawInput {
@@ -6019,6 +6189,7 @@ mod tests {
             palette: &palette,
             icons: None,
             drop_target: false,
+            connecting: None,
         };
 
         fn primary_click_input(pos: egui::Pos2) -> egui::RawInput {
@@ -6160,6 +6331,7 @@ mod tests {
                 palette: &palette,
                 icons: None,
                 drop_target: false,
+                connecting: None,
             };
 
             // Settle `scroll_to_row`'s animated scroll (see
@@ -6273,6 +6445,7 @@ mod tests {
                             palette: &palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -6490,6 +6663,39 @@ mod tests {
         shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
     }
 
+    /// Code review MINOR 5/T270: the colour of the first `Shape::Text` shape
+    /// whose text is exactly `text` *and* whose own position lies inside
+    /// `rect` - unlike [`text_color`], which returns the first match
+    /// anywhere, this disambiguates two shapes that happen to paint the
+    /// same string (e.g. the Connecting view's heading and the F23.3 status
+    /// line below the table, which share `view.title`'s text while a
+    /// network read is pending) by where each one is actually painted.
+    fn text_color_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        rect: egui::Rect,
+    ) -> Option<egui::Color32> {
+        fn walk(shape: &egui::Shape, text: &str, rect: egui::Rect) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
+                {
+                    text_shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text, rect))
+    }
+
     /// The screen-space *ink* bounds (`TextShape::visual_bounding_rect`, i.e.
     /// the galley's glyph mesh bounds offset by the shape's position) of the
     /// first `Shape::Text` whose text is exactly `text`, or `None`. Unlike
@@ -6507,6 +6713,124 @@ mod tests {
             }
         }
         shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Like [`text_rect`], but only considers a `Shape::Text` whose own
+    /// position lies inside `rect` - the same disambiguation
+    /// [`text_color_in_rect`] above uses for colour (e.g. the Connecting
+    /// view's heading vs. the F23.3 status line below the table, which
+    /// share the same string), applied to the galley's own layout box
+    /// instead.
+    fn text_rect_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        rect: egui::Rect,
+    ) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str, rect: egui::Rect) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
+                {
+                    Some(egui::Rect::from_min_size(
+                        text_shape.pos,
+                        text_shape.galley.size(),
+                    ))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text, rect))
+    }
+
+    /// The font size (`FontId::size`) of the first `Shape::Text` shape
+    /// whose text is exactly `text`, read from its galley's first section -
+    /// the same lookup [`text_color`] above does for colour.
+    fn text_font_size(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<f32> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => text_shape
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.font_id.size),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Like [`text_font_size`], but only considers a `Shape::Text` whose own
+    /// position lies inside `rect` - the same disambiguation
+    /// [`text_color_in_rect`] above uses for colour.
+    fn text_font_size_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        rect: egui::Rect,
+    ) -> Option<f32> {
+        fn walk(shape: &egui::Shape, text: &str, rect: egui::Rect) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
+                {
+                    text_shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.font_id.size)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text, rect))
+    }
+
+    /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting) that
+    /// fully contains `inner`, with no fill-colour filter - used to find the
+    /// Cancel button's own painted frame from its label text's rect (UX
+    /// review Finding 81/T275 regression coverage), since the frame always
+    /// sits a little outside its own label for the button's padding. Unlike
+    /// [`tightest_containing_rect`] below, this is not Windows-only, since
+    /// it does not need a fill colour to disambiguate candidates.
+    fn smallest_containing_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, inner: egui::Rect, best: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner) {
+                        let better = match best {
+                            Some(b) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some(candidate);
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
     }
 
     /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting) that
@@ -6929,6 +7253,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
                 calling_ui_color = Some(ui.visuals().selection.stroke.color);
@@ -7266,6 +7591,7 @@ mod tests {
                         palette: &test_palette(),
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
                 consumed_height = ui.min_rect().height();
@@ -7440,6 +7766,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -8051,6 +8378,7 @@ mod tests {
                                 palette: &palette,
                                 icons: None,
                                 drop_target: false,
+                                connecting: None,
                             },
                         );
                     });
@@ -8162,6 +8490,7 @@ mod tests {
                             palette: &palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                     calling_ui_visuals = Some(ui.visuals().clone());
@@ -8261,6 +8590,7 @@ mod tests {
                 palette: &palette,
                 icons: None,
                 drop_target: false,
+                connecting: None,
             };
 
             let mut input = windowed_input();
@@ -8360,6 +8690,7 @@ mod tests {
                         palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 ));
             });
@@ -8700,6 +9031,7 @@ mod tests {
                         palette,
                         icons: Some(cache),
                         drop_target: false,
+                        connecting: None,
                     },
                 ));
             });
@@ -10210,6 +10542,7 @@ mod tests {
                             palette: &palette,
                             icons: Some(cache),
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                     expected_fill = ui.visuals().selection.bg_fill;
@@ -10338,6 +10671,7 @@ mod tests {
                             palette: &palette,
                             icons: Some(cache),
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -10414,6 +10748,7 @@ mod tests {
                             palette,
                             icons: icons.as_deref_mut(),
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                     expected_fill = ui.visuals().selection.bg_fill;
@@ -11174,6 +11509,7 @@ mod tests {
                         palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -11457,6 +11793,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -11592,6 +11929,7 @@ mod tests {
                             palette,
                             icons: Some(cache),
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -11984,6 +12322,7 @@ mod tests {
                             palette: &palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -12072,6 +12411,7 @@ mod tests {
                             palette: &palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -12412,6 +12752,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -12468,6 +12809,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -12536,6 +12878,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -12628,6 +12971,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -12759,6 +13103,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -12864,6 +13209,7 @@ mod tests {
                             palette: &palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -12985,6 +13331,7 @@ mod tests {
                         palette: &palette,
                         icons: None,
                         drop_target: false,
+                        connecting: None,
                     },
                 );
             });
@@ -13115,6 +13462,7 @@ mod tests {
                             palette,
                             icons: None,
                             drop_target: false,
+                            connecting: None,
                         },
                     );
                 });
@@ -13312,6 +13660,713 @@ mod tests {
             !texts.iter().any(|t| t == REMOTE_COMBO_LABEL),
             "DriveSelector::Buttons has no combo box at all, so it should \
              never paint {REMOTE_COMBO_LABEL:?}, got {texts:?}"
+        );
+    }
+
+    // F51.2/T270 (5.28, Q322/Q324/Q325): the Connecting view itself, driven
+    // straight through `show`/`PanelChrome::connecting` with a plain,
+    // hand-built `ConnectingView` fixture - no `AppState`/networking is
+    // needed at all, since `ConnectingView`'s own fields are already a
+    // read-only, fully-public snapshot (`connecting_view`'s own doc
+    // comment). The Cancel-click-through-`AppState` and Esc/Tab end-to-end
+    // behaviour (F51.4/F51.8) are covered separately, through a real
+    // pending connect, in `ui/mod.rs`'s own `t270_connecting_view_tests`.
+
+    use crate::connecting::ConnectLine;
+
+    /// Every position (walking into `Shape::Vec` nesting, same as
+    /// [`text_rect`]) a `Shape::Text` shape whose text is exactly `text` is
+    /// painted at - unlike `text_rect`, which only reports the first match,
+    /// this is for text that may legitimately be painted more than once
+    /// (e.g. two panels built with the same fixture names) and the caller
+    /// cares about *where*, not just *whether*.
+    fn text_positions(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Pos2> {
+        fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    out.push(text_shape.pos);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, text, &mut out);
+        }
+        out
+    }
+
+    /// Every `ClippedShape::clip_rect` a `Shape::Text` shape whose text is
+    /// exactly `text` was actually painted with (walking into `Shape::Vec`
+    /// nesting, via [`flat_shapes`]) - used below to check that a specific,
+    /// named shape (not every shape `show` happens to paint, which also
+    /// includes the path header/status line built outside this function's
+    /// own clip - those are bounded by the real app's `CentralPanel`/
+    /// `Ui::columns` instead, not by this test's own plain `ui.allocate_ui`)
+    /// is confined to a given rect.
+    fn text_clip_rects(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Rect> {
+        flat_shapes(shapes)
+            .into_iter()
+            .filter_map(|(clip, shape)| match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(clip),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Code review MINOR 4/T270: the same lookup as [`text_clip_rects`],
+    /// further narrowed to shapes whose own painted position lies inside
+    /// `area` - needed for the heading specifically, since its text
+    /// (`view.title`) is deliberately the same string the F23.3 status line
+    /// below the table shows while a network read is pending, and that
+    /// status line's own copy, in this test module's plain `ui.allocate_ui`
+    /// harness (unlike the real app's `CentralPanel`), is painted with no
+    /// clip at all - [`text_clip_rects`]'s own doc comment above notes the
+    /// same harness limitation. Restricting to shapes positioned inside the
+    /// view's own table-area rect picks out the real heading unambiguously.
+    fn text_clip_rects_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        area: egui::Rect,
+    ) -> Vec<egui::Rect> {
+        flat_shapes(shapes)
+            .into_iter()
+            .filter_map(|(clip, shape)| match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && area.contains(text_shape.pos) =>
+                {
+                    Some(clip)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// F51.2 (T270): with the active (Left) panel's `connecting` set, the
+    /// table cell draws the view instead of `TableBuilder` - inside Left's
+    /// own table-area rect, the heading, a log line's own text and its
+    /// `0.0 s`-style time, and `Cancel` are all painted, and *no* old file
+    /// name is; the Right panel, built right alongside it with no
+    /// `connecting` of its own (`ui.columns(2, ..)`, the same split `ui/
+    /// mod.rs::frame` itself uses for the two real panels), still shows its
+    /// own file names in its own table-area rect. Both panels are built
+    /// from `panel_with_files(2)`, deliberately with the *same* file names
+    /// on both sides (`f000`/`f001`) - what this proves is *where* a name
+    /// is (or is not) painted, not that the two panels' own names differ.
+    #[test]
+    fn connecting_view_replaces_only_the_shown_sides_table_with_no_old_rows() {
+        let (_left_dir, left_panel) = panel_with_files(2);
+        let (_right_dir, right_panel) = panel_with_files(2);
+        let palette = test_palette();
+        let title = "Connecting to \\\\srv\\share...";
+        let lines = vec![
+            ConnectLine {
+                at: Duration::ZERO,
+                text: "Opening \\\\srv\\share...".to_string(),
+            },
+            ConnectLine {
+                at: Duration::from_millis(400),
+                text: "Connected.".to_string(),
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            ui.columns(2, |columns| {
+                let _ = show(
+                    &mut columns[0],
+                    &left_panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
+                        pending: Some(title),
+                        shown_path: &left_panel.path.display().to_string(),
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                        connecting: Some(ConnectingView {
+                            title,
+                            lines: &lines,
+                        }),
+                    },
+                );
+                let _ = show(
+                    &mut columns[1],
+                    &right_panel,
+                    Side::Right,
+                    false,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
+                        pending: None,
+                        shown_path: &right_panel.path.display().to_string(),
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                        connecting: None,
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        let table_rects = table_area_rects(&output.shapes, &palette);
+        assert_eq!(
+            table_rects.len(),
+            2,
+            "both panels should paint their own table-area fill, got {table_rects:?}"
+        );
+        let left_rect = *table_rects
+            .iter()
+            .min_by(|a, b| a.left().total_cmp(&b.left()))
+            .expect("sanity: at least one table-area rect");
+        let right_rect = *table_rects
+            .iter()
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .expect("sanity: at least one table-area rect");
+
+        let in_left = |text: &str| {
+            text_positions(&output.shapes, text)
+                .iter()
+                .any(|p| left_rect.contains(*p))
+        };
+        let in_right = |text: &str| {
+            text_positions(&output.shapes, text)
+                .iter()
+                .any(|p| right_rect.contains(*p))
+        };
+
+        assert!(
+            in_left(title),
+            "the heading should be painted inside Left's table-area rect"
+        );
+        assert!(
+            in_left("Opening \\\\srv\\share..."),
+            "a log line's own text should be painted inside Left's table-area rect"
+        );
+        assert!(
+            in_left("0.0 s"),
+            "the first line's \"0.0 s\"-style time should be painted inside \
+             Left's table-area rect"
+        );
+        assert!(
+            in_left("Cancel"),
+            "the Cancel button's label should be painted inside Left's \
+             table-area rect"
+        );
+        assert!(
+            !in_left("f000") && !in_left("f001"),
+            "no old file name should be painted inside Left's table-area \
+             rect while the view is shown"
+        );
+        assert!(
+            in_right("f000") || in_right("f001"),
+            "Right's table-area rect should still show its own file names"
+        );
+    }
+
+    /// F51.2/Q324 (T270): the Connecting view's background rect (the
+    /// `list_background` fill with the container radius) is exactly the
+    /// table area's own rect from a normal render of the same panel size -
+    /// not an overlay of a different size. Rendered at a fixed, identical
+    /// `ui.allocate_ui` size both times, on two independent contexts.
+    #[test]
+    fn connecting_views_background_rect_is_exactly_the_plain_table_areas_rect() {
+        let (_dir, panel) = panel_with_files(5);
+        let palette = test_palette();
+        let size = egui::vec2(400.0, 400.0);
+
+        let ctx_plain = egui::Context::default();
+        let mut plain_out = ctx_plain.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(size, |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
+                        pending: None,
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                        connecting: None,
+                    },
+                );
+            });
+        });
+        plain_out.textures_delta.clear();
+        let plain_rects = table_area_rects(&plain_out.shapes, &palette);
+        assert_eq!(plain_rects.len(), 1, "sanity: exactly one table area");
+
+        let title = "Connecting to srv...";
+        let lines = vec![ConnectLine {
+            at: Duration::ZERO,
+            text: "Opening srv...".to_string(),
+        }];
+        let ctx_connecting = egui::Context::default();
+        let mut connecting_out = ctx_connecting.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(size, |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
+                        pending: Some(title),
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                        connecting: Some(ConnectingView {
+                            title,
+                            lines: &lines,
+                        }),
+                    },
+                );
+            });
+        });
+        connecting_out.textures_delta.clear();
+        let connecting_rects = table_area_rects(&connecting_out.shapes, &palette);
+        assert_eq!(connecting_rects.len(), 1, "sanity: exactly one table area");
+
+        assert_eq!(
+            plain_rects[0], connecting_rects[0],
+            "the Connecting view's background rect must be exactly the plain \
+             table area's own rect at the same panel size"
+        );
+    }
+
+    /// F51.2/Q325 (T270): with 100 log lines, every named view shape
+    /// actually painted this frame (`Cancel`, the heading, and whichever
+    /// `step N` rows are visible) stays clipped inside Left's own
+    /// `panel_rect` (F19.5's existing clip-to-area guarantee, extended here
+    /// to the view itself - the `ScrollArea`'s own `max_height` plus this
+    /// function's own `shrink_clip_rect(inner)`), and the newest (last)
+    /// line's own text is painted (stick-to-bottom, Q325 - with 100 lines
+    /// in a short panel, only the tail can possibly be visible).
+    #[test]
+    fn connecting_view_with_100_lines_stays_clipped_and_shows_the_newest_line() {
+        let (_dir, panel) = panel_with_files(2);
+        let palette = test_palette();
+        let title = "Connecting to srv...";
+        let lines: Vec<ConnectLine> = (0..100)
+            .map(|i| ConnectLine {
+                at: Duration::from_millis(i as u64 * 50),
+                text: format!("step {i}"),
+            })
+            .collect();
+
+        // Several passes on the same `egui::Context` (`show_until_scroll_
+        // settles`'s own reason, just above the T51 clip tests, applies
+        // here too): the log's `ScrollArea::stick_to_bottom` only commits to
+        // the bottom-most offset once it has a previous frame's content
+        // height to compare against, so the very first pass can still show
+        // the *top* of a 100-line log rather than its newest, bottom line.
+        let ctx = egui::Context::default();
+        let mut panel_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        for _ in 0..5 {
+            output.textures_delta.clear();
+            output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                    let out = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView {
+                                title,
+                                lines: &lines,
+                            }),
+                        },
+                    );
+                    panel_rect = out.panel_rect;
+                });
+            });
+        }
+        output.textures_delta.clear();
+
+        // Checked by name (`Cancel` and the newest line - both unique to
+        // the view, unlike the heading, whose text is deliberately the same
+        // as the F23.3 status line's own, below the table, so a plain text
+        // match can't tell the two apart) - not literally every shape
+        // `show` happens to paint this frame, since the path header/status
+        // line built outside this function's own clip calls are bounded by
+        // the real app's `CentralPanel`/`Ui::columns` instead, not by this
+        // test's own plain `ui.allocate_ui` harness.
+        let inside = |clip: egui::Rect| {
+            clip.left() >= panel_rect.left() - 0.5
+                && clip.right() <= panel_rect.right() + 0.5
+                && clip.top() >= panel_rect.top() - 0.5
+                && clip.bottom() <= panel_rect.bottom() + 0.5
+        };
+
+        let cancel_clips = text_clip_rects(&output.shapes, "Cancel");
+        assert!(
+            !cancel_clips.is_empty(),
+            "expected \"Cancel\" to be painted at least once"
+        );
+        for clip in cancel_clips {
+            assert!(
+                inside(clip),
+                "\"Cancel\" is clipped to {clip:?}, outside Left's panel \
+                 rect {panel_rect:?}"
+            );
+        }
+
+        // Code review MINOR 4/T270: every `step N` line this frame actually
+        // painted, not just the newest - the `ScrollArea` only paints the
+        // rows within its own viewport (an off-screen row's `Label` skips
+        // painting it at all, rather than emitting a shape clipped to
+        // nothing), so most of the 100 lines are never painted this frame
+        // and are rightly skipped here, but every one that is painted must
+        // still stay within Left's panel rect.
+        for i in 0..100 {
+            let text = format!("step {i}");
+            for clip in text_clip_rects(&output.shapes, &text) {
+                assert!(
+                    inside(clip),
+                    "{text:?} is clipped to {clip:?}, outside Left's panel \
+                     rect {panel_rect:?}"
+                );
+            }
+        }
+
+        // The heading, too - but picked out by [`text_clip_rects_in_rect`],
+        // restricted to the table-area rect, since a plain text match
+        // (`text_clip_rects`) would also catch the status line's own
+        // unclipped copy of the same string in this bare `ui.allocate_ui`
+        // harness (the comment just above), which would otherwise fail
+        // this check for a reason that has nothing to do with the view
+        // itself.
+        let table_area = {
+            let mut rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+        let heading_clips = text_clip_rects_in_rect(&output.shapes, title, table_area);
+        assert!(
+            !heading_clips.is_empty(),
+            "expected the heading {title:?} to be painted inside the table area"
+        );
+        for clip in heading_clips {
+            assert!(
+                inside(clip),
+                "the heading {title:?} is clipped to {clip:?}, outside \
+                 Left's panel rect {panel_rect:?}"
+            );
+        }
+
+        assert!(
+            collect_texts(&output.shapes).iter().any(|t| t == "step 99"),
+            "the newest (last) line's own text should be painted \
+             (stick-to-bottom)"
+        );
+    }
+
+    /// F51.2 (T270): in both built-in themes, the heading uses
+    /// `palette.text` and a log line's time uses `palette.muted_text` -
+    /// a colour check on the actually painted text shapes, not just on the
+    /// `Palette` value itself.
+    #[test]
+    fn heading_and_time_colours_match_the_palette_in_both_built_in_themes() {
+        let (_dir, panel) = panel_with_files(1);
+
+        for (name, theme) in [("Light", &LIGHT), ("Dark", &DARK)] {
+            let palette = Palette::from(theme);
+            let title = "Connecting to srv...";
+            let lines = vec![ConnectLine {
+                at: Duration::from_millis(400),
+                text: "Connected.".to_string(),
+            }];
+
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(400.0, 400.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView {
+                                title,
+                                lines: &lines,
+                            }),
+                        },
+                    );
+                });
+            });
+            output.textures_delta.clear();
+
+            // Code review MINOR 5/T270: `pending` is `Some(title)`, so the
+            // F23.3 status line below the table paints the very same
+            // string as the heading - find the heading specifically by its
+            // position inside the table-area rect, rather than trusting
+            // that the heading happens to paint first.
+            let table_rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(table_rects.len(), 1, "sanity: exactly one table area");
+            let table_area = table_rects[0];
+
+            assert_eq!(
+                text_color_in_rect(&output.shapes, title, table_area),
+                Some(palette.text),
+                "{name}: the heading should use palette.text"
+            );
+            assert_eq!(
+                text_color(&output.shapes, "0.4 s"),
+                Some(palette.muted_text),
+                "{name}: the log line's time should use palette.muted_text"
+            );
+        }
+    }
+
+    /// UX review Finding 79/T273: a log line too long for the row's
+    /// available width (e.g. an SSH host-key fingerprint line) must wrap
+    /// onto additional rows, not get silently clipped mid-glyph by the
+    /// `ScrollArea`'s own clip rect. Checked by comparing the painted text
+    /// shape's own ink height against a single row's height
+    /// (`ui.text_style_height(&TextStyle::Body)`, the same measure
+    /// `connecting_view` itself uses for `row_h`): a clipped single line
+    /// would keep that one-line height (just losing width to the clip),
+    /// while a wrapped line's galley is genuinely taller, spanning more
+    /// than one visual row.
+    #[test]
+    fn connecting_view_wraps_a_long_log_line_instead_of_clipping_it() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+        let title = "Connecting to srv...";
+        let long_text = "ssh-ed25519 SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/+abcdefghijklmnopqrstuvwxyz (and 1 more address)".to_string();
+        let lines = vec![ConnectLine {
+            at: Duration::ZERO,
+            text: long_text.clone(),
+        }];
+
+        let ctx = egui::Context::default();
+        let mut row_h = 0.0_f32;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                row_h = ui.text_style_height(&TextStyle::Body);
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
+                        pending: Some(title),
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                        connecting: Some(ConnectingView {
+                            title,
+                            lines: &lines,
+                        }),
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        let rect = text_rect(&output.shapes, &long_text)
+            .expect("the long line's own full text should be painted (not truncated)");
+        assert!(
+            rect.height() > row_h * 1.5,
+            "a long log line should wrap onto more than one row (height \
+             {}) instead of being clipped to a single row's height ({row_h})",
+            rect.height()
+        );
+    }
+
+    /// UX review Findings 80/81 (T274/T275), regression coverage: the
+    /// heading's painted font size is exactly the log's own body text size
+    /// plus 2.0 pt (Finding 80 - large enough to actually read as a
+    /// heading, since `.strong()` after `.color(palette.text)` paints no
+    /// differently from a plain label), and the view's `GAP` (8 px) is a
+    /// *clean* 8 px, not that plus the layout's own default
+    /// `item_spacing.y` stacked on top of it (Finding 81) - checked both
+    /// from the heading down to the log's first row, and from the log's
+    /// last row down to the `Cancel` button's own painted frame (its
+    /// outer rect, not its text rect, which sits inside the button's own
+    /// padding and would understate the gap).
+    #[test]
+    fn connecting_view_heading_size_and_row_gaps_match_the_spec() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+        let title = "Connecting to srv...";
+        let lines = vec![
+            ConnectLine {
+                at: Duration::from_millis(100),
+                text: "first line".to_string(),
+            },
+            ConnectLine {
+                at: Duration::from_millis(200),
+                text: "second line".to_string(),
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        saved_password_keys: &HashSet::new(),
+                        pending: Some(title),
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                        connecting: Some(ConnectingView {
+                            title,
+                            lines: &lines,
+                        }),
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        // Finding 80: disambiguated from the F23.3 status line's own
+        // unclipped copy of the same string by restricting to the table
+        // area, the same way `heading_and_time_colours_match_the_palette_
+        // in_both_built_in_themes` above does for colour.
+        let table_area = {
+            let mut rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+        let heading_size = text_font_size_in_rect(&output.shapes, title, table_area)
+            .expect("the heading should be painted inside the table area");
+        let body_size = text_font_size(&output.shapes, "first line")
+            .expect("the first log line's own text should be painted");
+        assert!(
+            (heading_size - (body_size + 2.0)).abs() < 0.01,
+            "the heading's font size {heading_size} should be the body \
+             text's own size {body_size} plus 2.0"
+        );
+
+        // Finding 81: a clean 8 px gap from the heading down to the first
+        // row, and from the last row down to the Cancel button's own
+        // frame.
+        let heading_rect = text_rect_in_rect(&output.shapes, title, table_area)
+            .expect("the heading should be painted inside the table area");
+        let first_row_rect =
+            text_rect(&output.shapes, "first line").expect("the first line should be painted");
+        let last_row_rect =
+            text_rect(&output.shapes, "second line").expect("the second line should be painted");
+        let cancel_text_rect =
+            text_rect(&output.shapes, "Cancel").expect("the Cancel button should be painted");
+        let cancel_frame_rect = smallest_containing_rect(&output.shapes, cancel_text_rect)
+            .expect("the Cancel button should paint its own frame rect");
+
+        let heading_to_first_row = first_row_rect.top() - heading_rect.bottom();
+        assert!(
+            (heading_to_first_row - 8.0).abs() <= 0.5,
+            "expected an 8 px gap from the heading to the first log row, \
+             got {heading_to_first_row} (heading {heading_rect:?}, first \
+             row {first_row_rect:?})"
+        );
+
+        let last_row_to_button = cancel_frame_rect.top() - last_row_rect.bottom();
+        assert!(
+            (last_row_to_button - 8.0).abs() <= 0.5,
+            "expected an 8 px gap from the last log row to the Cancel \
+             button's own frame, got {last_row_to_button} (last row \
+             {last_row_rect:?}, button frame {cancel_frame_rect:?})"
         );
     }
 }

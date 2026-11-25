@@ -25097,7 +25097,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     same panel immediately retries the same share after its own cancel; fixed during review as
     part of this task rather than filed separately, since it was within T269's own diff.
 
-- [ ] T270 (F51): The Connecting view in the panel, the Cancel button, Esc, and KEY_HELP (F51.2,
+- [x] T270 (F51): The Connecting view in the panel, the Cancel button, Esc, and KEY_HELP (F51.2,
   F51.4, F51.8, F51.11; Q322, Q324, Q325).
   - Files:
     - `src/ui/panel_view.rs` (`PanelChrome::connecting`, `PanelOutput::cancel_connect`, a private
@@ -25133,6 +25133,31 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     - KEY_HELP's coverage test passes with the new row.
   - Needs the ux-reviewer's `VERDICT: APPROVE`.
   Deps: T269.
+  - **Done.** `PanelChrome` gained `connecting`; `PanelOutput` gained `cancel_connect`. `show`'s
+    table cell draws a new private `connecting_view` (heading at body+2pt, 8px gaps, a
+    stick-to-bottom scrolling log with wrapping lines and a right-aligned time column in
+    `palette.muted_text`, then `Cancel`) inside the exact table-area rect when `connecting` is
+    `Some`, else the original `TableBuilder` path unchanged. `src/ui/keys.rs` gained a pure
+    `map_connecting_escape` (kept out of `map_key` deliberately, since `map_key` has no `AppState`
+    access) wired into both `handle_panel_keyboard` and `handle_command_line_keyboard`'s Esc paths
+    in `src/ui/mod.rs`: empty command line cancels at once, non-empty clears first (second Esc
+    then cancels). `key_help.rs` gained F51.11's row as `Chords::Unchecked` (context-dependent,
+    like the file's other such rows). All 9 required scenarios covered. Ux-review (3 full passes)
+    found and fixed one MAJOR (long log lines were clipped mid-glyph with no wrap - rewritten to a
+    wrapping `Label`) and two MINOR UX polish items (heading had no real emphasis since `.strong()`
+    is a no-op after an explicit `.color()`; gaps were ~11px/~3px instead of a clean 8px) - see
+    `docs/UX_REVIEW.md` #79/#80/#81 (T273-T275), now resolved. Code review (2 rounds) found and
+    fixed: a test fixture's `unreachable!()` producing panic noise on every run; missing coverage
+    for the command-line-focused Esc path; a 100-line clip test and a theme-colour test that could
+    pass without checking the right shape; `set_clip_rect` replacing rather than intersecting the
+    parent's clip. Tester independently re-verified all of the above through the real input path
+    (a real click on the real Cancel rect, real `Event::Key`/`Event::Text` for Esc, a real KEY_HELP
+    viewport scroll) rather than calling internals directly, with each probe's discriminating power
+    confirmed by reverting the relevant fix and watching it fail. `cargo build`/`test`/
+    `clippy -D warnings`/`fmt --check` clean. Two low-priority UX follow-ups were filed but
+    deliberately left open, not part of this task: #82/T276 (Cancel's position shifts down as
+    lines accumulate) and #83/T277 (a pre-existing, unrelated status-line wrapping glitch at the
+    minimum window width).
 
 - [ ] T271 (F51): Rendering check of the Connecting view (F51.2; Q324, Q325).
   - Render offscreen to PNG files under the scratchpad (a headless GPU context or a software

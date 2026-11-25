@@ -166,6 +166,44 @@ fn text_position(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<eg
     out
 }
 
+/// Like [`text_position`], but for text that is *not* unique across the
+/// whole table (several sections, including, since F51.11/T270, `Panels`
+/// itself, have their own `Esc` row) - returns the painted position closest
+/// below `min_y`, so a caller stepping down through one section's own rows
+/// in order (as `quick_search_section_rows_render_with_correct_key_action_
+/// pairing` does, passing the previous row's own `y`) always finds *that*
+/// section's row, never an identically-labelled row from an earlier
+/// section.
+fn text_position_after(
+    shapes: &[egui::epaint::ClippedShape],
+    text: &str,
+    min_y: f32,
+) -> Option<egui::Pos2> {
+    fn walk(shape: &egui::Shape, text: &str, min_y: f32, out: &mut Option<egui::Pos2>) {
+        match shape {
+            egui::Shape::Text(text_shape) => {
+                if text_shape.galley.job.text == text
+                    && text_shape.pos.y > min_y
+                    && out.is_none_or(|current| text_shape.pos.y < current.y)
+                {
+                    *out = Some(text_shape.pos);
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    walk(s, text, min_y, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for clipped in shapes {
+        walk(&clipped.shape, text, min_y, &mut out);
+    }
+    out
+}
+
 fn is_painted(shapes: &[egui::epaint::ClippedShape], text: &str) -> bool {
     text_position(shapes, text).is_some()
 }
@@ -506,9 +544,13 @@ fn quick_search_section_rows_render_with_correct_key_action_pairing() {
 
     let mut previous_y = title_pos.y;
     for (keys, action) in rows {
-        let key_pos = text_position(&shapes, keys)
+        // `text_position_after` (not plain `text_position`): `Esc` is no
+        // longer unique to this section once Panels gets its own F51.11
+        // row above it, so the plain "first match anywhere" lookup would
+        // find that earlier row instead of this section's own.
+        let key_pos = text_position_after(&shapes, keys, previous_y)
             .unwrap_or_else(|| panic!("expected key label {keys:?} to be painted"));
-        let action_pos = text_position(&shapes, action)
+        let action_pos = text_position_after(&shapes, action, previous_y)
             .unwrap_or_else(|| panic!("expected action {action:?} to be painted"));
         assert!(
             key_pos.y > previous_y,

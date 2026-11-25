@@ -2483,6 +2483,9 @@ impl CommanderApp {
                             // `drop_hover` computed above, before the panels
                             // were built.
                             drop_target: self.drop_hover == Some(Side::Left),
+                            // F51.1/F51.2/T270 (5.28): `Some` once this
+                            // side's pending request has the view latched.
+                            connecting: self.state.connecting_view(Side::Left),
                         },
                     );
                     let right_out = panel_view::show(
@@ -2517,6 +2520,7 @@ impl CommanderApp {
                             }),
                             icons: Some(&mut self.icons),
                             drop_target: self.drop_hover == Some(Side::Right),
+                            connecting: self.state.connecting_view(Side::Right),
                         },
                     );
                     (left_out, right_out)
@@ -2553,6 +2557,17 @@ impl CommanderApp {
         // the hit test just above (before these panels were built) actually
         // used.
         self.panel_rects = [Some(left_out.panel_rect), Some(right_out.panel_rect)];
+
+        // F51.4/T270 (5.28, Q322): the `Cancel` button's own click, if any -
+        // a no-op on the side with no Connecting view shown
+        // (`AppState::cancel_connect`'s own return value is not needed
+        // here, same as `Command::CancelConnect`'s own dispatch arm).
+        if left_out.cancel_connect {
+            self.state.cancel_connect(Side::Left);
+        }
+        if right_out.cancel_connect {
+            self.state.cancel_connect(Side::Right);
+        }
 
         // F20.4/F20.5 (T61): the drive menu's own clicks. Applied before the
         // row clicks below, so a click on a row outside the menu closes the
@@ -6515,7 +6530,28 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                     let key = *key;
                     let physical_key = *physical_key;
                     let modifiers = *modifiers;
-                    if state.search.is_some() {
+                    if let Some(cmd) = keys::map_connecting_escape(
+                        key,
+                        modifiers,
+                        state.connecting_view(state.active).is_some(),
+                        state.command_line.is_empty(),
+                    ) {
+                        // F51.8/Q322 (T270): a bare Esc, with the active
+                        // panel's Connecting view shown and the command
+                        // line already empty, cancels at once.
+                        state.dispatch(cmd);
+                        false
+                    } else if state.connecting_view(state.active).is_some()
+                        && key == egui::Key::Escape
+                        && modifiers.is_none()
+                    {
+                        // F51.8/F12.5: the command line still has text -
+                        // Esc clears it first, as today, and the view
+                        // stays shown; a second Esc (command line now
+                        // empty) cancels via the branch just above.
+                        state.command_line.clear();
+                        false
+                    } else if state.search.is_some() {
                         if let Some(cmd) = keys::map_search_key(key, modifiers) {
                             state.dispatch(cmd);
                             false
@@ -7037,7 +7073,24 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
                                     }
                                 }
                                 keys::CommandLineEnterEscAction::Escape => {
-                                    state.command_line.clear();
+                                    // F51.8/Q322 (T270): with the active
+                                    // panel's Connecting view shown and the
+                                    // command line already empty, Esc
+                                    // cancels right away instead of the
+                                    // ordinary no-op clear; with text still
+                                    // there, F12.5's "clear first" rule
+                                    // keeps priority (a later, second Esc
+                                    // then cancels, once empty).
+                                    if let Some(cmd) = keys::map_connecting_escape(
+                                        key,
+                                        modifiers,
+                                        state.connecting_view(state.active).is_some(),
+                                        state.command_line.is_empty(),
+                                    ) {
+                                        state.dispatch(cmd);
+                                    } else {
+                                        state.command_line.clear();
+                                    }
                                     surrender_focus = true;
                                 }
                             }
@@ -43947,5 +44000,420 @@ mod mark_group_keyboard_tests {
             texts.iter().any(|t| t == "-"),
             "the command line's - should actually be painted, got {texts:?}"
         );
+    }
+}
+
+/// T270 (F51.2/F51.4/F51.8, 5.28): the Connecting view wired into the real
+/// panel/keyboard/mouse paths, through the whole `CommanderApp::frame` -
+/// `AppState::connecting_view`/`cancel_connect` themselves are already
+/// covered by `tests/connecting.rs` (T269); this module exercises the
+/// `Cancel` button's click and Esc's key routing end to end, plus the
+/// other panel's own full-frame interactivity while the view is shown.
+/// `ui/panel_view.rs::tests` covers the view's own layout/colours/clipping
+/// directly, with a hand-built `ConnectingView` fixture and no networking
+/// at all.
+#[cfg(test)]
+mod t270_connecting_view_tests {
+    use super::*;
+    use crate::app::{AppState, Side};
+    use crate::connecting::CONNECTING_VIEW_DELAY;
+    use crate::net::{Credentials, Mount, NetBackend, NetError, ShareName};
+    use crate::panel::PanelState;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => acc.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    /// The screen-space rect of the first `Shape::Text` shape (walking into
+    /// `Shape::Vec` nesting) whose text is exactly `text`, or `None` - the
+    /// same technique `ui/find_view.rs`'s own `text_rect` test helper uses,
+    /// for locating the real, painted `Cancel` button to click below.
+    fn text_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A fake SMB backend whose `connect` blocks on `gate` until each test
+    /// releases it at the end (by sending on `gate_tx` or dropping it) -
+    /// F51's own cancel never actually aborts the SMB OS call, 5.28 "Where
+    /// the cancellation boundary lives": "The SMB OS call ... cannot be
+    /// aborted. ... left running detached", so there is nothing for a test
+    /// that only ever cancels to synchronise on except letting this
+    /// `connect` call finally return, and the worker thread it leaves
+    /// behind is never joined either way. The first log line (F51.3's
+    /// "Opening ...") is written by `net/worker.rs` itself, *before* this
+    /// `connect` call even runs, so the view can still latch even though
+    /// `connect` doesn't return until the test is otherwise done with it.
+    /// Once released, it returns `Err(NetError::Other(..))` rather than
+    /// panicking, since every test does release it (there would otherwise
+    /// be nothing to observe the error for, as cancel has already made
+    /// `AppState` stop waiting on this call either way).
+    struct GatedNet {
+        gate: Mutex<Receiver<()>>,
+    }
+
+    impl NetBackend for GatedNet {
+        fn connect(
+            &self,
+            _share: &ShareName,
+            _creds: Option<&Credentials>,
+        ) -> Result<Mount, NetError> {
+            let _ = self.gate.lock().expect("gate").recv();
+            Err(NetError::Other("GatedNet released after test".to_string()))
+        }
+        fn disconnect(&self, _mount: &Mount) {}
+    }
+
+    /// A left/right panel pair, each in its own tempdir with one
+    /// distinctively-named file, so a painted name unambiguously says which
+    /// side it came from.
+    fn rig() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(left_dir.path().join("leftfile.txt"), b"left").expect("write");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(right_dir.path().join("rightfile.txt"), b"right").expect("write");
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// Starts a (held) `\\srv\share\docs` `Open` on `side`, and polls
+    /// (advancing `poll_net`'s own clock well past `CONNECTING_VIEW_DELAY`
+    /// each time, the same technique `tests/connecting.rs` uses, T269) until
+    /// `connecting_view(side)` latches - which only happens once the
+    /// worker's first log line has actually arrived on `connect_log_rx`, a
+    /// genuine (if typically sub-millisecond) race against a real OS
+    /// thread, hence the loop rather than a single call.
+    fn start_and_wait_for_view(app: &mut CommanderApp, side: Side) {
+        app.state
+            .open_typed_path(side, r"\\srv\share\docs")
+            .expect("starting a background Open should not itself fail");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.state
+                .poll_net(Instant::now() + CONNECTING_VIEW_DELAY + Duration::from_millis(50));
+            if app.state.connecting_view(side).is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the Connecting view never latched for {side:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// F51.4 (Q319, T270): a synthetic click on the painted `Cancel`
+    /// button's rect -> on the next frame, Left's old file name is painted
+    /// again, and `pending_status(Left)` is `None`.
+    #[test]
+    fn cancel_button_click_restores_the_old_listing_and_clears_pending_status() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, _right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+        start_and_wait_for_view(&mut app, Side::Left);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let cancel_rect = text_rect(&out, "Cancel").expect("Cancel should be painted");
+
+        let mut click_input = windowed_input();
+        click_input.events = click_events(cancel_rect.center());
+        let mut out = ctx.run_ui(click_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // The click frame itself still painted the (now-stale) view, built
+        // from `connecting_view`'s own result *before* this frame's click
+        // was applied - "on the next frame" (F51.4) is this one.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.pending_status(Side::Left).is_none(),
+            "pending_status(Left) should be None after Cancel"
+        );
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "leftfile"),
+            "Left's old file name should be painted again, got {texts:?}"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// F51.8/Q322 (T270): Esc with an empty command line cancels at once.
+    #[test]
+    fn esc_with_an_empty_command_line_cancels_at_once() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, _right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+        start_and_wait_for_view(&mut app, Side::Left);
+        assert_eq!(app.state.active, Side::Left, "sanity");
+        assert!(app.state.command_line.is_empty(), "sanity");
+
+        let ctx = egui::Context::default();
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.connecting_view(Side::Left).is_none(),
+            "Esc with an empty command line should cancel at once"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// F51.8/F12.5/Q322 (T270): Esc with command-line text `abc` only
+    /// clears the text, and the view is still shown; a second Esc (the
+    /// command line now empty) cancels.
+    #[test]
+    fn esc_with_command_line_text_clears_it_first_a_second_esc_then_cancels() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, _right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+        start_and_wait_for_view(&mut app, Side::Left);
+        app.state.command_line = "abc".to_string();
+
+        let ctx = egui::Context::default();
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.command_line, "",
+            "the first Esc should only clear the command line"
+        );
+        assert!(
+            app.state.connecting_view(Side::Left).is_some(),
+            "the view should still be shown after the first Esc"
+        );
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.connecting_view(Side::Left).is_none(),
+            "the second Esc, with the command line now empty, should cancel"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// F51.8/Q322 (T270), command-line-focused variant: the two tests above
+    /// only ever set `command_line` directly with no focus, so they only
+    /// exercise `handle_panel_keyboard`'s own Esc branch - this one actually
+    /// focuses the command line first (`request_focus` +, per the project's
+    /// usual "dead man's switch" pattern above, one settling frame), so Esc
+    /// instead goes through `handle_command_line_keyboard`'s own Esc branch,
+    /// per F51.8's "whether or not it has focus". With the field empty, Esc
+    /// cancels at once and gives up the field's focus (`surrender_focus`,
+    /// unconditional in that branch).
+    #[test]
+    fn esc_with_the_command_line_focused_and_empty_cancels_and_gives_up_focus() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, _right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+        start_and_wait_for_view(&mut app, Side::Left);
+        assert!(app.state.command_line.is_empty(), "sanity");
+
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "sanity: the command line should have focus before Esc"
+        );
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.connecting_view(Side::Left).is_none(),
+            "Esc with the command line focused and empty should cancel"
+        );
+        assert!(
+            !ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "Esc should give up the command line's focus"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// F51.8/F12.5/Q322 (T270), command-line-focused variant: the same
+    /// scenario as [`esc_with_the_command_line_focused_and_empty_cancels_
+    /// and_gives_up_focus`] but with text `abc` already typed - Esc only
+    /// clears the text (F12.5's "clear first" rule) and the view stays
+    /// shown, exercised through `handle_command_line_keyboard`'s own Esc
+    /// branch rather than `handle_panel_keyboard`'s.
+    #[test]
+    fn esc_with_the_command_line_focused_and_text_only_clears_it_and_keeps_the_view_shown() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, _right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+        start_and_wait_for_view(&mut app, Side::Left);
+        app.state.command_line = "abc".to_string();
+
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "sanity: the command line should have focus before Esc"
+        );
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.command_line, "",
+            "Esc with the command line focused should clear its text"
+        );
+        assert!(
+            app.state.connecting_view(Side::Left).is_some(),
+            "the view should still be shown - this Esc only cleared the text"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// F51.8/Q326 (T270): the other panel is fully usable while one side
+    /// shows the view - a full-frame Tab, then ArrowDown, moves Right's
+    /// cursor while Left still shows it.
+    #[test]
+    fn tab_then_arrow_down_moves_rights_cursor_while_left_shows_the_view() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+        // A second file on the right, so ArrowDown actually has somewhere
+        // to move the cursor to (otherwise `[..]`/one file is already the
+        // last row).
+        std::fs::write(right_dir.path().join("second.txt"), b"right2").expect("write");
+        app.state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+        let cursor_before = app.state.right.cursor;
+
+        start_and_wait_for_view(&mut app, Side::Left);
+        assert_eq!(app.state.active, Side::Left, "sanity");
+
+        let ctx = egui::Context::default();
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(app.state.active, Side::Right, "Tab should switch to Right");
+        assert_ne!(
+            app.state.right.cursor, cursor_before,
+            "ArrowDown should have moved Right's cursor"
+        );
+        assert!(
+            app.state.connecting_view(Side::Left).is_some(),
+            "Left should still show the view"
+        );
+
+        let _ = gate_tx.send(());
     }
 }

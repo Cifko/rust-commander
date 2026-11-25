@@ -2816,3 +2816,134 @@ against one the administrator sent separately.
   specify making the fingerprint value selectable/copyable. Programmer then updates the message
   helpers and dialog text in `src/ui/dialogs.rs`/`src/app.rs` to match, with ux-reviewer APPROVE
   again since it's a `src/ui/**` change. Deps: T198.
+
+### 79. Connecting view: long log lines are hard-clipped mid-glyph, even at the default window size, so the SSH host-key fingerprint line is always cut off (MAJOR; found during T270's UX review - change requested on T270 itself)
+
+*(Resolved in T270's fix round (T273). Re-checked headlessly with the same offscreen-rasterized `CommanderApp::frame` probe at 1200x800 and 626x322, at 1x and 2x, in Light and Dark. The host-key line now wraps: 2 rows at 1200 wide (break before `SHA256:`) and 4 rows at 626 wide. Wrapped rows are indented to the text column (x=54.4), and the time stays in its own column, level with the first row. The text galley's right edge is 287.4 against a clip of 287.0; the 0.4 px is glyph advance, not ink, and no glyph is cut.)*
+
+**How this was checked:** a scratch binary against the `commander` lib drove the real
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput` (no window).
+A probe `RemoteConnector` emitted F51.3's SSH lines through `ConnectReporter::line` and then
+held. The frame was CPU-rasterized to PNG at 1200x800 and at the minimum window size
+(626x322, `min_inner_size_floor`), at 1x and 2x, in Light and Dark.
+
+**What's wrong:** each log row is `ui.horizontal(..)` + `ui.colored_label(palette.text, text)`
+(src/ui/panel_view.rs:1338-1345). egui's horizontal layout gives labels `TextWrapMode::Extend`,
+so a long line is laid out as one row wider than the log. The `ScrollArea`'s content rect then
+runs past the viewport (measured: content `[20.0 .. 632.9]` against a clip that ends at x=584
+at 1200 wide, and at x=287 at minimum width). The only thing that stops the text is the hard
+clip rect:
+- At 1200x800, `The server's host key is ssh-ed25519 SHA256:...` is cut at x=584, 49 px short
+  of its end (`...S7aHcL|dFgE5o.`), with no ellipsis.
+- At 626x322, the cut is mid-glyph at x=287: `...ssh-ed25519 SHA|` and
+  `srv.example.com is 192.0.2.10 (and 1 mo|`.
+
+The table right next to it uses `…` for overflow (`right…`, `25-1…`), so the two panels
+handle overflow differently.
+
+**Why it matters:**
+- The host-key line comes up on every first SSH/SFTP/SCP connect, and its whole point is the
+  fingerprint, which is the part that gets cut.
+- A line cut mid-word with no ellipsis looks like a rendering bug, not like truncation.
+- There is no horizontal scrollbar or tooltip, so the rest of the line can't be reached at all.
+
+**Proposed fix:** wrap each log line's text in its own column. The time stays in its column,
+top-aligned with the first wrapped row:
+- use `Layout::left_to_right(Align::Min)` for the row;
+- use `ui.add(egui::Label::new(RichText::new(text).color(palette.text)).wrap())` for the text.
+
+The scroll content then never gets wider than the viewport. A truncate-with-`…` plus hover
+tooltip (`Label::truncate()`) would match the table instead, but wrapping is better here
+because the fingerprint should be readable without hovering. Check: at 626x322 no text shape's
+right edge is past the log's clip rect, and the host-key line's galley has more than one row.
+
+- [x] T273 (F51): Connecting view log rows wrap instead of overflowing (F51.2): the row
+  layout is `left_to_right(Align::Min)` and the line text is a wrapping `Label`, so no line is
+  wider than the log. Test (headless): with the F51.3 SSH host-key line at a 300 px-wide panel,
+  every log text shape's rect lies inside the log's clip rect, and that line's galley has 2 or
+  more rows. Needs ux-reviewer APPROVE. (Can be folded into T270's fix round.)
+
+### 80. Connecting view: the heading has no emphasis, because `.strong()` does nothing after `.color()` (MINOR; found during T270's UX review)
+
+*(Resolved in T270's fix round (T274). The dead `.strong()` is gone, and the heading is body + 2 pt. Measured galley height: 17.0 px for the heading vs 15.0 px for each log line. In the rendered PNGs it reads as a distinct, larger heading in both themes.)*
+
+**What's wrong:** the heading is `RichText::new(view.title).color(palette.text).strong()`
+(src/ui/panel_view.rs:1307). In egui 0.36, `RichText::get_text_color` returns the explicit
+`text_color` first, so `strong` (which only picks `strong_text_color`) has no effect. Measured
+in the headless render: the heading and every log line have the same font size (galley height
+15.0), the same colour (`#2B2824` in Light) and the same weight. The heading looks like the log's
+first line with a bigger gap above it. F51.2 asks for "`palette.text`, strong".
+
+**Why it matters:** the busy state is clear anyway (the time column and the Cancel button show
+it), so this is not blocking. But the heading is the one line that says what is happening, and
+it doesn't stand out from the step lines under it. The task's colour test passes, because it
+checks colour only.
+
+**Proposed fix:** keep `palette.text`, and get the emphasis from size, since the app's fonts
+have no bold face. For example `.size(body_size + 2.0)`, or `TextStyle::Heading` if its size
+fits the panel. Drop the dead `.strong()`. The designer may want to change F51.2's wording from
+"strong" to "larger" so the spec says what can actually be rendered.
+
+- [x] T274 (F51): Connecting view heading is visibly emphasised (F51.2): keep `palette.text`,
+  render it larger than body text (e.g. body + 2 pt), and remove the no-op `.strong()`. Test:
+  the heading galley's height is greater than a log line's. Needs ux-reviewer APPROVE.
+
+### 81. Connecting view: the gaps are 11 px above the log and 3 px above Cancel, not the 8 px and 8 px F51.2 asks for (MINOR; found during T270's UX review)
+
+*(Resolved in T270's fix round (T275). Measured at both 1200x800 and 626x322: heading bottom y=90.0 to log viewport top y=98.0, an 8.0 px gap; log viewport bottom to Cancel top is also 8.0 px (254.0 to 262.0 wide, 252.0 to 260.0 at the minimum size).)*
+
+**What's wrong:** measured from the headless rects at 1200x800:
+- The heading ends at y=88.0 and the log viewport starts at y=99.0, an 11 px gap. That is
+  `add_space(GAP)` plus egui's `item_spacing.y` of 3 px (src/ui/panel_view.rs:1308), so 3 px
+  too much.
+- The log viewport ends at y=264.0 and the Cancel button starts at y=267.0, a 3 px gap. No
+  `add_space(GAP)` is applied before `ui.button("Cancel")` (src/ui/panel_view.rs:1349), and
+  `log_h` (line 1318-1319) reserves only `item_spacing.y`. That is 5 px too little.
+
+**Why it matters:** with only 3 px of space, Cancel sits right under the last log line and reads
+as part of the log rather than as a separate action. The two gaps also don't match each other.
+
+**Proposed fix:**
+- Use `ui.add_space(GAP - item_spacing.y)` after the heading.
+- Use `ui.add_space(GAP - item_spacing.y)` before the button.
+- Include the same amount in `log_h`'s reserve, so the button still fits at the minimum height.
+
+Check: both gaps measure 8.0 px.
+
+- [x] T275 (F51): Connecting view spacing matches F51.2: exactly 8 px from heading to log and
+  from log to Cancel (adjust for egui's `item_spacing.y`, and reserve the extra space in
+  `log_h`). Test: the measured rect gaps equal 8.0 px. Can be bundled with T273/T274.
+
+### 82. Connecting view: the Cancel button moves down each time a log line arrives (Low, nice-to-have; found during T270's UX review)
+
+**What's wrong:** Cancel sits right under the log, and the log is only as tall as its lines. So
+until the log fills the panel, every new line pushes the button down one row (21 px), from
+y=267 with 8 lines to y=738 with 100 lines at 1200x800.
+
+**Why it matters:** a user aiming for Cancel can have it move away just as they click. The harm
+is small: lines arrive slowly, Esc also cancels, and a click on the empty view does nothing. It
+is still a moving click target.
+
+**Proposed fix (designer's call, since it changes F51.2's layout):** pin Cancel to the bottom
+of the view, with the log taking all the space between the heading and the button. The button
+then stays put. Another option is to put it beside the heading, top-right.
+
+- [ ] T276 (F51): Designer: decide whether the Connecting view's Cancel button should be
+  pinned (bottom-left of the view, log filling the space above it) so it doesn't move as lines
+  arrive; if so, amend F51.2 and implement it. Needs ux-reviewer APPROVE.
+
+### 83. The status line letter-spaces a long pending status across the panel when it wraps at a narrow width (Low; pre-existing, seen during T270's UX review)
+
+**What's wrong:** at 626x322 with `Connecting to sftp://a-very-long-host.example:2222...`, the
+status line wraps to 2 rows. The first row `Connecting to` is painted with its letters spread
+across the whole panel width (`C o n n e c t i n g   t o`). The second row's galley ends at
+y=323.0, which is 1 px past the window's bottom edge (322). T270 doesn't touch this code. It
+comes from the existing F23.3 status line, but F51 makes long pending statuses more common.
+
+**Proposed fix:** draw the pending status as one row, truncated with `…` and with a hover
+tooltip, the way the path header already does. Do not wrap it.
+
+- [ ] T277 (F23): The pending status line truncates to one row with `…` (and a hover tooltip)
+  instead of wrapping or justifying. Test (headless): at 626x322 with a 50-character pending
+  status, the status text galley has exactly 1 row and lies inside the window. Needs
+  ux-reviewer APPROVE.

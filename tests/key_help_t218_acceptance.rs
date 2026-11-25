@@ -259,6 +259,11 @@ fn panels_rows_match_design_doc_5_23_section_2() {
                 "Start typing a command",
                 vec![]
             ),
+            (
+                "Esc",
+                "Cancel connecting (while a panel shows Connecting...)",
+                vec![]
+            ),
         ]
     );
 }

@@ -382,6 +382,18 @@ pub const KEY_HELP: &[HelpSection] = &[
                 // handle_panel_keyboard, F12.2.
                 chords: Unchecked,
             },
+            HelpRow {
+                keys: "Esc",
+                action: "Cancel connecting (while a panel shows Connecting...)",
+                // F51.8/F51.11/Q322 (T270): `ui/keys.rs::map_connecting_
+                // escape`, called directly from `handle_panel_keyboard`/
+                // `handle_command_line_keyboard` (ui/mod.rs) rather than
+                // through `map_key` - `map_key` has no access to `AppState`
+                // to know whether the active panel's Connecting view is
+                // shown, so this stays Unchecked rather than a `Chords::
+                // Keys` row.
+                chords: Unchecked,
+            },
         ],
     },
     HelpSection {
