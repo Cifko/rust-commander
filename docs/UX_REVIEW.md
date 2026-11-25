@@ -2947,3 +2947,58 @@ tooltip, the way the path header already does. Do not wrap it.
   instead of wrapping or justifying. Test (headless): at 626x322 with a 50-character pending
   status, the status text galley has exactly 1 row and lies inside the window. Needs
   ux-reviewer APPROVE.
+
+### 84. Connecting view: a very long host name makes the heading so tall that Cancel is pushed out of the view and the log shrinks to a clipped sliver (MINOR; found during T271's rendering check)
+
+**How this was checked (T271):** the T270 scratch probe (headless, no window): the real
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput`, a held probe
+`RemoteConnector` writing lines through `ConnectReporter::line`, CPU-rasterized to PNG. Runs
+covered 3 lines and 100 lines (every 7th line long enough to wrap), Light and Dark, 626x322
+(`min_inner_size_floor`) and 1200x800, at 1x and 2x. The heading comes from the real
+`open_typed_path` -> `PendingNav::status` path (`Connecting to {server.address()}...`, src/app.rs:5051).
+Note that this text never includes the user name. `sftp://a-very-long-user@a-very-long-host.example:2222`
+renders as `Connecting to sftp://a-very-long-host.example:2222...`, so longer host names were
+used to reach and pass the length T271 asks for.
+
+**What's fine (no action):**
+- Time column: in every render, each time text's right edge is identical (46.4 px for
+  `0.0 s`..`1.5 s`, 53.8 px when `10.1 s` is present). Each row's time top equals its text top,
+  including the first row of 3- and 5-row wrapped lines. Continuation rows stay under the text
+  column (x=54.4/61.7), not under the time.
+- The heading wraps inside the margin. At 91 characters it is 4 rows at 626 px wide
+  (right edge 281.7 px against an inner edge of 297 px) and 2 rows at 1200 px.
+- Gaps are 8 px. Cancel's label is centred: 4.0/4.0 px horizontal and 1.5/1.5 px vertical padding.
+- Background radius is `CornerRadius::same(8)` = `CONTAINER_RADIUS`, the same as the table area
+  next to it, in every render.
+- With 100 lines, Cancel's bottom edge is exactly the inner bottom (278 px at 626x322), not past it.
+
+**What's wrong:** the heading's height has no limit (src/ui/panel_view.rs:1328-1332, a plain
+wrapping `ui.label`). The log's height budget is "whatever is left"
+(`log_h = (available - GAP - button_h).max(0.0)`, :1343). A long enough heading therefore uses up
+the budget. With a legal 4x60-character-label host name (`sftp://u@aaa...a.aaa...a.aaa...a.aaa...a.example:2222`)
+at 626x322, the heading is 11 rows (73..260 px, 187 px tall). The log is cut to a 10 px sliver
+(clip 268..278), showing only the top of one row (`0.1 s a-very-long-host.example is ...`) cut
+mid-glyph, not the newest line. **Cancel is not painted at all**: it is laid out at
+y>=278 and the view's own `shrink_clip_rect(inner)` clips it away. At 1200x800 the same heading
+is 6 rows and everything still fits. A 91-character host is fine at both sizes.
+
+**Why it matters:** Cancel is the view's only visible control. Hiding it leaves only Esc, which
+the user cannot see. The log is the reason the view exists, and it loses the newest line in
+exactly the slow, odd-address case where the user is watching it. It needs a very long host
+name and a near-minimum window, so it is MINOR. The same input also makes the status line
+(#83/T277) wrap to 3 rows, ending at 338 px, 16 px past the window's bottom (322). That is more
+evidence for T277; it adds no new task.
+
+**Proposed fix:** cap the heading at 2 rows. Use a `LayoutJob` with
+`wrap.max_rows = 2` and `wrap.break_anywhere = true`, so it elides with `…`, and show the full
+text on hover. The status line and the Settings field still show it in full. Then the heading
+can never take more than about 34 px, and Cancel plus at least a few log rows always fit at the
+minimum size. If T276 pins Cancel to the bottom, also make sure Cancel's rect is reserved
+before the heading is laid out, so Cancel can never be the item that gets clipped.
+
+- [ ] T278 (F51): The Connecting view's heading is limited to 2 rows, elided with `…`
+  (`LayoutJob` `max_rows = 2`, `break_anywhere = true`), with the full text as a hover tooltip,
+  so a long host name can never push `Cancel` out of the view or squeeze the log to nothing.
+  Test (headless): at 626x322 with `cd sftp://u@<4x60-char-label host>.example:2222`, the
+  heading galley has <= 2 rows, `Cancel`'s text shape is painted fully inside the view's inner
+  rect, and the newest log line's text is painted. Needs ux-reviewer APPROVE.

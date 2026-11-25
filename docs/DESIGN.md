@@ -25159,7 +25159,7 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     lines accumulate) and #83/T277 (a pre-existing, unrelated status-line wrapping glitch at the
     minimum window width).
 
-- [ ] T271 (F51): Rendering check of the Connecting view (F51.2; Q324, Q325).
+- [x] T271 (F51): Rendering check of the Connecting view (F51.2; Q324, Q325).
   - Render offscreen to PNG files under the scratchpad (a headless GPU context or a software
     rasterizer, the T259 method; never a real window or screen capture):
     - the view with 3 lines and with 100 lines;
@@ -25173,6 +25173,17 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     - the rounding matches the table area's.
   - File any problem as a follow-up task (as T261/T262 were) rather than fixing it here.
   Deps: T270.
+  - **Done.** Rendered headlessly (software-rasterized to PNG, no window/real input/screen
+    capture) at the minimum width and 1200x800, 1x and 2x, Light and Dark, with 3 and 100 lines,
+    varied times, and long headings (measured from the real address-rendering path, not faked).
+    Time-column alignment, heading wrap/elide-without-overflow, Cancel's position, and the
+    background's corner radius matching the table area's `CONTAINER_RADIUS` all passed in every
+    render except one. Found one MINOR problem: an extreme heading (a legal but very long,
+    multi-label host name) at the minimum window width grows unbounded, squeezing the log to a
+    sliver and pushing `Cancel` out of the view entirely (only Esc still cancels) - filed as
+    #84/T278 in `docs/UX_REVIEW.md` (candidate task, not yet merged into this task list, left as
+    a follow-up alongside the already-filed #82/T276 and #83/T277, consistent with how those were
+    handled).
 
 - [ ] T272 (F51): Hand check against real servers (F51.1-F51.9). **Needs the user's explicit
   permission, asked up front, before anything real is launched (CLAUDE.md).** Not required for
