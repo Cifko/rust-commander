@@ -2,15 +2,26 @@
 //! plus the navigation (F1.8, F1.10, F1.11, F1.16) and marking (F1.12-F1.14)
 //! operations that change them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::archive::ArchiveIndex;
+use crate::dirsize::{self, DirSizeHandle, DirSizeMessage, DirSizePoll};
 use crate::format::PanelSummary;
 use crate::fs::{read_dir, sort_entries_by, Entry, EntryKind, ListError, SortOrder};
 use crate::mask::NameMask;
 use crate::remote::{RemoteLoc, SkipKind};
+
+/// F52.2: one entry's cached/in-progress directory-size result, keyed by
+/// name in [`PanelState`]'s own cache. There is no `Failed` variant (F52.7):
+/// a calculation that can't report anything simply never reaches `Done` and
+/// the row is left showing `<DIR>`, as if it had never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirSize {
+    Calculating,
+    Done(u64),
+}
 
 /// Where the cursor goes after a listing is applied (F1.10, F1.16).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +84,23 @@ pub struct PanelState {
     /// it, so it applies to every route in F28.5 with no change to any of
     /// their callers.
     sort_order: SortOrder,
+    /// F52.2/F52.6: per-entry-name directory size cache for the *current*
+    /// listing - cleared in full, alongside `dir_size_pending` below,
+    /// whenever `entries` is replaced (`apply_listing`).
+    dir_sizes: HashMap<String, DirSize>,
+    /// F52.5/F52.6: one outstanding background calculation per entry name
+    /// still `Calculating`, paired with the `listing_generation` it was
+    /// started against so a result that arrives after the listing has moved
+    /// on can be told apart and discarded (F52.6) rather than applied to a
+    /// same-named entry in a newer listing. Never joined/waited on (Q334) -
+    /// `poll_dir_sizes` only ever polls or drops a handle.
+    dir_size_pending: HashMap<String, (u64, DirSizeHandle)>,
+    /// F52.6: bumped every time `entries` is replaced. Tied to the cache's
+    /// lifetime rather than `path`'s, so a refresh of the very same folder
+    /// (F1.16, F5) still invalidates every outstanding calculation, exactly
+    /// like navigating elsewhere. Private: nothing outside this module ever
+    /// needs to write it, only read it via [`PanelState::listing_generation`].
+    listing_generation: u64,
 }
 
 impl PanelState {
@@ -89,6 +117,9 @@ impl PanelState {
             remote: None,
             remote_skipped: (0, SkipKind::None),
             sort_order: SortOrder::default(),
+            dir_sizes: HashMap::new(),
+            dir_size_pending: HashMap::new(),
+            listing_generation: 0,
         })
     }
 
@@ -287,6 +318,15 @@ impl PanelState {
 
         self.path = path;
         self.entries = entries;
+        // F52.6: the listing is being replaced, so the whole size cache (and
+        // every calculation still outstanding for the listing just left) is
+        // dropped; bumping `listing_generation` also means a result that
+        // arrives later for one of those dropped calculations is discarded
+        // by `poll_dir_sizes` even in the (otherwise harmless) case where a
+        // freshly started calculation already reused the same entry name.
+        self.dir_sizes.clear();
+        self.dir_size_pending.clear();
+        self.listing_generation = self.listing_generation.wrapping_add(1);
         match landing {
             Landing::Top => {
                 self.cursor = 0;
@@ -578,6 +618,123 @@ impl PanelState {
             .collect()
     }
 
+    /// F52.2: this entry's cached/in-progress size, if any. `None` means
+    /// `<DIR>` is shown exactly as today - no calculation was ever started
+    /// for `name` in the current listing.
+    pub fn dir_size(&self, name: &str) -> Option<DirSize> {
+        self.dir_sizes.get(name).copied()
+    }
+
+    /// Whether any calculation is still outstanding for this panel's
+    /// current listing - used by the caller (T280) to decide whether to
+    /// keep requesting repaints while one finishes.
+    pub fn is_calculating_dir_sizes(&self) -> bool {
+        !self.dir_size_pending.is_empty()
+    }
+
+    /// F52.6: the generation the cache/every outstanding calculation is
+    /// currently tagged with, bumped every time `entries` is replaced. Read
+    /// by tests that need to mimic a stale-generation result arriving after
+    /// a listing has moved on; nothing outside this module ever needs to
+    /// set it.
+    pub fn listing_generation(&self) -> u64 {
+        self.listing_generation
+    }
+
+    /// F52.1: starts a background size calculation for the entry named
+    /// `name`, unless it isn't eligible:
+    /// - the entry doesn't exist, or isn't a plain `Dir` (never `Parent`,
+    ///   never `File`);
+    /// - the panel's current listing isn't local (F52.4: inside a remote/
+    ///   archive/network-share listing, `..`/`Space`/`Insert` only mark it,
+    ///   same as today). `PanelState` has no access to `AppState`'s
+    ///   `Mounts`, so the caller must tell us via `is_network` whether this
+    ///   panel's current path is a network mount - a Windows UNC path
+    ///   (`\\srv\share`) *or* a locally-mounted share such as a Linux gvfs
+    ///   SMB mount (`/run/user/1000/gvfs/smb-share:server=...`), both of
+    ///   which are opened as plain paths through `std::fs` with `archive`
+    ///   and `remote` staying `None`, so neither is caught by the checks
+    ///   above. The caller (T280, not yet wired) is expected to compute this
+    ///   from `AppState`'s `Mounts::is_network(&panel.path)`. We additionally
+    ///   keep our own cheap `is_unc_path` check below for the
+    ///   Windows-UNC-without-a-recorded-mount case, but it is no longer the
+    ///   only network check;
+    /// - the cache already has an entry for `name`, calculating or done
+    ///   (Q330: marking it again never restarts the walk - F52.6 already
+    ///   covers getting a fresh number via refresh/navigation).
+    ///
+    /// Unmarking never calls this (F52.1's "unmarking never starts or stops
+    /// a calculation") - that rule lives entirely in the caller (T280),
+    /// which only calls this after marking an entry *on*.
+    pub fn start_dir_size(&mut self, name: &str, is_network: bool) {
+        if self.dir_sizes.contains_key(name) {
+            return;
+        }
+        if self.archive.is_some()
+            || self.remote.is_some()
+            || is_network
+            || crate::net::is_unc_path(&self.path)
+        {
+            return;
+        }
+        let Some(entry) = self.entries.iter().find(|e| e.name == name) else {
+            return;
+        };
+        if entry.kind != EntryKind::Dir {
+            return;
+        }
+
+        let root = self.child_path(name);
+        let handle = dirsize::start(root);
+        self.dir_sizes
+            .insert(name.to_string(), DirSize::Calculating);
+        self.dir_size_pending
+            .insert(name.to_string(), (self.listing_generation, handle));
+    }
+
+    /// F52.6: drains every outstanding calculation's channel without
+    /// blocking (never joined/waited on, Q334). A `Done` result is applied
+    /// to the cache only if it still belongs to the listing current when it
+    /// arrives; a result for a generation `entries` has since moved past is
+    /// discarded unapplied - never shown - mirroring F51.5's "a late result
+    /// changes nothing" rule.
+    ///
+    /// A calculation whose background thread exited without ever sending
+    /// anything (`DirSizePoll::Disconnected` - F52.7: an unreadable root, or
+    /// a root that is itself a skipped directory symlink/junction, notably
+    /// including an ordinary junction/reparse point, which `fs::listing::
+    /// read_dir` lists as kind `Dir` so Space on one starts a walk exactly
+    /// like any other directory) is removed from both `dir_size_pending` and
+    /// `dir_sizes` here, reverting the row to showing plain `<DIR>` as if it
+    /// had never been started - otherwise it would stay `Calculating`
+    /// forever, since `Pending` (still running) and `Disconnected` (nothing
+    /// is ever coming) would otherwise be indistinguishable.
+    ///
+    /// Meant to be called once per frame by the caller (T280).
+    pub fn poll_dir_sizes(&mut self) {
+        let mut finished: Vec<(String, u64, u64)> = Vec::new();
+        let mut disconnected: Vec<String> = Vec::new();
+        for (name, (generation, handle)) in &self.dir_size_pending {
+            match handle.try_recv() {
+                DirSizePoll::Done(DirSizeMessage::Done(bytes)) => {
+                    finished.push((name.clone(), *generation, bytes));
+                }
+                DirSizePoll::Disconnected => disconnected.push(name.clone()),
+                DirSizePoll::Pending => {}
+            }
+        }
+        for (name, generation, bytes) in finished {
+            self.dir_size_pending.remove(&name);
+            if generation == self.listing_generation {
+                self.dir_sizes.insert(name, DirSize::Done(bytes));
+            }
+        }
+        for name in disconnected {
+            self.dir_size_pending.remove(&name);
+            self.dir_sizes.remove(&name);
+        }
+    }
+
     /// Computes the marked/total byte and item counts behind the status line
     /// (F1.14); `format::format_status` turns this into the display string.
     /// `..` is never counted, and only files contribute bytes (a marked
@@ -611,6 +768,7 @@ impl PanelState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn open_empty() -> (tempfile::TempDir, PanelState) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -982,6 +1140,340 @@ mod tests {
             (0, SkipKind::None),
             "remote_skipped must be cleared back to (0, SkipKind::None) by \
              a refresh too, not only by a path change (F41.19/F41.20, T207)"
+        );
+    }
+
+    // ---- F52 (T279): directory-size cache/generation/start_dir_size ----
+
+    /// Polls `panel.poll_dir_sizes()` until `name`'s cache entry is `Done`
+    /// (or `timeout` passes), the same bounded-poll pattern
+    /// `dirsize::tests::recv_within` uses - there is no blocking wait on a
+    /// calculation by design (Q334).
+    fn wait_for_dir_size_done(
+        panel: &mut PanelState,
+        name: &str,
+        timeout: Duration,
+    ) -> Option<DirSize> {
+        let start = Instant::now();
+        loop {
+            panel.poll_dir_sizes();
+            match panel.dir_size(name) {
+                Some(DirSize::Done(bytes)) => return Some(DirSize::Done(bytes)),
+                _ => {
+                    if start.elapsed() >= timeout {
+                        return panel.dir_size(name);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// F52.1/F52.2/F52.3: starting a calculation on a real `Dir` entry
+    /// caches `Calculating` immediately, then eventually settles on `Done`
+    /// with the correct recursive byte total over a real nested tempdir
+    /// tree.
+    #[test]
+    fn start_dir_size_on_a_dir_caches_calculating_then_done_with_the_right_total() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("sub")).expect("create_dir_all");
+        std::fs::write(base.join("sub").join("a.txt"), b"12345").expect("write a.txt");
+        std::fs::write(base.join("sub").join("b.txt"), b"1234567").expect("write b.txt");
+
+        let mut panel = PanelState::open(base.to_path_buf()).expect("open");
+        assert_eq!(
+            panel.dir_size("sub"),
+            None,
+            "nothing cached before starting"
+        );
+
+        panel.start_dir_size("sub", false);
+        assert_eq!(
+            panel.dir_size("sub"),
+            Some(DirSize::Calculating),
+            "F52.2: Calculating is cached immediately"
+        );
+        assert!(panel.is_calculating_dir_sizes());
+
+        let result = wait_for_dir_size_done(&mut panel, "sub", Duration::from_secs(5));
+        assert_eq!(result, Some(DirSize::Done(12)));
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.1: starting a calculation on a `File` entry is a no-op - no
+    /// cache entry is created at all.
+    #[test]
+    fn start_dir_size_on_a_file_is_a_no_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"hello").expect("write a.txt");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        panel.start_dir_size("a.txt", false);
+
+        assert_eq!(panel.dir_size("a.txt"), None);
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.1: starting a calculation on the `..` (`Parent`) row is a no-op,
+    /// just like `File`.
+    #[test]
+    fn start_dir_size_on_parent_is_a_no_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create_dir_all");
+        let mut panel = PanelState::open(sub).expect("open");
+
+        panel.start_dir_size("..", false);
+
+        assert_eq!(panel.dir_size(".."), None);
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.4: starting a calculation inside an archive listing is a no-op -
+    /// no cache entry is created and no background calculation starts, even
+    /// though the entry itself is a plain `Dir` row.
+    #[test]
+    fn start_dir_size_inside_an_archive_listing_is_a_no_op() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![dir_entry("sub")];
+        panel.archive = Some(Arc::new(crate::archive::ArchiveIndex::from_members(
+            PathBuf::from("archive.zip"),
+            crate::archive::ArchiveFormat::Zip,
+            Vec::new(),
+        )));
+
+        panel.start_dir_size("sub", false);
+
+        assert_eq!(panel.dir_size("sub"), None);
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.4: starting a calculation inside a remote (SFTP/SCP/FTPS) listing
+    /// is a no-op, same as inside an archive.
+    #[test]
+    fn start_dir_size_inside_a_remote_listing_is_a_no_op() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![dir_entry("sub")];
+        panel.remote = Some(remote_loc_fixture());
+
+        panel.start_dir_size("sub", false);
+
+        assert_eq!(panel.dir_size("sub"), None);
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.4 (reviewer MAJOR 3): an SMB share is opened as a plain UNC path
+    /// through `std::fs`, with both `archive` and `remote` staying `None`
+    /// (unlike the archive/remote cases above) - so `start_dir_size` must
+    /// check `path` itself for the UNC form, or Space on an SMB share would
+    /// start a real recursive walk over the network.
+    #[test]
+    fn start_dir_size_on_a_unc_path_panel_is_a_no_op() {
+        let (_dir, mut panel) = open_empty();
+        panel.path = PathBuf::from(r"\\srv\share\docs");
+        panel.entries = vec![dir_entry("sub")];
+
+        panel.start_dir_size("sub", false);
+
+        assert_eq!(panel.dir_size("sub"), None);
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.4 (reviewer MAJOR, round 2): a locally-mounted network share
+    /// (e.g. a Linux gvfs SMB mount under `/run/user/<uid>/gvfs/smb-share:
+    /// ...`) has neither `archive` nor `remote` set, and its path does not
+    /// start with `\\`, so none of the other checks in `start_dir_size`
+    /// catch it. `PanelState` cannot consult `AppState`'s `Mounts` itself,
+    /// so the caller must pass `is_network: true` for such a path; this
+    /// test proves the flag alone is honored regardless of what `path`,
+    /// `archive`, or `remote` otherwise look like (an ordinary local-looking
+    /// path is enough to demonstrate it).
+    #[test]
+    fn start_dir_size_with_is_network_true_is_a_no_op() {
+        let (_dir, mut panel) = open_empty();
+        panel.entries = vec![dir_entry("sub")];
+
+        panel.start_dir_size("sub", true);
+
+        assert_eq!(panel.dir_size("sub"), None);
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// Reviewer MAJOR 2: `fs::listing::read_dir` lists a junction/directory
+    /// symlink AS kind `Dir` (it shows the target's kind, same as any other
+    /// row) - so Space on an ordinary junction starts a walk that, by design
+    /// (F52.3: symlinks/junctions are never followed), sends nothing. Before
+    /// the fix this left the row stuck on `Calculating` forever, because
+    /// `poll_dir_sizes` could not tell "still running" apart from
+    /// "disconnected, nothing will ever arrive". This must settle cleanly
+    /// back to `<DIR>` (`dir_size` returns `None`) instead.
+    #[cfg(windows)]
+    #[test]
+    fn start_dir_size_on_a_junction_settles_to_none_not_stuck_calculating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("create_dir_all");
+        std::fs::write(target.join("inside.txt"), b"irrelevant").expect("write");
+
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).expect("create_dir_all");
+        let link = root.join("link_to_target");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink should run");
+        assert!(status.success(), "mklink /J failed for {link:?}");
+
+        let mut panel = PanelState::open(root).expect("open");
+        // Sanity: the junction is listed as an ordinary `Dir` row, exactly
+        // the case F52.4 expects Space to work on without knowing it is a
+        // junction at all.
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| e.name == "link_to_target")
+            .expect("junction entry listed");
+        assert_eq!(entry.kind, EntryKind::Dir);
+
+        panel.start_dir_size("link_to_target", false);
+        assert_eq!(panel.dir_size("link_to_target"), Some(DirSize::Calculating));
+        assert!(panel.is_calculating_dir_sizes());
+
+        let timeout = Duration::from_secs(5);
+        let start = Instant::now();
+        while panel.is_calculating_dir_sizes() {
+            assert!(
+                start.elapsed() < timeout,
+                "a junction root must settle (to None), not stay \
+                 Calculating forever"
+            );
+            panel.poll_dir_sizes();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            panel.dir_size("link_to_target"),
+            None,
+            "must revert to showing <DIR>, as if never started (F52.7)"
+        );
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// Q330: starting a calculation twice on the same name never restarts
+    /// it - the second call is a no-op while the first is still
+    /// `Calculating` (and, by the same cache rule, once it is `Done` too).
+    #[test]
+    fn start_dir_size_twice_on_the_same_name_does_not_restart_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("create_dir_all");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        panel.start_dir_size("sub", false);
+        assert_eq!(panel.dir_size_pending.len(), 1);
+
+        panel.start_dir_size("sub", false);
+        assert_eq!(
+            panel.dir_size_pending.len(),
+            1,
+            "a second start_dir_size call while still Calculating must not \
+             start a second background calculation"
+        );
+
+        let result = wait_for_dir_size_done(&mut panel, "sub", Duration::from_secs(5));
+        assert_eq!(result, Some(DirSize::Done(0)));
+
+        panel.start_dir_size("sub", false);
+        assert_eq!(
+            panel.dir_size("sub"),
+            Some(DirSize::Done(0)),
+            "starting again once Done must not restart it either"
+        );
+        assert!(!panel.is_calculating_dir_sizes());
+    }
+
+    /// F52.6: replacing `entries` (here via `refresh`) clears the whole
+    /// cache and bumps `listing_generation`, even though the panel lands
+    /// back on the very same path.
+    #[test]
+    fn replacing_entries_clears_the_cache_and_bumps_the_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("create_dir_all");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        panel.start_dir_size("sub", false);
+        assert_eq!(panel.dir_size("sub"), Some(DirSize::Calculating));
+        let generation_before = panel.listing_generation;
+
+        panel.refresh().expect("refresh");
+
+        assert_eq!(
+            panel.dir_size("sub"),
+            None,
+            "F52.6: the cache is cleared in full when the listing is replaced"
+        );
+        assert!(!panel.is_calculating_dir_sizes());
+        assert_ne!(
+            panel.listing_generation, generation_before,
+            "listing_generation must be bumped when entries is replaced"
+        );
+    }
+
+    /// F52.6: a result tagged with a generation the panel has since moved
+    /// past is discarded on arrival, never applied - exercised directly
+    /// against `poll_dir_sizes`'s explicit generation check (rather than
+    /// relying only on the handle having been dropped by the listing
+    /// replacement, which already covers the common case on its own).
+    ///
+    /// Waits for `is_calculating_dir_sizes()` to go back to `false` (proving
+    /// `poll_dir_sizes` actually drained a result off the injected handle
+    /// and removed it from `dir_size_pending`) rather than a fixed sleep -
+    /// a fixed sleep would also pass vacuously if the injected thread never
+    /// sent anything at all, since the final assertion (`dir_size("sub") ==
+    /// None`) looks the same either way. The bounded loop still fails fast,
+    /// via the `assert!` inside it, if a real regression left the
+    /// calculation stuck.
+    #[test]
+    fn a_result_tagged_with_a_stale_generation_is_never_applied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("create_dir_all");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        panel.start_dir_size("sub", false);
+        let stale_generation = panel.listing_generation();
+
+        panel.refresh().expect("refresh");
+        assert_ne!(panel.listing_generation(), stale_generation);
+
+        // Simulate a result arriving for the old generation after the
+        // listing moved on, bypassing the (already-cleared) pending map so
+        // the explicit generation guard in `poll_dir_sizes` is exercised
+        // directly rather than relying on the handle having been dropped.
+        panel.dir_size_pending.insert(
+            "sub".to_string(),
+            (stale_generation, dirsize::start(dir.path().join("sub"))),
+        );
+
+        let timeout = Duration::from_secs(5);
+        let start = Instant::now();
+        while panel.is_calculating_dir_sizes() {
+            assert!(
+                start.elapsed() < timeout,
+                "the stale-generation result never arrived/was never drained \
+                 within {timeout:?}"
+            );
+            panel.poll_dir_sizes();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            panel.dir_size("sub"),
+            None,
+            "a Done result tagged with a stale generation must never be \
+             applied to the cache"
         );
     }
 }

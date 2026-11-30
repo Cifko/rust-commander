@@ -10115,6 +10115,84 @@ Judgment calls. These are the designer's assumptions. None is confirmed by the u
 
 F23.9 and F41.2 are amended in place (above and below) to cross-reference F51.
 
+### F52 - Show a marked directory's total size (Space), like Total Commander (user request, not in SPEC.md)
+
+Source: the user's request (chat, 2026-11-30). Not in SPEC.md. The tasks are T279-T280.
+Q327-Q335 are the designer's judgment calls and are not yet confirmed by the user.
+
+Pressing `Space` (or `Insert`) to mark a directory, as Total Commander does, starts a recursive
+walk of that directory in the background and replaces its `<DIR>` size with the real total once
+the walk finishes.
+
+Acceptance criteria:
+- F52.1 **Trigger** (Q327, Q330). Any command that marks a directory entry *on* - `Space`
+  (`Command::ToggleMark`) or `Insert` (`Command::ToggleMarkAndDown`) - for an entry whose kind is
+  `Dir` (never `Parent`, never `File`) and whose listing is local (never remote/archive, F52.4)
+  starts a background size calculation for that entry, unless the panel's size cache already has
+  an entry for that name (either still calculating or already done). Unmarking (toggling the same
+  entry off) never starts or stops a calculation.
+- F52.2 **Display** (Q329). While an entry's calculation is in progress, its Size column shows
+  `Calculating...` in `palette.muted_text` instead of `<DIR>`. Once it completes, the Size column
+  shows the total with the same `format_size` a file uses, instead of `<DIR>` - regardless of the
+  entry's current mark state. An entry with no cached or in-progress size is unaffected (`<DIR>`,
+  exactly as today).
+- F52.3 **Walk** (Q331). Sums every regular file's size, recursing into real subdirectories only -
+  symlinks and junctions are never followed, matching the copy/move progress scan's existing rule
+  (`ops/scan.rs`, Q12). An entry that cannot be read (a permission error, for example) is skipped,
+  not fatal to the rest of the walk. Reuses `ops/scan.rs`'s walk rather than a second
+  implementation.
+- F52.4 **Scope** (Q333). Local filesystem entries only. An entry inside a remote (SFTP/SCP/FTPS,
+  F41) or SMB (F23) listing, or inside an opened archive (F40), keeps today's behaviour exactly -
+  `Space`/`Insert` only mark it, `<DIR>` never changes. A documented follow-up, phased the same way
+  F51's real-server hand check (T272) was.
+- F52.5 **Concurrency** (Q332). Several directories may be marked, and thus calculating, at the
+  same time; each runs on its own short-lived background thread. No shared queue, and no
+  interaction with `JobQueue`/the Queue window (F3/F16).
+- F52.6 **Cache lifetime** (Q330, Q334). The size cache is per-panel and tied to the current
+  listing: it is cleared in full the moment the listing is replaced (navigating to a different
+  folder, `cd`, an F5 refresh, going up, reopening the same folder). A result that arrives for a
+  listing already replaced by then is discarded on arrival - never applied, never shown (mirrors
+  F51.5's "a late result changes nothing" rule). No explicit mid-walk cancellation signal exists -
+  a detached calculation thread simply finishes and is ignored if stale, the same bounded-teardown
+  precedent as F51.9 (nothing un-killable is ever joined or waited on by the UI thread).
+- F52.7 **Errors.** A calculation never opens a dialog and never fails visibly. If the directory
+  itself becomes unreadable mid-walk (removed, for example), the attempt is simply dropped and the
+  row shows `<DIR>` again, as if it had never been started.
+
+Judgment calls. These are the designer's assumptions. None is confirmed by the user yet:
+- **Q327 - Which keys trigger it.** *Assumption:* both `Space` and `Insert` (both already mark an
+  entry on), not a separate dedicated key. *Why:* this is exactly Total Commander's own behaviour
+  the user described, and the app already treats both keys as equivalent marking commands.
+- **Q328 - Toggling the entry off while it is still calculating.** *Assumption:* no effect on the
+  calculation; it keeps running and is cached silently for next time. *Why:* cancelling would need
+  a cancel flag threaded into the walk for no real benefit - the walk is cheap to let finish, and a
+  freshly unmarked directory may well be marked again soon.
+- **Q329 - The in-progress text.** *Assumption:* a static `Calculating...`, no live byte counter or
+  percentage. *Why:* matches the Connecting view's own level of detail (F51.2's log has no live
+  counter either) and avoids a per-frame repaint tied to walk progress.
+- **Q330 - Cache key and re-trigger.** *Assumption:* keyed by entry name within the current
+  listing; once an entry has a cached result (or is still calculating), marking it again never
+  restarts the walk. *Why:* avoids duplicate walks from repeated Space presses; F52.6 already
+  covers getting a fresh number via refresh/navigation.
+- **Q331 - Walk implementation.** *Assumption:* factor out and reuse `ops/scan.rs`'s existing
+  recursive walk (already used for the copy/move progress estimate) rather than writing a second
+  one. *Why:* keeps the symlink/junction/error rules identical in one place, per CLAUDE.md's
+  "add dependencies/abstractions sparingly" spirit.
+- **Q332 - Concurrency model.** *Assumption:* one detached thread per calculation, no shared
+  queue. *Why:* reads are not mutating operations (no conflict prompts, no undo), so there is
+  nothing `JobQueue`'s serial FIFO buys here; matches F51's own per-connect-attempt thread.
+- **Q333 - Remote/archive scope.** *Assumption:* out of scope for this feature; local only.
+  *Why:* `RemoteFs::list`/`lstat` could in principle support this later, but the walk, cache and
+  cancellation story are already enough surface for one feature; phased the same way T272 phased
+  F51's real-server hand check.
+- **Q334 - Cancellation on leaving.** *Assumption:* no explicit cancel signal, just a
+  `listing_generation` check on arrival (F52.6). *Why:* the walk is read-only and bounded by real
+  disk I/O; there is nothing to clean up (no handle, no partial write) the way F51.9's teardown
+  budget exists for, so a stale, ignored result is enough.
+- **Q335 - Queue window visibility.** *Assumption:* none; a size calculation never appears in the
+  Queue window (F16) and is not a `JobQueue` job. *Why:* F16 is about mutating, cancellable,
+  user-visible operations with progress bars; this is a quiet, best-effort read.
+
 ## 5. Architecture
 
 ```
@@ -25202,6 +25280,71 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
   - Record the results here. If any check fails, file a follow-up task rather than marking T272
     done.
   Deps: T268, T270.
+
+### Tasks for F52 (directory size on Space) (T279-T280)
+
+A user request (chat, 2026-11-30), not in SPEC.md. T279 is the walk/cache/state layer and touches
+no `src/ui/**` file. T280 wires it into the panels and the Size column, so it also needs the
+ux-reviewer's APPROVE alongside the code review (CLAUDE.md). Q327-Q335 (above) are not yet
+confirmed by the user; both tasks may proceed on them.
+
+- [x] T279 (F52): Recursive-size walk, per-panel cache and listing-generation invalidation (F52.3,
+  F52.4, F52.5, F52.6, F52.7).
+  - Files to change, and no others:
+    - `src/dirsize.rs` (new): a `start(root: PathBuf) -> DirSizeHandle` that spawns a detached
+      background thread walking `root` with the same symlink/junction-skip and unreadable-entry
+      rules as `ops/scan.rs`'s existing walk (reuse its walk function/logic rather than a second
+      copy), summing file sizes, and reports the total back through an `mpsc` channel (`Done(u64)`
+      on success; an unreadable root, or one that becomes unreadable mid-walk, sends nothing and
+      the thread exits - `DirSizeHandle::try_recv` must distinguish "still running" from
+      "disconnected, nothing is coming" so a caller can revert such an entry to plain `<DIR>`
+      instead of leaving it stuck on `Calculating...` forever);
+    - `src/lib.rs` (`pub mod dirsize;`);
+    - `src/panel.rs`: a per-`PanelState` size cache (keyed by entry name, holding a
+      `Calculating`/`Done(u64)` value), a monotonic `listing_generation: u64` (private, with a
+      getter) bumped every time `entries` is replaced, and a
+      `start_dir_size(name: &str, is_network: bool)` that only starts a calculation when the
+      entry is a local `Dir` with no existing cache entry for it, `self.archive`/`self.remote` are
+      both `None`, the path is not a UNC path, and the caller's `is_network` is `false` (review
+      round 2: on Linux an SMB share is a local-looking gvfs mount with no UNC path and no
+      `archive`/`remote` set, so `PanelState` alone cannot detect it - the caller must pass
+      `is_network` from `AppState`'s `Mounts::is_network(&panel.path)`, F52.4). The cache and
+      generation reset whenever `entries` is replaced;
+    - `src/net/mod.rs`: `is_unc_path` made `pub(crate)` (reused by `panel.rs` instead of a second
+      copy of the same check).
+  - No UI change in this task: tests drive `PanelState` directly.
+  Deps: none.
+  - **Done.** `src/dirsize.rs` reuses `ops::scan::build_plan`'s existing walk (no second
+    implementation) and reports `Done(u64)` or nothing at all - never a misleading `Done(0)` for a
+    root that is unreadable from the start or becomes unreadable mid-walk, and `DirSizeHandle::
+    try_recv`'s three-way `DirSizePoll` (`Pending`/`Done`/`Disconnected`) lets `PanelState::
+    poll_dir_sizes` revert such an entry to plain `<DIR>` instead of leaving it stuck on
+    `Calculating...` forever. `start_dir_size(name, is_network)` excludes `Parent`/`File` entries,
+    archive- and remote-backed panels, Windows UNC paths, and (via the caller-supplied
+    `is_network`, since `PanelState` cannot see `AppState`'s `Mounts`) a Linux gvfs-mounted SMB
+    share. `apply_listing` clears the cache and bumps `listing_generation` on every listing
+    replace; a result tagged with a stale generation is discarded unapplied. Three code-review
+    rounds found and fixed: the `Done(0)`-for-an-unreadable-root bug, the stuck-`Calculating`-
+    forever bug, and the Linux-SMB scope gap (the last one found only in round 2, after the
+    Windows-UNC-only check first landed). Independently tested with 12 from-scratch, black-box
+    integration tests driving only `PanelState`'s public API against real temp directories
+    (including a real `mklink /J` junction and a real `icacls`-denied root) - all passed, no bugs
+    found. `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
+
+- [ ] T280 (F52): Wire Space/Insert into the calculation and the Size column (F52.1, F52.2).
+  - Files to change:
+    - wherever `Command::ToggleMark`/`Command::ToggleMarkAndDown` are dispatched today (`src/app.rs`):
+      after marking a `Dir` entry *on*, call `PanelState::start_dir_size(name,
+      self.mounts.is_network(&panel.path))` (**not** a hard-coded `false` - that would silently
+      reopen the round-2 Linux-SMB gap T279 just closed); each frame, drain any finished
+      calculations (comparing the result's listing generation to the panel's current one,
+      discarding a stale one per F52.6) and request a repaint while any calculation for that panel
+      is still outstanding;
+    - `src/ui/panel_view.rs`'s `row_size_text`: show `Calculating...` (muted) while the entry's
+      cache entry is `Calculating`, the formatted byte count while it is `Done`, and `<DIR>`
+      exactly as today otherwise.
+  - Needs ux-reviewer APPROVE (touches `src/ui/**`, CLAUDE.md).
+  Deps: T279.
 
 ## 7. Open questions (resolved)
 

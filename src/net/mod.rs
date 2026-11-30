@@ -426,8 +426,12 @@ pub fn share_entries(names: &[String]) -> Vec<Entry> {
     entries
 }
 
-/// True when the path starts with `\\`, the form of a UNC path.
-fn is_unc_path(path: &Path) -> bool {
+/// True when the path starts with `\\`, the form of a UNC path. `pub(crate)`
+/// so callers outside this module (F52.4: `PanelState::start_dir_size`
+/// excluding SMB share listings, which are opened as plain UNC paths through
+/// `std::fs` with both `archive` and `remote` staying `None`) can reuse this
+/// one check instead of duplicating the `\\` test.
+pub(crate) fn is_unc_path(path: &Path) -> bool {
     path.to_string_lossy().starts_with(r"\\")
 }
 
