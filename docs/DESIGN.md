@@ -25287,12 +25287,14 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     done.
   Deps: T268, T270.
 
-### Tasks for F51/F23 UX follow-ups (T276-T278)
+### Tasks for F51/F23 UX follow-ups (T276-T278, T281-T282)
 
 Merged from `docs/UX_REVIEW.md` #82, #83 and #84 (candidate tasks the ux-reviewer already wrote
-out in full during T270/T271's reviews). All three touch `src/ui/**`, so each needs the
-ux-reviewer's APPROVE alongside the code review (CLAUDE.md). T278 depends on T276 landing first,
-so Cancel's rect is reserved before the (now capped) heading is laid out, per #84's own note.
+out in full during T270/T271's reviews), plus #87 and #88 (filed during T277's and T278's own
+reviews). All five touch `src/ui/**`, so each needs the ux-reviewer's APPROVE alongside the code
+review (CLAUDE.md). T278 depends on T276 landing first, so Cancel's rect is reserved before the
+(now capped) heading is laid out, per #84's own note. T281 depends on T277, T282 on T278 - each is
+a low-priority polish fix on top of the task that introduced it.
 
 - [x] T276 (F51): Pin the Connecting view's `Cancel` button to the bottom of the view, with the
   log filling the space between the heading and the button, so `Cancel` no longer drifts down one
@@ -25366,6 +25368,46 @@ so Cancel's rect is reserved before the (now capped) heading is laid out, per #8
     clipped to nothing - exactly #84's own failure mode), with discriminating power confirmed by
     reverting the fix and watching the exact 10-11-row symptom reproduce. `cargo build`/`test`/
     `clippy -D warnings`/`fmt --check` clean.
+
+- [x] T281 (F23): The pending status line's elision tooltip (T277) shows the full text in the
+  normal tooltip text colour (`palette.text`), like the path header's tooltip, instead of
+  inheriting the label's `muted_text` (#87 - low priority, non-blocking consistency nit). Fix:
+  `.show_tooltip_when_elided(false)` on the label, and attach `response.on_hover_text(text)` when
+  `galley.elided` is set (the path header's own pattern, `src/ui/panel_view.rs:2426-2428`). Test
+  (headless): at 626x322 with a long pending status, after hovering, the tooltip's text shape is
+  painted in `palette.text`, not `muted_text`. Needs ux-reviewer APPROVE.
+  Deps: T277.
+  - **Done.** The pending-status label now has `.show_tooltip_when_elided(false)` and manually
+    calls `response.on_hover_text(text)` only when `measure_text(...) > ui.available_width() +
+    0.5` (matching epaint's own `effective_wrap_width()` GUI-rounding rule) - `on_hover_text`'s
+    placeholder-colored galley resolves to `palette.text` at paint time, unlike the label's own
+    explicit `muted_text` section color, giving the tooltip the app's normal tooltip look. Both
+    reviewers independently found the same real edge case (a re-measurement approach can't be
+    byte-exact with egui's internal elision decision, leaving a narrow band where a redundant
+    tooltip appears on non-elided text) - fixed before testing by adding the `+0.5` tolerance,
+    narrowing the band from up to 1.45px to roughly 0.5-0.6px. A fully exact fix (reading
+    `galley.elided` directly) would close the remaining sub-pixel residual; filed as #89/T283 in
+    `docs/UX_REVIEW.md` but deliberately not pursued further given its size. Independently tested
+    end-to-end through the real connect pipeline (color, short-status-unaffected, and a fine
+    width-sweep sanity check), with discriminating power confirmed by reverting the fix and
+    watching the color/band assertions fail. `cargo build`/`test`/`clippy -D warnings`/
+    `fmt --check` clean.
+
+- [ ] T282 (F51): The Connecting view's 2-row heading (T278) keeps word-boundary wrapping when the
+  text fits in 2 rows, using `break_anywhere = true` only when a `break_anywhere = false` layout
+  first comes back elided (#88 - low priority, non-blocking). Lay the heading out twice: first with
+  `max_rows = 2`, `break_anywhere = false` (T278's pre-existing word-boundary behaviour for any
+  heading that fits); only if THAT galley is `elided`, lay it out again with `break_anywhere =
+  true` (T278's current packing), so an extreme heading still fills both rows before the `…`.
+  Also correct the comment at `src/ui/panel_view.rs:1371-1376` to give the real reason
+  `break_anywhere` is needed for the elided case (not "a label with no spaces would overflow" -
+  epaint already falls back to any-character breaking without it; the real reason is that
+  word-boundary breaking can leave row 2 for the host alone, eliding it away almost entirely).
+  Test (headless): at 626x322, `Connecting to sftp://build-server-01.example.com...` lays out as
+  2 rows `Connecting to ` / `sftp://build-server-01.example.com...` (not split inside `example`);
+  #84's 4x60-label heading is still 2 rows, elided, with row 1 starting `Connecting to sftp://a`;
+  `Cancel`'s frame is still inside the inner rect. Needs ux-reviewer APPROVE.
+  Deps: T278.
 
 ### Tasks for F52 (directory size on Space) (T279-T280)
 

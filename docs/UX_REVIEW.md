@@ -3127,6 +3127,9 @@ part, and it is noticeably fainter than the app's other tooltips. Proposed fix: 
   Test (headless): at 626x322 with a long pending status, after hovering, the tooltip's text shape
   is painted in `palette.text`. Needs ux-reviewer APPROVE. Low priority.
 
+*(Merged into `docs/DESIGN.md`'s task list as T281, under "Tasks for F51/F23 UX follow-ups" -
+that is now the authoritative copy of this task's checkbox.)*
+
 ### 88. T278's 2-row heading cap: fixes #84; one Low follow-up, because `break_anywhere` now also splits host names mid-word in 2-row headings that were never elided (T278 UX review, F51.2, #84)
 
 **How this was checked:** a scratch probe (headless, no window, no OS input) drove the real
@@ -3212,3 +3215,72 @@ and an extreme one still fills both rows. Update the comment to give the real re
   `sftp://build-server-01.example.com...` (not split inside `example`). #84's 4x60-label heading is
   still 2 rows, elided, with row 1 starting `Connecting to sftp://a`. Cancel's frame is still
   inside the inner rect. Needs ux-reviewer APPROVE. Low priority.
+
+*(Merged into `docs/DESIGN.md`'s task list as T282, under "Tasks for F51/F23 UX follow-ups" -
+that is now the authoritative copy of this task's checkbox.)*
+
+### 89. T281's pending-status tooltip colour: fixes #87; one Low follow-up, because the hand-written elision check attaches a tooltip in a band up to about 1.5 px wide where egui does not elide (T281 UX review, F23.3, #87)
+
+**How this was checked:** a scratch probe crate outside the repo (headless, no window, no OS input)
+drove the real `CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput` at
+626x322, in Light and Dark. A gated `NetBackend` held
+`\a-very-long-slow-host-name-for-the-t281-probe.example.internal\share\docs` pending on the left
+panel. The right panel was opened 3 levels deep under a long temp path, so the path header's own
+full-path tooltip could be compared. Hover was one `PointerMoved`, then frames at +0.1 to +2.0 s
+of `RawInput::time`. Colours are read from the painted `TextShape`s, using epaint's own precedence
+(override, then a non-placeholder section colour, then `fallback_color`). Frame fill and stroke
+come from the painted `RectShape`s.
+
+**Results:**
+- **The fix works.** Once it has faded in, the tooltip text is `palette.text`: Light `#2B2824` on
+  the tooltip fill `#FCFBF8` (14.17:1), Dark `#E7E4DD` on `#23262E` (11.91:1). These are exactly
+  #87's path-header numbers (14.2:1 and 11.9:1), not its `muted_text` ones (5.04:1 and 5.14:1, also
+  re-measured here on the same fills).
+- **The label is unchanged.** While hovered, there are 2 painted copies of the source text: the
+  label (elided, still `muted_text` `#716C62` / `#9A9690`) and the tooltip (not elided,
+  `palette.text`). A short `\srv\share` status is not elided, stays `muted_text` and shows no
+  tooltip at any time up to +2.5 s (1 painted copy in every frame).
+- **Same style as the path header's tooltip.** Both tooltips use Proportional 13.0 text, fill
+  `#FCFBF8` / `#23262E`, a 1 px `#E6E1D7` / `#2E323C` stroke, corner radius 8 and 7 px left
+  padding. Top padding is 10 px for the status tooltip and 9 px for the path tooltip, a 1 px
+  visual-bounds rounding difference between pointer positions y=304.0 and y=40.5. The frame is
+  egui's own frame in both cases.
+- **Timing and placement are the same.** No tooltip up to +0.55 s. It appears at +0.60 s and fades
+  in over 0.6-0.75 s (text alpha 7F, C9, F4, FF), fully opaque from +0.75 s. That is the same frame
+  and the same alpha steps as the path header's tooltip. It is placed above the pointer (text rect
+  x 15..444, y 255..281, frame 8..451 x 245..289), inside the window. It disappears when the
+  pointer leaves. There is no double tooltip: egui's automatic one is off, so there are exactly 2
+  painted copies, not 3. Both the old and new paths go through the same `Response::on_hover_text`,
+  so tooltip timing and position are the same as before the change.
+
+**Follow-up (Low):** the new check `measure_text(..) > ui.available_width()`
+(`src/ui/panel_view.rs:1231`) is not exactly egui's own `galley.elided`. The probe swept the
+`centered_and_justified` width in 0.05 px steps from 100 to 460 px, for 3 status strings. In a band
+just below each string's natural width, the check says "elided" while egui's truncating layout
+fits the whole text with no `…`. The bands were 0.90 px (306.50-307.35, natural width 307.38),
+1.45 px (155.50-156.90, natural width 156.97) and 0.65 px (367.53-368.13, natural width 368.19). At
+those widths the status shows in full but still gets a tooltip that repeats it. The opposite case
+(a `…` with no tooltip) never happened. The impact is small: the panel width would have to land in
+that sub-2 px band, and the extra tooltip only repeats text already on screen. But it breaks the
+"tooltip only when actually elided" rule T277 established. The fix: decide using the galley
+egui actually paints, instead of re-measuring. Build the label's own truncating `LayoutJob`
+(`wrap.max_width = ui.available_width()`, `max_rows = 1`, `break_anywhere = true`, the same
+settings `Label::layout_in_ui` applies for `TextWrapMode::Truncate`) with `ui.fonts_mut(|f|
+f.layout_job(..))` and test `.elided`. Or call `Label::layout_in_ui` and paint the returned galley
+yourself. Either way, update the comment at `src/ui/panel_view.rs:1220-1228`, which says
+re-measuring is equivalent.
+
+- [ ] T283 (F23): The pending status line's tooltip (T281) is attached only when egui's own
+  truncating layout actually elides the text (`galley.elided`), not when `measure_text` is greater
+  than `available_width`. Those two disagree in a band up to 1.45 px wide just below the text's
+  natural width, where the full text shows with no `…` but still gets a tooltip. Test (headless):
+  in a `centered_and_justified` `Ui` 0.5 px narrower than the status text's `layout_no_wrap`
+  width, the label paints the full text with no `…` and hovering shows no tooltip. 2 px narrower,
+  it shows `…` and a `palette.text` tooltip. Needs ux-reviewer APPROVE. Low priority.
+
+*(Not merged into `docs/DESIGN.md`. T281's own fix round already narrowed the band from up to
+1.45 px to roughly 0.5-0.6 px, by matching epaint's `effective_wrap_width()` `+0.5` rounding rule
+instead of a bare comparison - see T281's "Done" note. The fully exact fix this task describes
+(reading `galley.elided` directly) would close the remaining sub-pixel residual, but given its
+size the orchestrator judged it not worth a dedicated task; left here only as a record in case a
+future pass wants to close it properly.)*

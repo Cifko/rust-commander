@@ -1202,15 +1202,55 @@ pub fn show(
                     // F1.14/F41.19-F41.20 suffix fix below this match
                     // documents for the other arm of this same status line.
                     // `.truncate()` keeps it to exactly one row with a
-                    // trailing `…`, with egui's own hover tooltip for the
-                    // full text once actually elided - the same pattern
-                    // already used for text that doesn't fit elsewhere in
-                    // this app (the path header, narrow columns).
+                    // trailing `…`. UX review #87/T281: egui's own
+                    // `show_tooltip_when_elided` hover tooltip carries the
+                    // label's `RichText::color` (`muted_text`) into the
+                    // tooltip, making it noticeably fainter than every
+                    // other tooltip in the app - including the path
+                    // header's own full-path tooltip just below, which uses
+                    // the normal tooltip text colour because it's a plain
+                    // `&str` tooltip, not an elided `RichText` label's
+                    // auto-tooltip. Fix: disable egui's own tooltip
+                    // (`.show_tooltip_when_elided(false)`) and, when the
+                    // text would actually be elided at this width, attach
+                    // the full text ourselves with `.on_hover_text(text)` -
+                    // the path header's own pattern - so the tooltip uses
+                    // the normal `palette.text` colour instead.
+                    //
+                    // `Label::layout_in_ui(ui)` is public and returns the
+                    // `Arc<Galley>` it laid out, whose `elided` flag could be
+                    // read directly - the exact way to decide this - but that
+                    // means painting the galley ourselves instead of a plain
+                    // `ui.add(Label::new(..))`, so this instead checks it the
+                    // cheaper way the path header's own `fits` closure does:
+                    // compare the text's natural, unwrapped width against the
+                    // width actually available here. egui's own `LayoutJob::
+                    // effective_wrap_width()` only wraps (and so, for a
+                    // single-row `.truncate()` label, only elides) when the
+                    // natural width exceeds the available width by more than
+                    // 0.5px of GUI rounding (`paragraph_width <= max_width +
+                    // 0.5`); matching that `+ 0.5` tolerance here closes most
+                    // of the narrow band where this check and egui's own
+                    // layout used to disagree (reviews #87-follow-up/T281).
+                    // It does not close all of it: egui's wrapped layout
+                    // compares against a pixel-snapped cursor position
+                    // (`epaint::text::text_layout`'s `rows_from_paragraphs`),
+                    // not the same unsnapped sum this check's `measure_text`
+                    // returns, leaving a residual sub-pixel sliver - smaller
+                    // than before this `+ 0.5`, but not nothing. Reading the
+                    // galley's own `elided` flag would close that too, if it
+                    // turns out to matter in practice.
                     (None, Some(text)) => {
-                        ui.add(
+                        let font_id = TextStyle::Body.resolve(ui.style());
+                        let elided = measure_text(ui, text, font_id) > ui.available_width() + 0.5;
+                        let response = ui.add(
                             egui::Label::new(egui::RichText::new(text).color(palette.muted_text))
-                                .truncate(),
+                                .truncate()
+                                .show_tooltip_when_elided(false),
                         );
+                        if elided {
+                            response.on_hover_text(text);
+                        }
                     }
                     (None, None) => {
                         let (skipped, skipped_kind) = panel.remote_skipped;
