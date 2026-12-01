@@ -9891,7 +9891,10 @@ Acceptance criteria:
     `palette.list_background`, with the same container rounding as the table (F19, T261). Inside
     it, with a 12 px margin:
     1. a heading: the same text as the status line (`PendingNav::status`), in `palette.text`,
-       strong;
+       strong; capped at 2 rows (a `LayoutJob` with `wrap.max_rows = 2`, `wrap.break_anywhere =
+       true`), eliding an extreme (very long, multi-label) host name with `…` rather than growing
+       unbounded, with the full text shown on hover - so `Cancel` and at least a few log rows
+       always fit, even at the minimum window size (#84/T278);
     2. 8 px below it, the log: one row per line, each `<elapsed>  <text>`. `<elapsed>` is
        seconds since the request started, one decimal place, right-aligned in a column, with a
        ` s` suffix (for example `0.4 s`, `12.0 s`), in `palette.muted_text`. `<text>` is in
@@ -25336,7 +25339,7 @@ so Cancel's rect is reserved before the (now capped) heading is laid out, per #8
     confirmed by reverting the fix and watching the row count/tooltip assertions fail.
     `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
-- [ ] T278 (F51): Cap the Connecting view's heading at 2 rows (a `LayoutJob` with `wrap.max_rows =
+- [x] T278 (F51): Cap the Connecting view's heading at 2 rows (a `LayoutJob` with `wrap.max_rows =
   2`, `wrap.break_anywhere = true`), eliding with `...` and showing the full text on hover, so an
   extreme host name can never push `Cancel` out of the view or squeeze the log to a clipped sliver
   (#84). Amends F51.2's heading description in place. Test (headless): at 626x322 with
@@ -25344,6 +25347,25 @@ so Cancel's rect is reserved before the (now capped) heading is laid out, per #8
   text shape is painted fully inside the view's inner rect, and the newest log line's text is
   painted. Needs ux-reviewer APPROVE.
   Deps: T270, T276.
+  - **Done.** `connecting_view`'s heading is now a `LayoutJob` (`wrap.max_rows = 2`,
+    `wrap.break_anywhere = true`), capped at ~34px with a trailing `…` and the full text on
+    hover via egui's own `show_tooltip_when_elided` (which works unchanged for a `LayoutJob`
+    input, since `galley.job.text` always keeps the full source). Fixes #84's full scenario: at
+    the real minimum geometry, `Cancel` stays fully visible and the log keeps real room (several
+    row-heights), instead of an 11-row heading squeezing the log to 0px and clipping `Cancel`
+    away entirely. Code review found 3 non-blocking MINORs (a comment that misattributed why
+    `break_anywhere` is needed; a test rendered at unrealistic single-panel geometry with a weak
+    "some text exists" assertion; a missing doc-comment clause) - all fixed. Ux-review (headless,
+    before/after pixel comparison against #84's own measurements) confirmed the fix end-to-end
+    and filed one separate, non-blocking design question as a new candidate task (#88/T282:
+    `break_anywhere = true` also makes *ordinary* 2-row headings break mid-word instead of after
+    "Connecting to", a tradeoff the design doc's own T278 text prescribes but that a future task
+    may want to reconsider with a two-pass layout). Independently tested at realistic single-panel
+    geometry end-to-end through the real connect pipeline, including a clip-rect-aware visibility
+    check (a plain galley-rect lookup can still report a plausible rect for a shape egui has
+    clipped to nothing - exactly #84's own failure mode), with discriminating power confirmed by
+    reverting the fix and watching the exact 10-11-row symptom reproduce. `cargo build`/`test`/
+    `clippy -D warnings`/`fmt --check` clean.
 
 ### Tasks for F52 (directory size on Space) (T279-T280)
 

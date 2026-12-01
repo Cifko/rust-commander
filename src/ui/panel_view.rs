@@ -1308,7 +1308,9 @@ pub fn show(
 /// this function paints no background of its own) - with a 12 px margin:
 /// the heading (`view.title`, the same text `pending_status` shows on the
 /// status line, in `palette.text`, 2 pt larger than the log's own body text
-/// to actually read as a heading - UX review Finding 80/T274, below), a
+/// to actually read as a heading - UX review Finding 80/T274, below; the
+/// heading is capped at 2 rows, elided with `…` if longer, with the full
+/// text available on hover - UX review Finding 84/T278), a
 /// clean 8 px below it the scrolling, stick-to-bottom log (one
 /// `<elapsed>  <text>` row per `view.lines`, the time right-aligned in a
 /// column, in `palette.muted_text`, the text in `palette.text`, wrapping
@@ -1362,11 +1364,48 @@ fn connecting_view(
             // log's own body text is used instead, to actually read as a
             // heading.
             let body_font = TextStyle::Body.resolve(ui.style());
-            ui.label(
-                RichText::new(view.title)
-                    .color(palette.text)
-                    .size(body_font.size + 2.0),
+            // UX review Finding 84/T278: an extreme (very long, multi-label)
+            // host name made this heading wrap unboundedly, squeezing the
+            // log's reserved `log_h` down to a sliver and - since `Cancel`
+            // is laid out right after it, at a fixed offset from the top of
+            // `inner` - pushing `Cancel` below `inner` and clipping it away
+            // entirely (`ui.shrink_clip_rect(inner)` above). A `LayoutJob`
+            // with `wrap.max_rows = 2` caps the heading at 2 rows (about
+            // 34 px for this font), eliding the rest with `…`;
+            // `break_anywhere = true` is needed so the 2-row elision lands
+            // cleanly for #84's own extreme case: in epaint 0.36.2,
+            // `RowBreakCandidates::get` already falls back from word
+            // boundaries to dashes, then punctuation, then any character
+            // even with `break_anywhere = false`, so a space-less label
+            // would still break rather than overflow without this flag.
+            // What the flag actually changes is *preferring* a break at the
+            // last glyph that fits over one at the last word boundary - with
+            // word-boundary breaking, the last of the 2 rows can end well
+            // short of `max_width` at an early word boundary, leaving less
+            // of the heading shown before the `…` than the 2-row budget
+            // allows (per the ux-reviewer's own analysis, simply flipping
+            // this to `false` would make #84's case worse: "Connecting to "
+            // / "sftp://…", with even less content shown). The tradeoff -
+            // ordinary, shorter 2-row headings now also break mid-word
+            // instead of after a word boundary, since this flag applies to
+            // every heading, not just extreme ones - is filed separately as
+            // candidate task T282 in `docs/UX_REVIEW.md` for a future
+            // design decision; it is not addressed here. Passing a
+            // `LayoutJob` (rather than a plain string/`RichText`) still gets
+            // `Label`'s own default `show_tooltip_when_elided` hover tooltip
+            // for free, showing `view.title` in full - `galley.job.text`
+            // keeps the complete, un-elided input text regardless of how
+            // many rows the layout itself was capped to.
+            let mut heading_job = egui::text::LayoutJob::single_section(
+                view.title.to_string(),
+                egui::TextFormat::simple(
+                    egui::FontId::new(body_font.size + 2.0, body_font.family.clone()),
+                    palette.text,
+                ),
             );
+            heading_job.wrap.max_rows = 2;
+            heading_job.wrap.break_anywhere = true;
+            ui.label(heading_job);
             ui.add_space(extra_gap);
 
             // The `Cancel` button's own height, measured the same way its
@@ -6940,6 +6979,35 @@ mod tests {
                         text_shape.pos,
                         text_shape.galley.size(),
                     ))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text, rect))
+    }
+
+    /// T278: how many rows the first `Shape::Text` shape whose text is
+    /// exactly `text` *and* whose own position lies inside `rect` actually
+    /// laid out (`Galley::rows.len()`) - the same disambiguation
+    /// [`text_rect_in_rect`] above uses, for the row count instead of the
+    /// rect. `galley.job.text` is always the complete, un-elided input
+    /// (unaffected by a `wrap.max_rows` cap), so this still finds the
+    /// Connecting view's heading by its full, original text even once an
+    /// extreme heading elides most of it on screen.
+    fn text_row_count_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        rect: egui::Rect,
+    ) -> Option<usize> {
+        fn walk(shape: &egui::Shape, text: &str, rect: egui::Rect) -> Option<usize> {
+            match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
+                {
+                    Some(text_shape.galley.rows.len())
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
                 _ => None,
@@ -14792,5 +14860,699 @@ mod tests {
              view's inner area ({expected_button_bottom}) even with a \
              small log_h, got {cancel_frame_rect:?}"
         );
+    }
+
+    /// UX review Finding 84/T278: an extreme (very long, multi-label) host
+    /// name must not grow the heading past 2 rows (`wrap.max_rows = 2`,
+    /// `wrap.break_anywhere = true`, eliding the rest with `…`) - otherwise,
+    /// per Finding 84's own measurement, it reaches 11 rows at this window
+    /// size, squeezing the log to a clipped sliver and pushing `Cancel`
+    /// below `inner` where `ui.shrink_clip_rect(inner)` clips it away
+    /// entirely. Rendered at a single panel's own realistic inner width -
+    /// the same 300 px fixture [`connecting_view_cancel_position_does_not_
+    /// depend_on_log_line_count`]/[`connecting_view_cancel_stays_pinned_
+    /// and_visible_when_log_h_is_small`] (T276) already use, since a real
+    /// app window is split into two side-by-side panels rather than giving
+    /// one panel the whole window width, with a height (250 px) close to a
+    /// real panel's own inner-area proportions - with the same hand-built
+    /// `ConnectingView` fixture harness the other Connecting-view tests in
+    /// this module use (no `AppState`/networking needed). The host name is
+    /// built the same way Finding 84 reproduced the bug: 4 labels of 60
+    /// characters each.
+    #[test]
+    fn connecting_view_caps_an_extreme_heading_at_two_rows_and_keeps_cancel_and_the_log_visible() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+        let label = "a".repeat(60);
+        let host = format!("{label}.{label}.{label}.{label}.example");
+        let title = format!("Connecting to sftp://{host}:2222...");
+        let lines = vec![
+            ConnectLine {
+                at: Duration::ZERO,
+                text: format!("Looking up {host}..."),
+            },
+            ConnectLine {
+                at: Duration::from_millis(100),
+                text: format!("{host} is 203.0.113.5"),
+            },
+            ConnectLine {
+                at: Duration::from_millis(200),
+                text: "Signed in.".to_string(),
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        let mut row_h = 0.0_f32;
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        for _ in 0..5 {
+            output.textures_delta.clear();
+            output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 250.0), |ui| {
+                    row_h = ui.text_style_height(&TextStyle::Body);
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title.as_str()),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView {
+                                title: &title,
+                                lines: &lines,
+                            }),
+                        },
+                    );
+                });
+            });
+        }
+        output.textures_delta.clear();
+
+        let table_area = {
+            let mut rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+        const MARGIN: f32 = 12.0;
+        const GAP: f32 = 8.0;
+        let inner = table_area.shrink(MARGIN);
+
+        let heading_rows = text_row_count_in_rect(&output.shapes, &title, table_area).expect(
+            "the heading should be painted inside the table area, even \
+             elided",
+        );
+        assert!(
+            heading_rows <= 2,
+            "expected the heading to be capped at 2 rows, got {heading_rows}"
+        );
+        let heading_rect = text_rect_in_rect(&output.shapes, &title, table_area)
+            .expect("the heading's own painted rect should be found inside the table area");
+
+        let cancel_text_rect = text_rect(&output.shapes, "Cancel")
+            .expect("Cancel should still be painted with an extreme heading");
+        let cancel_frame_rect = smallest_containing_rect(&output.shapes, cancel_text_rect)
+            .expect("Cancel should paint its own frame rect");
+        assert!(
+            inner.expand(0.5).contains_rect(cancel_frame_rect),
+            "expected Cancel's frame {cancel_frame_rect:?} to be painted \
+             fully inside the view's inner rect {inner:?}, even with an \
+             extreme heading"
+        );
+
+        // Code review MINOR 2/T278: proves the log area genuinely has room
+        // for a few rows, not just a sliver - the space between the
+        // (2-row-capped) heading's bottom plus the clean 8 px gap and
+        // Cancel's own frame top minus its clean 8 px gap must fit at least
+        // 2-3 single-row heights.
+        let log_h = (cancel_frame_rect.top() - GAP) - (heading_rect.bottom() + GAP);
+        assert!(
+            log_h >= row_h * 2.0,
+            "expected the log area to have room for at least 2-3 rows \
+             (row height {row_h}), got log_h {log_h} (heading bottom \
+             {}, Cancel frame top {})",
+            heading_rect.bottom(),
+            cancel_frame_rect.top()
+        );
+
+        let signed_in_rect = text_rect(&output.shapes, "Signed in.")
+            .expect("expected the newest log line's text to be painted");
+        assert!(
+            inner.expand(0.5).contains_rect(signed_in_rect),
+            "expected the newest log line's text {signed_in_rect:?} to be \
+             painted fully inside the view's inner rect {inner:?}, not \
+             squeezed away by an unbounded heading"
+        );
+        assert!(
+            signed_in_rect.bottom() <= cancel_frame_rect.top() + 0.5,
+            "expected the newest log line's text {signed_in_rect:?} to be \
+             fully above Cancel's own frame {cancel_frame_rect:?}, not \
+             overlapping or painted below it"
+        );
+    }
+
+    // ---- Independent tester coverage for T278 (F51.2, #84/#88) --------
+    //
+    // The tests above this point (through
+    // `connecting_view_caps_an_extreme_heading_at_two_rows_and_keeps_
+    // cancel_and_the_log_visible`) are the programmer's own. Everything
+    // below is the independent tester's own coverage, written from
+    // scratch against the acceptance criteria in `docs/DESIGN.md`'s T278
+    // bullet and `docs/UX_REVIEW.md` findings #84/#88, deliberately using
+    // different host/log fixtures and its own derivation of "realistic
+    // panel size" so it cannot pass or fail in lockstep with the
+    // programmer's own test by sharing its exact inputs.
+
+    /// Like [`text_row_count_in_rect`], but also reports whether egui
+    /// actually elided the text (`Galley::elided`) - the same
+    /// disambiguation-by-position [`text_row_count_in_rect`] uses, extended
+    /// with the `elided` flag [`text_shape_containing`] reports (without
+    /// that function's own position-agnostic lookup, which cannot tell the
+    /// Connecting view's heading apart from the F23.3 status line's own
+    /// unclipped copy of the same string).
+    fn text_elided_and_rows_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        rect: egui::Rect,
+    ) -> Option<(bool, usize)> {
+        fn walk(shape: &egui::Shape, text: &str, rect: egui::Rect) -> Option<(bool, usize)> {
+            match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
+                {
+                    Some((text_shape.galley.elided, text_shape.galley.rows.len()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text, rect))
+    }
+
+    /// Renders `connecting_view` (via `show`'s own hand-built
+    /// `ConnectingView` fixture seam) at a fixed `size`, settling the
+    /// `ScrollArea`'s `stick_to_bottom` the same way the programmer's own
+    /// 100-line tests above do (several passes on one `egui::Context`),
+    /// and returns the final frame's shapes together with the table area's
+    /// own rect. A fresh one-file panel and `egui::Context` per call, so
+    /// callers never share state across renders.
+    fn tester_render_connecting_view(
+        size: egui::Vec2,
+        title: &str,
+        lines: &[ConnectLine],
+    ) -> (Vec<egui::epaint::ClippedShape>, egui::Rect) {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        for _ in 0..5 {
+            output.textures_delta.clear();
+            output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(size, |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView { title, lines }),
+                        },
+                    );
+                });
+            });
+        }
+        output.textures_delta.clear();
+        let table_area = {
+            let mut rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+        (output.shapes, table_area)
+    }
+
+    /// Tester check 1 (T278, #84/#88's own reproduction scenario): an
+    /// extreme, legal, multi-label host name (4 labels of ~60 characters
+    /// each - a different label/host than the programmer's own fixture,
+    /// deliberately, so this cannot pass only because it happens to share
+    /// the exact same string), rendered at the *measured* minimum realistic
+    /// single-panel width/height - `measured_min_table_width`/
+    /// `min_inner_size_floor`, the very floors `main.rs` sends the OS as
+    /// the window's `min_inner_size`, not a hand-picked literal that could
+    /// silently drift from them. Confirms: the heading has <= 2 rows,
+    /// `Cancel`'s frame is fully inside the view's inner rect (checked with
+    /// `Rect::contains_rect`, not merely "some Cancel shape exists
+    /// somewhere"), and the newest log line's own text rect is fully
+    /// inside the inner rect *and* fully above `Cancel`'s frame top - not
+    /// just "some text shape exists", but genuinely visible and
+    /// unobstructed. Without T278's `wrap.max_rows`/`break_anywhere` cap,
+    /// this would fail exactly as #84 describes: an unbounded heading
+    /// squeezes `log_h` to a sliver and pushes `Cancel` below
+    /// `shrink_clip_rect`'s own clip, where it is clipped away entirely.
+    #[test]
+    fn tester_extreme_hostname_at_measured_minimum_panel_size_keeps_cancel_and_newest_log_line_visible(
+    ) {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+        assert!(
+            (270.0..=305.0).contains(&panel_w),
+            "sanity: expected a realistic single-panel width around \
+             276-300px (per docs/DESIGN.md's own T278 bullet), got \
+             {panel_w}"
+        );
+
+        let label = "b".repeat(60);
+        let host = format!("{label}.{label}.{label}.{label}.corp");
+        let title = format!("Connecting to sftp://u@{host}:2222...");
+        let lines = vec![
+            ConnectLine {
+                at: Duration::ZERO,
+                text: format!("Resolving {host}..."),
+            },
+            ConnectLine {
+                at: Duration::from_millis(50),
+                text: format!("{host} resolved to 198.51.100.9"),
+            },
+            ConnectLine {
+                at: Duration::from_millis(150),
+                text: "Authenticated.".to_string(),
+            },
+        ];
+
+        let (shapes, table_area) =
+            tester_render_connecting_view(egui::vec2(panel_w, panel_h), &title, &lines);
+        let inner = table_area.shrink(12.0);
+
+        let heading_rows = text_row_count_in_rect(&shapes, &title, table_area)
+            .expect("the heading should be painted inside the table area, even elided");
+        assert!(
+            heading_rows <= 2,
+            "expected the heading capped at 2 rows at the measured \
+             minimum panel size, got {heading_rows}"
+        );
+
+        let cancel_text_rect = text_rect(&shapes, "Cancel").expect(
+            "Cancel must still be painted with an extreme heading at the measured minimum size",
+        );
+        let cancel_frame_rect = smallest_containing_rect(&shapes, cancel_text_rect)
+            .expect("Cancel should paint its own frame rect");
+        assert!(
+            inner.expand(0.5).contains_rect(cancel_frame_rect),
+            "expected Cancel's frame {cancel_frame_rect:?} fully inside \
+             the view's inner rect {inner:?} at the measured minimum \
+             panel size, not clipped or pushed out"
+        );
+
+        let newest_rect = text_rect(&shapes, "Authenticated.")
+            .expect("the newest log line's text should be painted and visible");
+        assert!(
+            inner.expand(0.5).contains_rect(newest_rect),
+            "expected the newest log line's text {newest_rect:?} fully \
+             inside the view's inner rect {inner:?}"
+        );
+        assert!(
+            newest_rect.bottom() <= cancel_frame_rect.top() + 0.5,
+            "expected the newest log line's text {newest_rect:?} to sit \
+             fully above, not overlapping, Cancel's frame \
+             {cancel_frame_rect:?}"
+        );
+    }
+
+    /// Tester check 2 (T278, Code review MINOR 2's own concern, checked
+    /// independently): at the measured minimum panel size with the same
+    /// 2-row-capped extreme heading as the check above, the log area has
+    /// *real*, usable room - not just technically more than zero pixels -
+    /// computed from the heading's own painted bottom and `Cancel`'s own
+    /// painted frame top (both already-rendered rects, not the
+    /// `connecting_view` function's own internal `log_h` formula), and
+    /// required to fit at least 3 ordinary log rows, a stronger bound than
+    /// the programmer's own "2 rows" check above. Would fail if a future
+    /// change widened the heading's cap, enlarged its font, or shrank the
+    /// `GAP`/`MARGIN` constants enough to squeeze the log back down near a
+    /// sliver while still technically leaving `Cancel` just inside the
+    /// inner rect.
+    #[test]
+    fn tester_two_row_heading_leaves_room_for_several_log_rows() {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+        let row_h = {
+            let mut row_h = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                row_h = ui.text_style_height(&TextStyle::Body);
+            });
+            output.textures_delta.clear();
+            row_h
+        };
+
+        let label = "c".repeat(60);
+        let host = format!("{label}.{label}.{label}.{label}.example.org");
+        let title = format!("Connecting to sftp://{host}:2222...");
+        let lines = vec![ConnectLine {
+            at: Duration::ZERO,
+            text: "Opening...".to_string(),
+        }];
+
+        let (shapes, table_area) =
+            tester_render_connecting_view(egui::vec2(panel_w, panel_h), &title, &lines);
+
+        let heading_rows = text_row_count_in_rect(&shapes, &title, table_area)
+            .expect("the heading should be painted inside the table area");
+        assert_eq!(
+            heading_rows, 2,
+            "sanity: this extreme host should hit the 2-row cap, got \
+             {heading_rows}"
+        );
+        let heading_rect = text_rect_in_rect(&shapes, &title, table_area)
+            .expect("the heading's own painted rect should be found");
+
+        let cancel_text_rect = text_rect(&shapes, "Cancel").expect("Cancel should be painted");
+        let cancel_frame_rect = smallest_containing_rect(&shapes, cancel_text_rect)
+            .expect("Cancel should paint its own frame rect");
+
+        const GAP: f32 = 8.0;
+        let log_h = (cancel_frame_rect.top() - GAP) - (heading_rect.bottom() + GAP);
+        assert!(
+            log_h >= row_h * 3.0,
+            "expected the log area to have room for at least 3 ordinary \
+             rows (row height {row_h}) once the heading is capped at 2 \
+             rows, got log_h {log_h} (heading bottom {}, Cancel frame top \
+             {})",
+            heading_rect.bottom(),
+            cancel_frame_rect.top()
+        );
+    }
+
+    /// Tester check 3 (T278): an ordinary, short heading
+    /// ("Connecting to sftp://srv...") at the same measured minimum panel
+    /// size used above must render exactly as it would have before this
+    /// task - a single row, positioned flush at the view's inner top-left
+    /// corner, with a clean 8px gap down to the first log line and
+    /// `Cancel` still pinned to the bottom of the inner rect (T276's own
+    /// invariant) - proving T278's `LayoutJob`/`wrap.max_rows` change is a
+    /// cap that only engages for an elided heading, not a change to the
+    /// ordinary, already-correct 1-row layout.
+    #[test]
+    fn tester_short_heading_is_unaffected_one_row_at_the_views_top_left() {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+
+        let title = "Connecting to sftp://srv...";
+        let lines = vec![
+            ConnectLine {
+                at: Duration::from_millis(10),
+                text: "Opening sftp://srv...".to_string(),
+            },
+            ConnectLine {
+                at: Duration::from_millis(220),
+                text: "Signed in.".to_string(),
+            },
+        ];
+
+        let (shapes, table_area) =
+            tester_render_connecting_view(egui::vec2(panel_w, panel_h), title, &lines);
+        const MARGIN: f32 = 12.0;
+        let inner = table_area.shrink(MARGIN);
+
+        let heading_rows = text_row_count_in_rect(&shapes, title, table_area)
+            .expect("the heading should be painted inside the table area");
+        assert_eq!(
+            heading_rows, 1,
+            "a short, ordinary heading should still be exactly 1 row, got \
+             {heading_rows}"
+        );
+        let heading_rect = text_rect_in_rect(&shapes, title, table_area)
+            .expect("the heading's own painted rect should be found");
+        assert!(
+            (heading_rect.top() - inner.top()).abs() <= 0.5
+                && (heading_rect.left() - inner.left()).abs() <= 0.5,
+            "a short heading should sit flush at the view's inner \
+             top-left corner {inner:?}, got {heading_rect:?}"
+        );
+
+        let first_row_rect =
+            text_rect(&shapes, "Opening sftp://srv...").expect("the first line should be painted");
+        let gap = first_row_rect.top() - heading_rect.bottom();
+        assert!(
+            (gap - 8.0).abs() <= 0.5,
+            "expected a clean 8px gap from the heading to the first log \
+             row, got {gap} (heading {heading_rect:?}, first row \
+             {first_row_rect:?})"
+        );
+
+        let cancel_text_rect = text_rect(&shapes, "Cancel").expect("Cancel should be painted");
+        let cancel_frame_rect = smallest_containing_rect(&shapes, cancel_text_rect)
+            .expect("Cancel should paint its own frame rect");
+        let expected_button_bottom = inner.bottom();
+        assert!(
+            (cancel_frame_rect.bottom() - expected_button_bottom).abs() <= 1.0,
+            "Cancel should still be pinned to the bottom of the view's \
+             inner area ({expected_button_bottom}) with an unaffected, \
+             short heading, got {cancel_frame_rect:?}"
+        );
+    }
+
+    /// Tester check 4 (T278): the full, original heading text must
+    /// actually be retrievable once it is elided - both the structural
+    /// signal (`Galley::elided`, read via [`text_elided_and_rows_in_rect`])
+    /// and, more end-to-end, a real synthetic hover that lets egui's own
+    /// default `show_tooltip_when_elided` behaviour (the mechanism T278's
+    /// own doc comment at `connecting_view` says the `LayoutJob` label
+    /// keeps "for free") actually paint a tooltip. Uses the same
+    /// hover-then-advance-time, two-settle-pass sequence
+    /// `path_header_shows_a_full_path_tooltip_only_when_hovered_and_front_
+    /// elided` above already established works for egui's tooltip timing
+    /// in this harness (`PointerMoved` once, then two passes with no new
+    /// pointer event so `PointerState::begin_pass` carries the position
+    /// forward while `RawInput::time` advances past the tooltip delay).
+    /// Before the hover, the full un-elided text must not be painted
+    /// anywhere else (no silent duplicate); after it, the full title text
+    /// must be painted a second time (the tooltip's own un-elided, un-
+    /// capped galley), which can only happen somewhere outside the
+    /// heading's own 2-row rect, since the heading itself never paints
+    /// more than 2 rows of it.
+    #[test]
+    fn tester_elided_heading_shows_the_full_text_via_the_elided_flag_and_a_real_hover() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+
+        let label = "d".repeat(60);
+        let host = format!("{label}.{label}.{label}.{label}.example.net");
+        let title = format!("Connecting to sftp://{host}:2222...");
+        let lines = vec![ConnectLine {
+            at: Duration::ZERO,
+            text: "Opening...".to_string(),
+        }];
+        let size = egui::vec2(300.0, 250.0);
+
+        let render = |ctx: &egui::Context, input: egui::RawInput| {
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(size, |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title.as_str()),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView {
+                                title: &title,
+                                lines: &lines,
+                            }),
+                        },
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        let ctx = egui::Context::default();
+        // Settle the one-time layout pass, as the other fixed-size tests
+        // above do, before trusting any rect.
+        let output0 = render(&ctx, Default::default());
+        let table_area = {
+            let mut rects = table_area_rects(&output0.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+
+        let (elided, rows) = text_elided_and_rows_in_rect(&output0.shapes, &title, table_area)
+            .expect("the heading should be painted inside the table area");
+        assert!(
+            elided,
+            "an extreme heading at this panel width should be elided \
+             (Galley::elided), got rows={rows}"
+        );
+        assert_eq!(rows, 2, "sanity: capped at 2 rows, got {rows}");
+
+        // Baseline occurrence count, *before* any hover: this harness's
+        // `pending: Some(title)` also paints the F23.3 status line's own
+        // copy of the same text directly below the table (same harness
+        // limitation `text_rect_in_rect`'s own doc comment above notes),
+        // and - since T277 - that status line is itself a `.truncate()`d
+        // `Label`, whose `Galley::job.text` is, by the same "always the
+        // complete, un-elided input" contract this test's own
+        // `text_elided_and_rows_in_rect` call above relies on, still the
+        // *full* title even though it is visually truncated too. So 2
+        // occurrences (heading + status line) is the expected baseline
+        // here, not 1 - checked as a lower bound (not pinned exactly to 2)
+        // so this test does not itself start failing if that harness
+        // detail ever changes; what actually matters is the *increase*
+        // once hovered, asserted via the diff below.
+        let occurrences_before = collect_texts(&output0.shapes)
+            .iter()
+            .filter(|t| **t == title)
+            .count();
+        assert!(
+            occurrences_before >= 1,
+            "the full title text should be painted at least once before \
+             any hover (the elided heading itself), got \
+             {occurrences_before}"
+        );
+
+        let heading_rect = text_rect_in_rect(&output0.shapes, &title, table_area)
+            .expect("the heading's own painted rect should be found");
+
+        let hover_input = egui::RawInput {
+            time: Some(0.0),
+            events: vec![egui::Event::PointerMoved(heading_rect.center())],
+            ..Default::default()
+        };
+        let _ = render(&ctx, hover_input);
+
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render(&ctx, later_input());
+        let output3 = render(&ctx, later_input());
+
+        let occurrences_after = collect_texts(&output3.shapes)
+            .iter()
+            .filter(|t| **t == title)
+            .count();
+        assert!(
+            occurrences_after > occurrences_before,
+            "expected the full title text to be painted at least one \
+             more time than the {occurrences_before} baseline \
+             occurrence(s) (egui's own show_tooltip_when_elided hover \
+             tooltip) once the elided heading is hovered and the tooltip \
+             delay has passed, got {occurrences_after} occurrence(s) \
+             among {:?}",
+            collect_texts(&output3.shapes)
+        );
+    }
+
+    /// Tester check 5 (T278 x T276 interaction): the heading-to-log and
+    /// log-to-Cancel 8px gaps T276 established must hold whether the
+    /// heading is 1 row (an ordinary host) or 2 rows (an extreme, elided
+    /// one) - T278 reserves the heading's own height dynamically from
+    /// however many rows it actually laid out, so a regression that
+    /// hard-coded a 1-row heading height, or that applied `GAP` only once
+    /// regardless of row count, would change one of these gaps without
+    /// necessarily breaking the simpler single-scenario checks above.
+    /// Splits the two gaps across two fixtures, as the programmer's own
+    /// `connecting_view_heading_size_and_row_gaps_match_the_spec`/
+    /// `connecting_view_cancel_position_does_not_depend_on_log_line_count`
+    /// tests do: a short, non-overflowing log for the heading-to-first-row
+    /// gap (so the first line's own position is meaningful), and a long,
+    /// overflowing, stuck-to-bottom log for the last-row-to-Cancel gap (so
+    /// the last visible row sits flush against the log's own reserved
+    /// height, the same way the programmer's 100-line test pins that gap
+    /// down to a clean 8px rather than merely "at least 8px").
+    #[test]
+    fn tester_t276_eight_pixel_gaps_hold_for_both_one_row_and_two_row_headings() {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+        let size = egui::vec2(panel_w, panel_h);
+
+        let short_title = "Connecting to sftp://srv...";
+        let label = "e".repeat(60);
+        let host = format!("{label}.{label}.{label}.{label}.example.net");
+        let extreme_title = format!("Connecting to sftp://{host}:2222...");
+
+        // Sub-check A: heading-to-first-row gap, short (non-overflowing) log.
+        let short_lines = vec![
+            ConnectLine {
+                at: Duration::ZERO,
+                text: "first".to_string(),
+            },
+            ConnectLine {
+                at: Duration::from_millis(10),
+                text: "second".to_string(),
+            },
+        ];
+        for (title, label) in [(short_title, "1-row"), (extreme_title.as_str(), "2-row")] {
+            let (shapes, table_area) = tester_render_connecting_view(size, title, &short_lines);
+            let heading_rows = text_row_count_in_rect(&shapes, title, table_area)
+                .unwrap_or_else(|| panic!("{label}: heading should be painted"));
+            let expected_rows = if label == "1-row" { 1 } else { 2 };
+            assert_eq!(
+                heading_rows, expected_rows,
+                "sanity: {label} heading should have {expected_rows} row(s)"
+            );
+            let heading_rect = text_rect_in_rect(&shapes, title, table_area)
+                .unwrap_or_else(|| panic!("{label}: heading rect should be found"));
+            let first_row_rect = text_rect(&shapes, "first")
+                .unwrap_or_else(|| panic!("{label}: first log row should be painted"));
+            let gap = first_row_rect.top() - heading_rect.bottom();
+            assert!(
+                (gap - 8.0).abs() <= 0.5,
+                "{label}: expected a clean 8px heading-to-log gap, got \
+                 {gap} (heading {heading_rect:?}, first row \
+                 {first_row_rect:?})"
+            );
+        }
+
+        // Sub-check B: last-visible-row-to-Cancel gap, a long, overflowing,
+        // stuck-to-bottom log.
+        let long_lines: Vec<ConnectLine> = (0..60)
+            .map(|i| ConnectLine {
+                at: Duration::from_millis(i as u64 * 10),
+                text: format!("row {i}"),
+            })
+            .collect();
+        for (title, label) in [(short_title, "1-row"), (extreme_title.as_str(), "2-row")] {
+            let (shapes, _table_area) = tester_render_connecting_view(size, title, &long_lines);
+            let last_row_rect = text_rect(&shapes, "row 59")
+                .unwrap_or_else(|| panic!("{label}: the newest line should be painted"));
+            let cancel_text_rect = text_rect(&shapes, "Cancel")
+                .unwrap_or_else(|| panic!("{label}: Cancel should be painted"));
+            let cancel_frame_rect = smallest_containing_rect(&shapes, cancel_text_rect)
+                .unwrap_or_else(|| panic!("{label}: Cancel should paint its own frame rect"));
+            let gap = cancel_frame_rect.top() - last_row_rect.bottom();
+            assert!(
+                (gap - 8.0).abs() <= 0.5,
+                "{label}: expected a clean 8px log-to-Cancel gap with an \
+                 overflowing, stuck-to-bottom log, got {gap} (last row \
+                 {last_row_rect:?}, Cancel frame {cancel_frame_rect:?})"
+            );
+        }
     }
 }

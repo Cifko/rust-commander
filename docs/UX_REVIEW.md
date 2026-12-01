@@ -3126,3 +3126,89 @@ part, and it is noticeably fainter than the app's other tooltips. Proposed fix: 
   normal tooltip text colour, like the path header's tooltip, not in the label's `muted_text`.
   Test (headless): at 626x322 with a long pending status, after hovering, the tooltip's text shape
   is painted in `palette.text`. Needs ux-reviewer APPROVE. Low priority.
+
+### 88. T278's 2-row heading cap: fixes #84; one Low follow-up, because `break_anywhere` now also splits host names mid-word in 2-row headings that were never elided (T278 UX review, F51.2, #84)
+
+**How this was checked:** a scratch probe (headless, no window, no OS input) drove the real
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput`. A probe
+`RemoteConnector` wrote three log lines (`Looking up <host>...`, `<host> is 203.0.113.5`,
+`Signed in.`) and stayed connecting. The heading came from the real `open_typed_path` ->
+`PendingNav::status` path. Four hosts were used: `srv`, `build-server-01.example.com`,
+`a-very-long-host-name.engineering.example.com:2222` and #84's own 4x60-character-label
+`<a*60>.<a*60>.<a*60>.<a*60>.example:2222`. Sizes were 626x322 (the minimum, at 1x and 2x) and
+1200x800, in Light and Dark. Output was CPU-rasterized to PNG. The same probe was also built
+against a `git archive HEAD` snapshot (T276 and T277 in, T278 out) for a direct before and after.
+Hover was a synthetic `PointerMoved` plus advancing `RawInput::time`. The two `TextWrapping`
+settings were also compared side by side, using plain `Fonts::layout_job` at the panel's two inner
+widths (277 and 564 px).
+
+**Results:**
+- **#84 is fixed end to end.** At 626x322 with the extreme host:
+  - Before: the heading was 11 rows (73..260). Cancel's frame was at y 276..294, past the inner
+    bottom of 278, so it was clipped. The log was a zero-height clip (268..268) and showed 0 px of
+    `Signed in.`.
+  - After, in both themes and at 1x and 2x: the heading is 2 rows (73..107, 34 px). Cancel's
+    frame is `20,260..66.3,278`, fully inside the inner rect. The log viewport is 115..252
+    (137 px), with 8.00 px gaps on both sides. The newest line, `Signed in.`, is fully visible at
+    237..252, sitting on the viewport bottom. The line above it is 119 of 135 px visible: an
+    ordinary scrolled log with a scrollbar, not a sliver.
+  - At 1200x800 the heading goes from 6 rows (73..175) to 2 (73..107). The log gains 68 px and
+    all three lines are fully visible.
+- **The elision looks clean.** The extreme heading reads `Connecting to sftp://aaaa…` /
+  `aaaa…aaaa…`, with the `…` as the last glyph of row 2. Row 2's right edge is 293.9 px at 626 px
+  wide, inside the 297 inner edge, and 582.9 px at 1200 px wide, inside 584. Nothing is clipped
+  mid-glyph. It uses the same `…` glyph and end elision as T277's status line directly below it
+  (`Connecting to sftp://aaaa…`), so the two read as one consistent treatment.
+- **The tooltip works.** Hovering the elided heading shows the full 280-character text after the
+  delay. It is 7 rows at `27,118..489.7,237`, inside the 626x322 window, in `palette.text`
+  (`#2B2824` Light, `#E7E4DD` Dark), not muted, so #87's nit does not apply here. It keeps the
+  heading's 15 pt size, which is slightly larger than other tooltips. That is harmless, and no
+  task is filed. The 74-character `long` heading is not elided, so it shows no tooltip, which is
+  correct.
+- **Short headings are unchanged.** `Connecting to sftp://srv...` has an identical rect
+  (`20,73..189.2,90`), row count (1), colour and glyph positions before and after, at both sizes
+  and in both themes. At 1200x800 every non-extreme heading is also unchanged (1 row).
+- **No double reservation with T276.** The heading-to-log gap is 8.00 px for 1-row and 2-row
+  headings alike (90->98, 107->115). The log-to-Cancel gap stays 8.00 px. Cancel's frame stays at
+  y 260.03..278.03 and 738.03..756.03 in every case. A short heading leaves no blank band: the
+  log starts 8 px under it and simply fills the extra height.
+
+**What's wrong (Low):** `break_anywhere = true` (src/ui/panel_view.rs:1390) applies to every
+heading, not only the ones that get elided. A heading that needs 2 rows but fits in them is now
+split mid-word, where before T278 it broke at the space after `Connecting to`. This happens at
+the minimum width (and any panel narrower than the heading), for ordinary host names:
+
+| Host | Before T278 (HEAD) | After T278 |
+|---|---|---|
+| `build-server-01.example.com` | `Connecting to ` / `sftp://build-server-01.example.com...` | `Connecting to sftp://build-server-01.exa` / `mple.com...` |
+| `a-very-long-host-name.engineering.example.com:2222` | 3 rows: `Connecting to ` / `sftp://a-very-long-host-` / `name.engineering.example.com:2222...` | `Connecting to sftp://a-very-long-host-na` / `me.engineering.example.com:2222...` |
+
+**Why it matters:** a host name split as `exa` / `mple.com` reads as broken text rather than
+wrapping. The log lines directly under it wrap at word boundaries (`Looking up` /
+`build-server-01.example.com...`), so the contrast is visible in the same view. The heading is
+the one place the user checks which server they're connecting to. Nothing is lost or hidden, and
+it only shows when the panel is narrower than the heading, so this is Low.
+
+The comment at src/ui/panel_view.rs:1371-1376 says `break_anywhere = true` is "needed so a single
+long label with no spaces can still be broken". That is not accurate in egui 0.36:
+`RowBreakCandidates::get(false)` still falls back to `any` when there is no space, dash or
+punctuation. The real reason to keep it for the elided case is different. Without it, the first
+row breaks at the space after `Connecting to `, which leaves row 2 for the host alone. #84's
+host then elides to `Connecting to ` / `sftp://…` at 277 px, losing the host completely, and
+`a-very-long-host-name...:2222` elides to `sftp://a-very-long-host-…`, which T278 currently
+shows in full. So simply turning `break_anywhere` off would make the elided case worse.
+
+**Proposed fix:** lay the heading out twice. First use `max_rows = 2` with `break_anywhere =
+false`, which is exactly the pre-T278 layout for any heading that fits in 2 rows. Only if that
+galley comes back `elided`, lay it out again with `break_anywhere = true`, which is T278's current
+packing, so the most host text fits before the `…`. Then a heading that fits keeps its word breaks
+and an extreme one still fills both rows. Update the comment to give the real reason.
+
+- [ ] T282 (F51): The Connecting view's 2-row heading (T278) keeps word-boundary wrapping when the
+  text fits in 2 rows. It uses `break_anywhere = true` only when a `break_anywhere = false` layout
+  comes back elided. Also correct the comment at src/ui/panel_view.rs:1371-1376 about why
+  `break_anywhere` is set. Test (headless): at 626x322, `Connecting to
+  sftp://build-server-01.example.com...` lays out as 2 rows `Connecting to ` /
+  `sftp://build-server-01.example.com...` (not split inside `example`). #84's 4x60-label heading is
+  still 2 rows, elided, with row 1 starting `Connecting to sftp://a`. Cancel's frame is still
+  inside the inner rect. Needs ux-reviewer APPROVE. Low priority.
