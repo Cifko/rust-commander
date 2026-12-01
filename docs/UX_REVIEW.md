@@ -3072,3 +3072,57 @@ cannot be shown: by design, the view only appears after the first log line (F51.
   container's bottom-left, like a dialog's footer button. At 1200x800 with 1 line it is 625 px
   below the last row, which is a lot of space but does not look broken. Esc still cancels too, so
   no task is filed.
+
+### 87. T277's truncated pending status line: checked; one low-priority nit about its tooltip's text colour (T277 UX review, F23.3, #83)
+
+**How this was checked:** a scratch probe (headless, no window, no OS input) drove the real
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput`. A gated
+`NetBackend` held a real `open_typed_path(Side::Left, "\\server\share")` pending, so the real
+F23.3 text (`Connecting to \server\share...`) was on screen. Four lengths were used: `\srv\docs`,
+`\fileserver02\projects`, `\a-very-long-server-name\a-very-long-share-name` and a 90-character
+host. Sizes were 626x322 (the minimum, at 1x and 2x) and 1200x800, in Light and Dark, and output was
+CPU-rasterized to PNG. The same probe was built against `HEAD` (before T277) for a direct before and
+after. Hover was a synthetic `PointerMoved` plus advancing `RawInput::time`.
+
+**Results:**
+- **The fix works.** At 626x322, the long status was 2 rows before T277, with the first row
+  justified (largest gap between glyphs 21.0 px, the letter-spaced `Connecting to`). It ran to
+  y=322.9, past the window's 322 bottom. After T277 it is 1 row, `Connecting to
+  \a-very-long-server-name\a-very-lo…`, painted at x 8.5..308.5, y 298..310. The largest gap
+  between glyphs is 0.96 px, the same as unelided text. That leaves 12 px above the window bottom,
+  and the text stays inside the left panel's column (the table spans the same x range). The
+  90-character host was 3 rows ending at y=337.9 before; now it is 1 row ending in `…`.
+- **Tooltip works.** Only when the text is actually elided, hovering shows egui's
+  `show_tooltip_when_elided` tooltip after about 0.5 s, with the full text, inside the window
+  (x 15..399, y 269..281 at 626x322; the 90-character host wraps to 3 rows, y 240..281). It is not
+  shown when the text fits (10 of 10 fitting cases showed no tooltip).
+- **Short status unchanged.** In every case where the text fits (short and medium at both sizes,
+  long at 1200x800), the galley rect, visual rect, row count, colour and glyph positions are
+  identical before and after T277.
+- **Vertical centring.** The pending status and the other panel's normal F1.14 status share the
+  same centre line (y 303.53 at 626x322, 781.53 at 1200x800).
+- **Consistent with other truncated text.** It uses the same `…` glyph and the same flush-to-column
+  truncation as the table's Date and Name cells (`01-1…`, `right…`). It elides from the end, while
+  the path header elides from the front. That is right here: `Connecting to` is the important part
+  of a status line, while the last folder is the important part of a path.
+- **Both themes are legible.** `muted_text` on the status band is 4.75:1 in Light and 6.15:1 in Dark.
+- **The other status arm still works.** The neighbouring F1.14/F41.19-F41.20 arm
+  (`ui.add(Label::new(status).truncate())`) is unchanged and still renders on one centred row.
+  Its tests (`remote_status_line_*`, including T207's large skipped count) pass.
+
+**Nit (Low):** the tooltip keeps the label's `muted_text` colour, because `RichText::color` is
+carried into egui's elision tooltip. Every other tooltip in the app, including the path header's
+own full-path tooltip, uses the normal `text` colour. The measurements are Light `#716C62` on the
+tooltip's `dialog_background` `#FCFBF8` (5.04:1) against `#2B2824` (14.2:1) for the path-header
+tooltip, and Dark `#9A9690` on `#23262E` (5.14:1) against `#E7E4DD` (11.9:1). Both pass AA, so this
+is only a consistency nit, not a legibility problem: the tooltip is how the user reads the hidden
+part, and it is noticeably fainter than the app's other tooltips. Proposed fix: keep the label
+`.truncate()`d with egui's own elision, but turn off egui's automatic tooltip for it
+(`.show_tooltip_when_elided(false)`). When `galley.elided` is set, attach the full text with
+`response.on_hover_text(text)` (plain text, the path header's own pattern at
+`src/ui/panel_view.rs:2426-2428`). The tooltip then uses the normal tooltip text colour.
+
+- [ ] T281 (F23): The pending status line's elision tooltip (T277) shows the full text in the
+  normal tooltip text colour, like the path header's tooltip, not in the label's `muted_text`.
+  Test (headless): at 626x322 with a long pending status, after hovering, the tooltip's text shape
+  is painted in `palette.text`. Needs ux-reviewer APPROVE. Low priority.

@@ -1194,8 +1194,23 @@ pub fn show(
                 centered(ui, |ui| match (search, pending) {
                     (Some(search), _) => quick_search_line(ui, search, mode, palette),
                     // F23.3: a pending network read shows its status instead.
+                    // UX review #83/T277: a long pending status (e.g. a slow
+                    // sftp:// host name, more common since F51) at a narrow
+                    // panel width used to wrap onto a second row under
+                    // `ui.label`'s default wrap under `centered`'s justified
+                    // layout - the same stretched, letter-spaced look the
+                    // F1.14/F41.19-F41.20 suffix fix below this match
+                    // documents for the other arm of this same status line.
+                    // `.truncate()` keeps it to exactly one row with a
+                    // trailing `…`, with egui's own hover tooltip for the
+                    // full text once actually elided - the same pattern
+                    // already used for text that doesn't fit elsewhere in
+                    // this app (the path header, narrow columns).
                     (None, Some(text)) => {
-                        ui.label(egui::RichText::new(text).color(palette.muted_text));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).color(palette.muted_text))
+                                .truncate(),
+                        );
                     }
                     (None, None) => {
                         let (skipped, skipped_kind) = panel.remote_skipped;

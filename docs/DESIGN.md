@@ -25312,13 +25312,29 @@ so Cancel's rect is reserved before the (now capped) heading is laid out, per #8
     case (verified discriminating by reverting `min_scrolled_height` and watching Cancel get
     clipped away entirely). `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
-- [ ] T277 (F23): The pending status line (the one F23.3/F41.2/F51 already write
+- [x] T277 (F23): The pending status line (the one F23.3/F41.2/F51 already write
   `Connecting to ...`-style text to) truncates to a single row with `...` and a hover tooltip for
   the full text, instead of wrapping/justifying across the panel width (#83 - pre-existing, not
   caused by F51, but made more common by F51's longer pending-status texts). Test (headless): at
   626x322 with a 50-character pending status, the status text's galley has exactly 1 row and lies
   fully inside the window. Needs ux-reviewer APPROVE.
   Deps: none.
+  - **Done.** The pending-status arm in `src/ui/panel_view.rs`'s status band now uses
+    `egui::Label::new(...).truncate()` - the same construct T207 already used for the neighbouring
+    F1.14/F41.19-F41.20 summary arm - so it stays on one row, elides with `...`, and gets egui's
+    built-in hover tooltip for the full text for free, instead of wrapping and letter-spacing
+    across the panel (#83). Neither F1.14 nor F23.3's acceptance-criteria text specified
+    wrap-vs-truncate as normative (only the text/colour), so no spec amendment was needed, matching
+    how T207 recorded the same kind of fix. Code review confirmed correct reuse of T207's exact
+    pattern and no regression to the neighbouring arm. Ux-review (headless, before/after pixel
+    comparison) confirmed the fix: 2-3 rows and ~21px letter-spacing before, a clean single
+    elided row after, with a working hover tooltip and legible contrast in both themes - and filed
+    one low-priority, non-blocking consistency nit (the tooltip keeps `muted_text` instead of the
+    app's normal tooltip colour) as a separate future task, #87/T281, deliberately not folded into
+    this one. Independently tested end-to-end through the real connect pipeline, including
+    verifying the hover-tooltip and short-status-unaffected cases, with discriminating power
+    confirmed by reverting the fix and watching the row count/tooltip assertions fail.
+    `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
 - [ ] T278 (F51): Cap the Connecting view's heading at 2 rows (a `LayoutJob` with `wrap.max_rows =
   2`, `wrap.break_anywhere = true`), eliding with `...` and showing the full text on hover, so an

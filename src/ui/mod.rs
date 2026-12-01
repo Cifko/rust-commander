@@ -44431,6 +44431,163 @@ mod t270_connecting_view_tests {
     }
 }
 
+/// UX review #83/T277 (F23): the pending status line (`AppState::
+/// pending_status`, the `Connecting to ...`-style text F23.3/F41.2/F51's
+/// connect flow writes in place of F1.14's own text, drawn under
+/// `ui/panel_view.rs::show`'s `(None, Some(text))` arm) must not wrap or
+/// justify across the panel at a narrow width - it must stay one row,
+/// truncated with `…`, the same `.truncate()` fix `ui/panel_view.rs`'s own
+/// `remote_status_line_with_a_large_skipped_count_stays_one_line_within_the_
+/// status_band` (T207) already proved for the *other* arm of this same
+/// status line (F1.14/F41.19-F41.20's suffix). Driven through the real
+/// `CommanderApp::frame`/`AppState::open_typed_path` pipeline (not
+/// `panel_view::show` directly), at the app's own real minimum window size
+/// (`min_inner_size_floor`, 626x322 at this crate's default font) - the same
+/// floor `min_inner_size_whole_app_tests` and `modal_width_tests` already
+/// render real content at - with a deliberately long UNC server name so the
+/// real F23.3 status text (`start_open`'s own `format!("Connecting to
+/// \\\\{server}\\{share}...")`) is comfortably over 50 characters.
+#[cfg(test)]
+mod t277_pending_status_line_truncation_tests {
+    use super::*;
+    use crate::app::{AppState, Side};
+    use crate::net::{Credentials, Mount, NetBackend, NetError, ShareName};
+    use crate::panel::PanelState;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    /// `t270_connecting_view_tests::GatedNet`'s own twin, kept as this
+    /// module's own copy per this file's usual per-module convention (that
+    /// module's own doc comment on `rig`): blocks `connect` until the test
+    /// releases it, so `net_pending` is guaranteed to still be `Some` (and
+    /// so `pending_status` still `Some`) on the one frame this test renders,
+    /// with no race against a real worker thread's real (fast) failure.
+    struct GatedNet {
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl NetBackend for GatedNet {
+        fn connect(
+            &self,
+            _share: &ShareName,
+            _creds: Option<&Credentials>,
+        ) -> Result<Mount, NetError> {
+            let _ = self.gate.lock().expect("gate").recv();
+            Err(NetError::Other("GatedNet released after test".to_string()))
+        }
+        fn disconnect(&self, _mount: &Mount) {}
+    }
+
+    /// A left/right panel pair, each in its own tempdir with one real file -
+    /// `t270_connecting_view_tests::rig`'s own shape, this module's own copy.
+    fn rig() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(left_dir.path().join("leftfile.txt"), b"left").expect("write");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(right_dir.path().join("rightfile.txt"), b"right").expect("write");
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// The painted `Shape::Text` whose galley text (`galley.job.text`, the
+    /// full, un-elided input - `egui::epaint::Galley`'s own documented
+    /// contract) *starts with* `needle`, its painted rect
+    /// (`TextShape::visual_bounding_rect()`, not `galley.size()` - F1.14's
+    /// status line is centre-aligned, `ui/panel_view.rs::text_shape_
+    /// containing`'s own doc comment explains why that matters here), and
+    /// how many rows it laid out (`Galley::rows.len()`).
+    fn status_text_shape(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<(egui::Rect, usize)> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<(egui::Rect, usize)> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text.starts_with(needle) => {
+                    Some((
+                        text_shape.visual_bounding_rect(),
+                        text_shape.galley.rows.len(),
+                    ))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, needle))
+    }
+
+    /// UX review #83/T277's own regression test: at the real minimum window
+    /// size, a 50+ character pending status stays one row, fully inside the
+    /// window - no wrap, no overflow, no letter-spacing artifact.
+    #[test]
+    fn long_pending_status_stays_one_row_inside_the_window_at_the_minimum_size() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_left_dir, _right_dir, mut app) = rig();
+        app.state.net_backend = Arc::new(GatedNet {
+            gate: Mutex::new(gate_rx),
+        });
+
+        // A deliberately long server name - F23.3's own status text
+        // (`start_open`) is `Connecting to \\<server>\<share>...`, so this
+        // alone makes the real painted text well over 50 characters, with
+        // no hand-typed fixture string that could drift from the real
+        // F23.3 format.
+        let long_host = "a-very-long-host-name-used-for-this-status-line-regression-test";
+        let unc = format!(r"\\{long_host}\share\docs");
+        app.state
+            .open_typed_path(Side::Left, &unc)
+            .expect("starting a background Open should not itself fail");
+        let expected_prefix = format!(r"Connecting to \\{long_host}\share");
+        assert!(
+            expected_prefix.len() >= 50,
+            "sanity: the fixture status text should be at least 50 \
+             characters, got {} ({expected_prefix:?})",
+            expected_prefix.len()
+        );
+
+        let ctx = egui::Context::default();
+        let floor = min_inner_size_floor(&ctx);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, floor);
+        let input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Still the ordinary F23.3 status row, not F51's own full-screen
+        // Connecting view: no artificial wait for `CONNECTING_VIEW_DELAY`
+        // has happened, so `connecting_view` has not latched yet.
+        assert!(
+            app.state.connecting_view(Side::Left).is_none(),
+            "sanity: this test is about the ordinary pending status row, \
+             not F51's own Connecting view"
+        );
+
+        let (rect, rows) = status_text_shape(&out.shapes, "Connecting to ")
+            .expect("the F23.3 pending status text should be painted");
+        assert_eq!(
+            rows, 1,
+            "a long pending status at the minimum window width must stay \
+             one row, not wrap onto a second one, got {rows} rows at rect \
+             {rect:?}"
+        );
+        assert!(
+            rect.right() <= screen_rect.right() + 0.5 && rect.left() >= screen_rect.left() - 0.5,
+            "the pending status text must lie fully inside the window \
+             ({screen_rect:?}), got {rect:?}"
+        );
+
+        let _ = gate_tx.send(());
+    }
+}
+
 /// T280 (F52.1/F52.2/F52.5): a real headless frame pass, end to end - no
 /// internal `poll_dir_sizes`/`start_dir_size` call, only real
 /// `Command::ToggleMark` dispatch and repeated real `app.frame` passes, the
