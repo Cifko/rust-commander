@@ -3042,3 +3042,33 @@ marked+calculating, cursor+calculating, marked+cursor+calculating, and the same 
 - **On a marked row, the Size cell is grey while Name, Ext and Date are `marked_text` red.** F52.2
   asks for this on purpose (a placeholder, not data). The row still reads as marked from the
   other three cells, and from the `[name]` text.
+
+### 86. T276's pinned Cancel button: checked, no change needed (T276 UX review, F51.2, #82)
+
+**How this was checked:** a scratch probe (headless, no window, no OS input) drove the real
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput`. A probe
+`RemoteConnector` wrote log lines through `ConnectReporter::line`, one count at a time, and stayed
+connecting. Line counts were 1, 2, 3, 6, 10, 30 and 100, at 626x322 (the minimum) and 1200x800, in
+Light and Dark, with 5 settle frames per count. Output was CPU-rasterized to PNG. A count of 0
+cannot be shown: by design, the view only appears after the first log line (F51.1).
+
+**Results:**
+- **Cancel stays put.** Its frame is `y 260.03..278.03` at 626x322 and `y 738.03..756.03` at
+  1200x800, the same at every line count, in both themes. It also stays put while one session grows
+  from 3 to 20, 40, 60 and 100 lines, and after a wheel scroll. The frame's bottom edge equals the
+  inner bottom (`rect.shrink(12)`). The label is centred: 4.0/4.0 px horizontal and 1.5/1.5 px
+  vertical padding.
+- **8 px gaps in every run.** The log viewport (the clip rect of the rows) is `98..252` at the
+  minimum size and `98..730` at 1200x800. The heading bottom (90) to the viewport top is 8.00 px.
+  The viewport bottom to Cancel's top is 8.00 px. When the log has overflowed, the newest row's
+  bottom is at the viewport bottom: 8.03 px above Cancel.
+- **Scrolling and stick-to-bottom still work.** While the log grows (20, 40, 60, 100 lines), the
+  newest line (`step N-1`) is always the bottom visible row. The scrollbar track exactly covers the
+  viewport (`98..252`) and only appears once the log overflows. A 300 pt wheel-up scrolls back to
+  `step 74..83`.
+- **The space under a short log looks fine.** The `ScrollArea` paints no frame or fill of its own,
+  so the space below 1-3 lines is the same `list_background` (Light `#FFFFFF`, Dark `#20232B`) as
+  the rest of the view's rounded container, with no seam or band. Cancel sits at the
+  container's bottom-left, like a dialog's footer button. At 1200x800 with 1 line it is 625 px
+  below the last row, which is a lot of space but does not look broken. Esc still cancels too, so
+  no task is filed.

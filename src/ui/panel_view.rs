@@ -1298,9 +1298,13 @@ pub fn show(
 /// `<elapsed>  <text>` row per `view.lines`, the time right-aligned in a
 /// column, in `palette.muted_text`, the text in `palette.text`, wrapping
 /// instead of being clipped when a line is too long for the row - UX review
-/// Finding 79/T273), and a clean 8 px below the log a `Cancel` button,
-/// left-aligned, with the same plain `egui::Button` the Find Files window's
-/// own `Stop` button uses (`ui/find_view.rs`). Returns whether `Cancel` was
+/// Finding 79/T273), and, pinned to the bottom of `rect` with a clean 8 px
+/// gap above it (so its position never depends on how many lines the log
+/// holds - UX review Finding 82/T276), a `Cancel` button, left-aligned, with
+/// the same plain `egui::Button` the Find Files window's own `Stop` button
+/// uses (`ui/find_view.rs`). The log fills the space between the heading and
+/// that fixed-position button, rather than sizing itself to its own content
+/// and letting `Cancel` follow after it. Returns whether `Cancel` was
 /// clicked this frame (`PanelOutput::cancel_connect`'s own doc comment) -
 /// this function itself never touches `AppState` (see the module doc
 /// comment).
@@ -1370,9 +1374,29 @@ fn connecting_view(
                 .map(|line| measure_text(ui, &format_line(line).0, body_font.clone()))
                 .fold(0.0_f32, f32::max);
 
+            // #82/T276: `auto_shrink([false, false])` (the same pattern
+            // `settings_view.rs` already uses for its tab content) keeps the
+            // `ScrollArea` filling the whole `log_h` reserved above rather
+            // than shrinking to its own content's height - otherwise, with
+            // few lines, `Cancel` (added right after this closure returns)
+            // would sit directly below the short scroll area instead of at
+            // the fixed position `log_h` reserves for it, and so would
+            // drift down one row (21 px) per log line as the content grew
+            // toward `log_h`.
+            //
+            // Code review MINOR 1/T276: `ScrollArea`'s own default
+            // `min_scrolled_height` (64.0) otherwise wins over `max_height`
+            // whenever `log_h` is smaller than that (a tall/wrapping
+            // heading on a short window, UX review Finding 84) - pinning it
+            // to `log_h` too keeps the area's height exactly `log_h`
+            // regardless, so `Cancel` (reserved right after it at the fixed
+            // `log_h` offset) is never pushed below `inner` and clipped
+            // away.
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .max_height(log_h)
+                .min_scrolled_height(log_h)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for line in view.lines {
                         let (time, text) = format_line(line);
@@ -14431,11 +14455,17 @@ mod tests {
     /// heading, since `.strong()` after `.color(palette.text)` paints no
     /// differently from a plain label), and the view's `GAP` (8 px) is a
     /// *clean* 8 px, not that plus the layout's own default
-    /// `item_spacing.y` stacked on top of it (Finding 81) - checked both
-    /// from the heading down to the log's first row, and from the log's
-    /// last row down to the `Cancel` button's own painted frame (its
+    /// `item_spacing.y` stacked on top of it (Finding 81) - checked from
+    /// the heading down to the log's first row. With this test's own
+    /// short, two-line log, `Cancel` is pinned below blank space rather
+    /// than following the log directly (T276/#82, below), so the gap from
+    /// the last row down to the `Cancel` button's own painted frame (its
     /// outer rect, not its text rect, which sits inside the button's own
-    /// padding and would understate the gap).
+    /// padding and would understate the gap) is only checked to be *at
+    /// least* 8 px here; [`connecting_view_cancel_position_does_not_
+    /// depend_on_log_line_count`], below, checks the clean 8 px gap
+    /// directly on an overflowing log, where the last row sits flush
+    /// against `Cancel`.
     #[test]
     fn connecting_view_heading_size_and_row_gaps_match_the_spec() {
         let (_dir, panel) = panel_with_files(1);
@@ -14527,12 +14557,225 @@ mod tests {
              row {first_row_rect:?})"
         );
 
+        // T276 (#82): with only two short lines the log no longer pulls
+        // `Cancel` up to sit a clean 8 px below the last row - `Cancel` is
+        // now pinned to the bottom of the view's inner area
+        // (`rect.shrink(MARGIN)`, `MARGIN` = 12.0 in `connecting_view`)
+        // regardless of how little content the log holds, so the two short
+        // lines leave blank space below them instead. The gap from the
+        // last row to the button can only be the clean 8 px this test used
+        // to require when the log's content fills (or overflows) the
+        // space reserved for it; with short content it must be at least
+        // that much. [`connecting_view_cancel_position_does_not_depend_on_
+        // log_line_count`], below, is the direct regression test for the
+        // pin itself.
         let last_row_to_button = cancel_frame_rect.top() - last_row_rect.bottom();
         assert!(
-            (last_row_to_button - 8.0).abs() <= 0.5,
-            "expected an 8 px gap from the last log row to the Cancel \
-             button's own frame, got {last_row_to_button} (last row \
+            last_row_to_button >= 8.0 - 0.5,
+            "expected at least an 8 px gap from the last log row to the \
+             Cancel button's own frame, got {last_row_to_button} (last row \
              {last_row_rect:?}, button frame {cancel_frame_rect:?})"
+        );
+        const MARGIN: f32 = 12.0;
+        let expected_button_bottom = table_area.bottom() - MARGIN;
+        assert!(
+            (cancel_frame_rect.bottom() - expected_button_bottom).abs() <= 1.0,
+            "expected Cancel's frame to be pinned to the bottom of the \
+             view's inner area ({expected_button_bottom}), got \
+             {cancel_frame_rect:?}"
+        );
+    }
+
+    /// T276 (#82), the direct regression test for the fix: `Cancel`'s
+    /// painted frame must sit at the same y-position whether the log holds
+    /// few lines or many - unlike the old layout, where `Cancel` followed
+    /// directly after the log's own `ScrollArea`, so each additional line
+    /// (until the log filled the available height) pushed it down one row
+    /// (21 px). Uses the same multi-pass settle as [`connecting_view_
+    /// with_100_lines_stays_clipped_and_shows_the_newest_line`] above for
+    /// the 100-line render, since `ScrollArea::stick_to_bottom` only
+    /// commits to the bottom-most offset once it has a previous frame's
+    /// content height to compare against.
+    ///
+    /// Code review MINOR 2/T276: also checks, directly on the 100-line
+    /// (overflowing, stuck-to-bottom) render, that the gap from the log's
+    /// last visible row (`step 99`) up to `Cancel`'s own frame is a clean
+    /// 8 px - the `last_row_to_button >= 8.0` check in
+    /// [`connecting_view_heading_size_and_row_gaps_match_the_spec`] only
+    /// requires *at least* 8 px (deliberately, for its own short, two-line
+    /// case, where `Cancel` is pinned below blank space rather than
+    /// following the log directly), so on its own it would not catch a
+    /// bug that enlarges both the `log_h` reservation and this gap
+    /// together by the same wrong amount.
+    #[test]
+    fn connecting_view_cancel_position_does_not_depend_on_log_line_count() {
+        let palette = test_palette();
+        let title = "Connecting to srv...";
+
+        fn render(
+            palette: &Palette,
+            title: &str,
+            lines: &[ConnectLine],
+        ) -> (egui::Rect, Vec<egui::epaint::ClippedShape>) {
+            let (_dir, panel) = panel_with_files(1);
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |_| {});
+            for _ in 0..5 {
+                output.textures_delta.clear();
+                output = ctx.run_ui(Default::default(), |ui| {
+                    ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                        let _ = show(
+                            ui,
+                            &panel,
+                            Side::Left,
+                            true,
+                            false,
+                            PanelChrome {
+                                search: None,
+                                mode: MatchMode::Prefix,
+                                drive_selector: DriveSelector::Combo,
+                                drives: &[],
+                                drive_menu: None,
+                                bookmark_menu: None,
+                                bookmarks: &[],
+                                saved_password_keys: &HashSet::new(),
+                                pending: Some(title),
+                                shown_path: &panel.path.display().to_string(),
+                                path_edit: None,
+                                palette,
+                                icons: None,
+                                drop_target: false,
+                                connecting: Some(ConnectingView { title, lines }),
+                            },
+                        );
+                    });
+                });
+            }
+            output.textures_delta.clear();
+
+            let cancel_text_rect =
+                text_rect(&output.shapes, "Cancel").expect("Cancel should be painted");
+            let cancel_frame_rect = smallest_containing_rect(&output.shapes, cancel_text_rect)
+                .expect("Cancel should paint its own frame rect");
+            (cancel_frame_rect, output.shapes)
+        }
+
+        let few_lines: Vec<ConnectLine> = (0..3)
+            .map(|i| ConnectLine {
+                at: Duration::from_millis(i as u64 * 50),
+                text: format!("step {i}"),
+            })
+            .collect();
+        let many_lines: Vec<ConnectLine> = (0..100)
+            .map(|i| ConnectLine {
+                at: Duration::from_millis(i as u64 * 50),
+                text: format!("step {i}"),
+            })
+            .collect();
+
+        let (few_rect, _) = render(&palette, title, &few_lines);
+        let (many_rect, many_shapes) = render(&palette, title, &many_lines);
+
+        assert!(
+            (few_rect.top() - many_rect.top()).abs() <= 0.5
+                && (few_rect.bottom() - many_rect.bottom()).abs() <= 0.5,
+            "Cancel's frame must not move with the log's line count: \
+             3 lines -> {few_rect:?}, 100 lines -> {many_rect:?}"
+        );
+
+        let last_row_rect = text_rect(&many_shapes, "step 99")
+            .expect("the newest (last) line's own text should be painted");
+        let last_row_to_button = many_rect.top() - last_row_rect.bottom();
+        assert!(
+            (last_row_to_button - 8.0).abs() <= 0.5,
+            "expected a clean 8 px gap from the log's last visible row to \
+             Cancel's own frame when the log overflows and sticks to the \
+             bottom, got {last_row_to_button} (last row {last_row_rect:?}, \
+             button frame {many_rect:?})"
+        );
+    }
+
+    /// Code review MINOR 1/T276: `ScrollArea`'s own default
+    /// `min_scrolled_height` is 64.0, which wins over `.max_height(log_h)`
+    /// whenever `log_h` is smaller than that - with this small a panel
+    /// (300x150), the heading alone leaves `log_h` at roughly 21 px, well
+    /// under 64, so without pinning `min_scrolled_height` to `log_h` too
+    /// the log area is forced to 64 px regardless, pushing `Cancel` (laid
+    /// out at the fixed `log_h` offset right after it) down past the
+    /// view's own `inner` area and off the edge of `shrink_clip_rect`'s
+    /// clip, so it fails to paint at all. With the fix, `Cancel`'s frame
+    /// bottom must sit exactly at `inner`'s own bottom edge
+    /// (`table_area.bottom() - MARGIN`), the same pin
+    /// [`connecting_view_heading_size_and_row_gaps_match_the_spec`] checks
+    /// at a comfortably tall panel size.
+    #[test]
+    fn connecting_view_cancel_stays_pinned_and_visible_when_log_h_is_small() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+        let title = "Connecting to srv...";
+        let lines: Vec<ConnectLine> = (0..3)
+            .map(|i| ConnectLine {
+                at: Duration::from_millis(i as u64 * 50),
+                text: format!("step {i}"),
+            })
+            .collect();
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        for _ in 0..5 {
+            output.textures_delta.clear();
+            output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 150.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView {
+                                title,
+                                lines: &lines,
+                            }),
+                        },
+                    );
+                });
+            });
+        }
+        output.textures_delta.clear();
+
+        let table_area = {
+            let mut rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+
+        let cancel_text_rect = text_rect(&output.shapes, "Cancel")
+            .expect("Cancel must still be painted even with a small log_h");
+        let cancel_frame_rect = smallest_containing_rect(&output.shapes, cancel_text_rect)
+            .expect("Cancel should paint its own frame rect");
+
+        const MARGIN: f32 = 12.0;
+        let expected_button_bottom = table_area.bottom() - MARGIN;
+        assert!(
+            (cancel_frame_rect.bottom() - expected_button_bottom).abs() <= 1.0,
+            "expected Cancel's frame to stay pinned to the bottom of the \
+             view's inner area ({expected_button_bottom}) even with a \
+             small log_h, got {cancel_frame_rect:?}"
         );
     }
 }

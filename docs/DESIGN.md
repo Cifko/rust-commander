@@ -9897,8 +9897,11 @@ Acceptance criteria:
        ` s` suffix (for example `0.4 s`, `12.0 s`), in `palette.muted_text`. `<text>` is in
        `palette.text`. The log scrolls vertically and sticks to the bottom, so the newest line is
        always visible;
-    3. 8 px below the log, a `Cancel` button, left-aligned, with the same widget style as the Find
-       Files window's `Stop` button (`ui/find_view.rs`).
+    3. a `Cancel` button, left-aligned, with the same widget style as the Find Files window's
+       `Stop` button (`ui/find_view.rs`), pinned to the bottom of the inner area with a clean 8 px
+       gap above it - so its position never depends on how many lines the log holds (#82/T276).
+       The log fills the remaining space between the heading and the button, rather than sizing
+       itself to its content and letting `Cancel` follow after it.
   - No old row, column header or cursor is drawn in the table area while the view is shown.
 - F51.3 **Log lines** (exact texts; Q317, Q318). Lines are only added, never rewritten. At most
   `MAX_LOG_LINES` (100) are kept; older ones are dropped first.
@@ -25288,11 +25291,26 @@ out in full during T270/T271's reviews). All three touch `src/ui/**`, so each ne
 ux-reviewer's APPROVE alongside the code review (CLAUDE.md). T278 depends on T276 landing first,
 so Cancel's rect is reserved before the (now capped) heading is laid out, per #84's own note.
 
-- [ ] T276 (F51): Pin the Connecting view's `Cancel` button to the bottom of the view, with the
+- [x] T276 (F51): Pin the Connecting view's `Cancel` button to the bottom of the view, with the
   log filling the space between the heading and the button, so `Cancel` no longer drifts down one
   row (21 px) per log line (#82). Amends F51.2's layout description in place. Needs ux-reviewer
   APPROVE.
   Deps: T270.
+  - **Done.** The log's `ScrollArea` gained `.max_height(log_h)`, `.min_scrolled_height(log_h)`
+    and `.auto_shrink([false, false])`, pinning it to exactly `log_h` regardless of content -
+    `min_scrolled_height` was needed on top of the others because egui's own 64px default floor
+    otherwise wins over `max_height` whenever `log_h < 64` (a real case, per #84's long-heading
+    scenario), which would have re-broken the pin exactly where it matters most. Cancel's position
+    is now derived purely from the panel rect/margins/gaps, never from line count. Code review
+    found 2 non-blocking MINORs (the `min_scrolled_height` gap, and a weakened/stale-commented gap
+    test) - both fixed before testing. Ux-review (headless) confirmed Cancel's position is
+    identical across 1-100 lines in both themes and both window sizes, found no visual regression
+    in the now-deliberately-blank space below a short log, and confirmed scrolling/stick-to-bottom
+    still work (#86 in `docs/UX_REVIEW.md`, no task needed). Independently tested end-to-end
+    through the real connect pipeline (a real `RemoteConnector` emitting real log lines through
+    `ConnectReporter`, real `AppState`/`CommanderApp::frame`), including the small-`log_h` edge
+    case (verified discriminating by reverting `min_scrolled_height` and watching Cancel get
+    clipped away entirely). `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
 - [ ] T277 (F23): The pending status line (the one F23.3/F41.2/F51 already write
   `Connecting to ...`-style text to) truncates to a single row with `...` and a hover tooltip for
