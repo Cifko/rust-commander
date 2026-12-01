@@ -3284,3 +3284,88 @@ instead of a bare comparison - see T281's "Done" note. The fully exact fix this 
 (reading `galley.elided` directly) would close the remaining sub-pixel residual, but given its
 size the orchestrator judged it not worth a dedicated task; left here only as a record in case a
 future pass wants to close it properly.)*
+
+### 90. T282's two-pass heading layout: fixes #88 without reopening #84; one Low follow-up, because hosts that just miss fitting in 2 rows at a word boundary still split mid-word (T282 UX review, F51.2, #88)
+
+**How this was checked:** I re-ran #88's own scratch probe (headless, no window, no OS input)
+unchanged against the T282 working tree. It drives the real `CommanderApp::frame` through
+`egui::Context::run_ui` with synthetic `RawInput`, gets the heading from `open_typed_path` ->
+`PendingNav::status`, and uses a probe `RemoteConnector` that writes 3 log lines and stays
+connecting. It covers the same 4 hosts at 626x322 (1x and 2x) and 1200x800, in Light and Dark,
+CPU-rasterized to PNG. The full text report was diffed line by line against the probe's T278 run.
+For the follow-up, I also compared plain `Fonts::layout_job` results at the panel's inner widths
+of 277, 400 and 564 px.
+
+**Results:**
+- **#88 is fixed.** At 626x322, `build-server-01.example.com` now lays out as `Connecting to `
+  (20..117.4) / `sftp://build-server-01.example.com...` (20..264.7), not elided. T278 alone gave
+  `...build-server-01.exa` / `mple.com...`. The result is the same in Light and Dark, and at 2x
+  (20..117.9 / 20..265.7). This matches #88's "Before T278" column exactly.
+- **Only that heading changed.** The diff against T278's run is exactly those 3 heading shapes
+  (medium host, Light 1x, Dark 1x and Light 2x). Every other line is byte-identical: all rects, row
+  texts, `elided` flags, colours (`#2B2824` / `#E7E4DD`), log clips, the 8.00 px heading-to-log and
+  log-to-Cancel gaps, and the tooltip shapes. The 2-row heading is still 34 px tall (73..107), so
+  switching the break style does not move the log or Cancel.
+- **#84 is not reopened.** The extreme 4x60-label host is still 2 rows and elided
+  (`Connecting to sftp://aaaa…` / `aaaa…aaaa…`), with row 2 ending in `…` at 293.9 px (inner edge
+  297) at 626 px, and at 582.9 px (inner edge 584) at 1200 px. Cancel's frame is still
+  `20,260..66.3,278` (`738..756` at 1200x800), fully inside the clip. The newest log line,
+  `Signed in.`, is still fully visible at 237..252. The hover tooltip still shows the full
+  280-character title (7 rows, `27,118..489.7,237`) in `palette.text`.
+- **No artefacts from the two passes.** The measuring pass uses `ui.available_width()` in the same
+  top-down `Ui` that `Label::layout_in_ui` uses right afterwards. In that layout, the label also
+  sets `wrap.max_width = available_width`, so the measured and painted widths are identical. Each
+  frame paints exactly one heading shape: 2 title shapes when not hovered (heading and status
+  line), and 3 with the tooltip. Which pass gets used depends only on the title and that width.
+  The width is the same every frame at a fixed window size, so the heading cannot flip between
+  the two layouts from frame to frame. (The probe records only the last of its 6 frames, so this
+  is reasoned from the code, not measured per frame.)
+
+**Follow-up (Low):** the fallback is all-or-nothing. A heading that does not fit in 2 rows at a
+word boundary, but would fit in full if broken anywhere, still splits mid-word. These are mid-length
+hosts that are shown in full. For example, #88's own 74-character
+`a-very-long-host-name.engineering.example.com:2222` still reads
+`Connecting to sftp://a-very-long-host-na` / `me.engineering.example.com:2222...` at 277 px, and
+`...engineering.exa` / `mple.com:2222...` at 400 px. `files.example.com/home/alice/projects/2026/reports`
+reads `.../files.example.com/h` / `ome/alice/...`. The reason: in epaint 0.36.2,
+`RowBreakCandidates::get(false)` always prefers a space over a dash or punctuation, so the only
+word-boundary layout breaks after `Connecting to `, and that one elides. A middle pass fixes it.
+If the first layout is elided, lay out the same text with its spaces swapped for U+00A0. epaint
+skips `NON_BREAKING_SPACE` when it looks for break candidates, so it falls back to the last dash or
+punctuation that fits. Keep that result only if it is not elided. Measured with `layout_job`:
+- 277 px: `Connecting to sftp://a-very-long-host-` / `name.engineering.example.com:2222...`
+  and `Connecting to sftp://files.example.com/` / `home/alice/projects/2026/reports...`, both
+  shown in full.
+- 400 px: the same `host-` / `name...` break.
+- The extreme host still elides in this pass (`Connecting to sftp://` / `aaaa…`, showing 57
+  characters, against 73 for `break_anywhere`), so it falls through to T278's `break_anywhere`
+  packing, and #84 is unaffected.
+- `build-server-01.example.com` never reaches this pass, because pass 1 already fits it.
+
+Two caveats for the implementer. First, the U+00A0 text is only ever painted unelided, so no
+tooltip is shown for it. But the galley's `job.text` would no longer equal `view.title` byte for
+byte, so the test helpers that find the heading by exact text (`text_rows_in_rect`,
+`text_rect_in_rect`) would need to normalise U+00A0. Second, check that the proportional font
+draws U+00A0 the same width as a space. The measurements above suggest it does: `shown` counts
+match, and the rows' widths fit the same budget.
+
+Why it matters, and why Low: a mid-word split like `host-na` / `me` reads as a rendering fault in
+the one line that tells the user which server they are connecting to. But no text is lost, and it
+only happens in the narrow-panel band where a host just misses fitting in 2 rows at a word
+boundary.
+
+- [ ] T284 (F51): When the Connecting view's word-boundary heading layout (T282 pass 1) comes back
+  elided, try a middle pass before `break_anywhere`. Use the same 2-row `LayoutJob`, with the
+  title's spaces replaced by U+00A0 (so epaint falls back to the last dash or punctuation that
+  fits) and `break_anywhere = false`. Use it only if it is not elided; otherwise keep T282's
+  `break_anywhere = true` pass. Test (headless, 300x250 single-panel fixture as in T282's test):
+  `Connecting to sftp://a-very-long-host-name.engineering.example.com:2222...` is 2 rows, not
+  elided, with row 1 ending in `host-` and row 2 starting with `name.`. The
+  `build-server-01.example.com` heading still breaks after `Connecting to `. #84's 4x60-label
+  heading is still elided, with row 1 starting `Connecting to sftp://a`, and Cancel stays inside
+  the inner rect. Needs ux-reviewer APPROVE. Low priority. Deps: T282.
+
+*(Not merged into `docs/DESIGN.md`. This is the third round of a chain of ever-narrower cosmetic
+follow-ups on the Connecting view's heading (T278 -> #88/T282 -> #90/T284); the orchestrator
+judged this one not worth pursuing further given how narrow the remaining case is. Left here only
+as a record in case a future pass wants to close it.)*

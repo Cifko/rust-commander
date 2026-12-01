@@ -25393,7 +25393,7 @@ a low-priority polish fix on top of the task that introduced it.
     watching the color/band assertions fail. `cargo build`/`test`/`clippy -D warnings`/
     `fmt --check` clean.
 
-- [ ] T282 (F51): The Connecting view's 2-row heading (T278) keeps word-boundary wrapping when the
+- [x] T282 (F51): The Connecting view's 2-row heading (T278) keeps word-boundary wrapping when the
   text fits in 2 rows, using `break_anywhere = true` only when a `break_anywhere = false` layout
   first comes back elided (#88 - low priority, non-blocking). Lay the heading out twice: first with
   `max_rows = 2`, `break_anywhere = false` (T278's pre-existing word-boundary behaviour for any
@@ -25408,6 +25408,27 @@ a low-priority polish fix on top of the task that introduced it.
   #84's 4x60-label heading is still 2 rows, elided, with row 1 starting `Connecting to sftp://a`;
   `Cancel`'s frame is still inside the inner rect. Needs ux-reviewer APPROVE.
   Deps: T278.
+  - **Done.** The heading is now laid out twice via a `build_heading_job(break_anywhere: bool)`
+    closure: first with `break_anywhere = false` (measured via `ui.fonts_mut(|fonts|
+    fonts.layout_job(job.clone()))`, never painted); only if that galley's `elided` is `true` is
+    a second job built with `break_anywhere = true` (T278's original packing) and used instead -
+    exactly one job is ever passed to `ui.label(...)`. The misattributed comment is corrected to
+    give the real reason (word-boundary breaking can strand row 2 for the host alone, eliding it
+    almost entirely). Code review confirmed the measuring pass is field-for-field identical to
+    what `Label::layout_in_ui` would paint (unlike T281's earlier measure-then-decide pattern,
+    which did disagree with egui in a narrow band) - no fix round needed, only non-blocking notes
+    (a test using the established ~300px single-panel fixture rather than the task's literal
+    "626x322", and an unrelated, pre-existing timing-flaky test elsewhere, not caused by this
+    diff). Ux-review (headless, before/after pixel diff against T278's own probe) confirmed
+    ordinary hosts now wrap at "Connecting to " again while #84's extreme case still elides
+    correctly and `Cancel` stays fully visible - and filed one further Low, non-blocking follow-up
+    (#90/T284: a middle case - a host that doesn't fit via word-boundary wrapping but would fit in
+    full via character packing - still splits mid-word rather than using a 3-way layout;
+    deliberately not pursued further, left as a backlog record only). Independently tested at
+    realistic single-panel geometry, including a binary search for the exact word-boundary/
+    `break_anywhere` fallback threshold, with discriminating power confirmed by reverting to
+    T278's unconditional `break_anywhere = true` and watching the mid-word-split symptom
+    reproduce exactly. `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
 ### Tasks for F52 (directory size on Space) (T279-T280)
 

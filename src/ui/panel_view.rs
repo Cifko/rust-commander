@@ -1411,40 +1411,52 @@ fn connecting_view(
             // `inner` - pushing `Cancel` below `inner` and clipping it away
             // entirely (`ui.shrink_clip_rect(inner)` above). A `LayoutJob`
             // with `wrap.max_rows = 2` caps the heading at 2 rows (about
-            // 34 px for this font), eliding the rest with `…`;
-            // `break_anywhere = true` is needed so the 2-row elision lands
-            // cleanly for #84's own extreme case: in epaint 0.36.2,
-            // `RowBreakCandidates::get` already falls back from word
-            // boundaries to dashes, then punctuation, then any character
-            // even with `break_anywhere = false`, so a space-less label
-            // would still break rather than overflow without this flag.
-            // What the flag actually changes is *preferring* a break at the
-            // last glyph that fits over one at the last word boundary - with
-            // word-boundary breaking, the last of the 2 rows can end well
-            // short of `max_width` at an early word boundary, leaving less
-            // of the heading shown before the `…` than the 2-row budget
-            // allows (per the ux-reviewer's own analysis, simply flipping
-            // this to `false` would make #84's case worse: "Connecting to "
-            // / "sftp://…", with even less content shown). The tradeoff -
-            // ordinary, shorter 2-row headings now also break mid-word
-            // instead of after a word boundary, since this flag applies to
-            // every heading, not just extreme ones - is filed separately as
-            // candidate task T282 in `docs/UX_REVIEW.md` for a future
-            // design decision; it is not addressed here. Passing a
+            // 34 px for this font), eliding the rest with `…`. Passing a
             // `LayoutJob` (rather than a plain string/`RichText`) still gets
             // `Label`'s own default `show_tooltip_when_elided` hover tooltip
             // for free, showing `view.title` in full - `galley.job.text`
             // keeps the complete, un-elided input text regardless of how
             // many rows the layout itself was capped to.
-            let mut heading_job = egui::text::LayoutJob::single_section(
-                view.title.to_string(),
-                egui::TextFormat::simple(
-                    egui::FontId::new(body_font.size + 2.0, body_font.family.clone()),
-                    palette.text,
-                ),
-            );
-            heading_job.wrap.max_rows = 2;
-            heading_job.wrap.break_anywhere = true;
+            //
+            // UX review Finding 88/T282: `break_anywhere` is laid out in two
+            // passes rather than left on unconditionally, because it has a
+            // real cost for ordinary headings. With word-boundary breaking
+            // (`break_anywhere = false`), a 2-row heading that fits wraps
+            // the same way it did before T278 - e.g. after "Connecting to "
+            // - which reads cleanly. Turning `break_anywhere` on
+            // unconditionally instead splits those same, non-elided
+            // headings mid-word (e.g. inside "example.com"), which looks
+            // broken rather than intentionally wrapped. But word-boundary
+            // breaking has its own failure mode on #84's *extreme* headings:
+            // the first row breaks at the space after "Connecting to ",
+            // leaving row 2 for the host alone, which then elides to
+            // "Connecting to " / "sftp://…" at the panel's minimum width,
+            // losing the host entirely. So `break_anywhere` is only turned
+            // on for the case that actually needs it: lay the heading out
+            // first with `break_anywhere = false`, and only if that layout
+            // comes back `elided` (word-boundary wrapping couldn't fit it
+            // in 2 rows), lay it out again with `break_anywhere = true` so
+            // the elided heading packs as much of the host in before the
+            // `…` as the 2-row budget allows.
+            let heading_width = ui.available_width();
+            let heading_font = egui::FontId::new(body_font.size + 2.0, body_font.family.clone());
+            let build_heading_job = |break_anywhere: bool| {
+                let mut job = egui::text::LayoutJob::single_section(
+                    view.title.to_string(),
+                    egui::TextFormat::simple(heading_font.clone(), palette.text),
+                );
+                job.wrap.max_width = heading_width;
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = break_anywhere;
+                job
+            };
+            let word_break_job = build_heading_job(false);
+            let word_break_galley = ui.fonts_mut(|fonts| fonts.layout_job(word_break_job.clone()));
+            let heading_job = if word_break_galley.elided {
+                build_heading_job(true)
+            } else {
+                word_break_job
+            };
             ui.label(heading_job);
             ui.add_space(extra_gap);
 
@@ -7048,6 +7060,36 @@ mod tests {
                     if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
                 {
                     Some(text_shape.galley.rows.len())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text, rect))
+    }
+
+    /// T282: the painted text of each row (`Row::text()`, which includes
+    /// egui's `…` overflow glyph on an elided row) of the first
+    /// `Shape::Text` shape whose text is exactly `text` *and* whose own
+    /// position lies inside `rect` - the same disambiguation
+    /// [`text_rect_in_rect`]/[`text_row_count_in_rect`] above use, but
+    /// returning each row separately instead of a joined string (unlike
+    /// [`painted_rendered_text`]) or just a count, so a test can check
+    /// *where* the heading actually wrapped (e.g. after "Connecting to "
+    /// at a word boundary, vs. mid-word).
+    fn text_rows_in_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        rect: egui::Rect,
+    ) -> Option<Vec<String>> {
+        fn walk(shape: &egui::Shape, text: &str, rect: egui::Rect) -> Option<Vec<String>> {
+            match shape {
+                egui::Shape::Text(text_shape)
+                    if text_shape.galley.job.text == text && rect.contains(text_shape.pos) =>
+                {
+                    Some(text_shape.galley.rows.iter().map(|r| r.text()).collect())
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text, rect)),
                 _ => None,
@@ -15041,6 +15083,140 @@ mod tests {
              fully above Cancel's own frame {cancel_frame_rect:?}, not \
              overlapping or painted below it"
         );
+
+        // T282/#88: an extreme heading like this one must still be *elided*
+        // (word-boundary wrapping alone cannot fit it in 2 rows, so the
+        // `break_anywhere = true` fallback pass must have been used) and
+        // pack as much of the host into row 1 as the 2-row budget allows -
+        // starting with "Connecting to sftp://a", the same content T278's
+        // own measurement recorded, not falling back to the word-boundary
+        // layout's much shorter "Connecting to " first row.
+        let rows = text_rows_in_rect(&output.shapes, &title, table_area)
+            .expect("the heading's rows should be found inside the table area");
+        assert_eq!(rows.len(), 2, "expected the heading to use exactly 2 rows");
+        assert!(
+            rows[0].starts_with("Connecting to sftp://a"),
+            "expected row 1 to pack host text past the word boundary after \
+             \"Connecting to \", got {:?}",
+            rows[0]
+        );
+        let (elided, _) = text_elided_and_rows_in_rect(&output.shapes, &title, table_area)
+            .expect("the heading should report whether it was elided");
+        assert!(
+            elided,
+            "expected the extreme heading to still be elided after T282's \
+             two-pass layout"
+        );
+    }
+
+    /// T282/#88: an *ordinary* heading that needs 2 rows but fits cleanly
+    /// should keep breaking at a word boundary - the same place it broke
+    /// before T278 ever introduced `break_anywhere` - instead of splitting
+    /// mid-word inside the host name. Before this task, `break_anywhere =
+    /// true` applied unconditionally, which split this exact host
+    /// (`build-server-01.example.com`) as `Connecting to sftp://build-
+    /// server-01.exa` / `mple.com...`, per #88's own measurement. Uses the
+    /// same 300x250 single-panel fixture as the other Connecting-view
+    /// tests in this module (T276/T278's own review round), not an
+    /// unrealistically wide full-window render.
+    #[test]
+    fn connecting_view_ordinary_two_row_heading_wraps_at_a_word_boundary() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = test_palette();
+        let host = "build-server-01.example.com";
+        let title = format!("Connecting to sftp://{host}...");
+        let lines = vec![ConnectLine {
+            at: Duration::ZERO,
+            text: format!("Looking up {host}..."),
+        }];
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        for _ in 0..5 {
+            output.textures_delta.clear();
+            output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 250.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            saved_password_keys: &HashSet::new(),
+                            pending: Some(title.as_str()),
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                            connecting: Some(ConnectingView {
+                                title: &title,
+                                lines: &lines,
+                            }),
+                        },
+                    );
+                });
+            });
+        }
+        output.textures_delta.clear();
+
+        let table_area = {
+            let mut rects = table_area_rects(&output.shapes, &palette);
+            assert_eq!(rects.len(), 1, "sanity: exactly one table area");
+            rects.remove(0)
+        };
+        const MARGIN: f32 = 12.0;
+        let inner = table_area.shrink(MARGIN);
+
+        let (elided, row_count) = text_elided_and_rows_in_rect(&output.shapes, &title, table_area)
+            .expect("the heading should be painted inside the table area");
+        assert_eq!(
+            row_count, 2,
+            "expected this host to need exactly 2 rows to fit"
+        );
+        assert!(
+            !elided,
+            "expected an ordinary 2-row heading to fit without eliding, so \
+             the word-boundary (break_anywhere = false) layout should be \
+             used, not the break_anywhere fallback"
+        );
+
+        let rows = text_rows_in_rect(&output.shapes, &title, table_area)
+            .expect("the heading's rows should be found inside the table area");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0], "Connecting to ",
+            "expected row 1 to break at the word boundary after \
+             \"Connecting to \", not mid-word inside the host, got {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[1].starts_with("sftp://"),
+            "expected row 2 to start with the full \"sftp://\" scheme, not \
+             a fragment of it, got {:?}",
+            rows[1]
+        );
+        assert!(
+            !rows[0].contains("exa") && !rows[1].starts_with("mple"),
+            "expected the host \"example.com\" not to be split mid-word \
+             (the pre-T282 bug), got rows {rows:?}"
+        );
+
+        let heading_rect = text_rect_in_rect(&output.shapes, &title, table_area)
+            .expect("the heading's own painted rect should be found inside the table area");
+        assert!(
+            inner.expand(0.5).contains_rect(heading_rect),
+            "expected the heading {heading_rect:?} to be painted fully \
+             inside the view's inner rect {inner:?}"
+        );
     }
 
     // ---- Independent tester coverage for T278 (F51.2, #84/#88) --------
@@ -15594,5 +15770,275 @@ mod tests {
                  {last_row_rect:?}, Cancel frame {cancel_frame_rect:?})"
             );
         }
+    }
+
+    // ---- Independent tester coverage for T282 (F51.2, #88) ------------
+    //
+    // Fresh coverage for T282's own fix (lay the heading out twice - first
+    // with `break_anywhere = false`, T278's pre-existing word-boundary
+    // behaviour; only if *that* layout comes back `elided`, lay it out
+    // again with `break_anywhere = true` and use that instead), written
+    // from scratch against `docs/DESIGN.md`'s T282 bullet and
+    // `docs/UX_REVIEW.md` finding #88. Reuses this module's existing
+    // render/measurement helpers (`tester_render_connecting_view`,
+    // `text_elided_and_rows_in_rect`, `text_rows_in_rect`) but with its
+    // own fixtures, geometry derivation (the *measured* minimum
+    // single-panel size, not a literal) and thresholds, so it cannot pass
+    // or fail in lockstep with the programmer's own two T282 tests above
+    // by sharing their exact inputs.
+
+    /// T282 check 1 (#88's own reproduction case): an ordinary host that
+    /// needs exactly 2 rows to fit - `build-server-01.example.com`, the
+    /// exact host #88's own measurement table used - must wrap at the
+    /// word boundary after "Connecting to ", not mid-word inside
+    /// "example.com" the way `break_anywhere = true` unconditionally (T278
+    /// alone) did: `...build-server-01.exa` / `mple.com...`, per #88's own
+    /// "Before T278" vs "T278 alone" columns. Rendered at the *measured*
+    /// minimum realistic single-panel size via
+    /// `measured_min_table_width`/`min_inner_size_floor` (not a
+    /// hand-picked literal), with its own log-line fixture.
+    #[test]
+    fn tester2_t282_ordinary_two_row_heading_wraps_at_a_word_boundary_not_elided() {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+
+        let host = "build-server-01.example.com";
+        let title = format!("Connecting to sftp://{host}...");
+        let lines = vec![
+            ConnectLine {
+                at: Duration::ZERO,
+                text: "Resolving DNS...".to_string(),
+            },
+            ConnectLine {
+                at: Duration::from_millis(80),
+                text: format!("Connected to {host}"),
+            },
+        ];
+
+        let (shapes, table_area) =
+            tester_render_connecting_view(egui::vec2(panel_w, panel_h), &title, &lines);
+
+        let (elided, row_count) = text_elided_and_rows_in_rect(&shapes, &title, table_area)
+            .expect("the heading should be painted inside the table area");
+        assert_eq!(
+            row_count, 2,
+            "sanity: this host should need exactly 2 rows to fit, got {row_count}"
+        );
+        assert!(
+            !elided,
+            "expected an ordinary host that fits in 2 rows not to be \
+             elided after T282's fix, got elided={elided}"
+        );
+
+        let rows = text_rows_in_rect(&shapes, &title, table_area)
+            .expect("the heading's rows should be found inside the table area");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0], "Connecting to ",
+            "expected row 1 to be exactly \"Connecting to \" \
+             (break_anywhere = false, word-boundary wrap), got {:?}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[1],
+            format!("sftp://{host}..."),
+            "expected row 2 to hold the full scheme and host intact, not \
+             split mid-word, got {:?}",
+            rows[1]
+        );
+        assert!(
+            !rows[0].ends_with("exa") && !rows[1].starts_with("mple"),
+            "expected \"example.com\" not to be split mid-word (the \
+             pre-T282, break_anywhere-always-on bug), got rows {rows:?}"
+        );
+    }
+
+    /// T282 check 2 (#84/T278's own extreme-heading scenario, still): a
+    /// 4-label, 60-character-per-label host (a different label letter
+    /// than the programmer's own fixture, deliberately) must still be
+    /// capped at 2 rows, still elided with "…", and `Cancel`'s frame must
+    /// still be fully inside the view's inner rect - T282's two-pass
+    /// change must not reopen #84 by leaving `break_anywhere` off when the
+    /// word-boundary pass genuinely cannot fit the text.
+    #[test]
+    fn tester2_t282_extreme_heading_is_still_capped_elided_and_keeps_cancel_inside() {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+
+        let label = "y".repeat(60);
+        let host = format!("{label}.{label}.{label}.{label}.example");
+        let title = format!("Connecting to sftp://u@{host}:22...");
+        let lines = vec![ConnectLine {
+            at: Duration::ZERO,
+            text: "Opening channel...".to_string(),
+        }];
+
+        let (shapes, table_area) =
+            tester_render_connecting_view(egui::vec2(panel_w, panel_h), &title, &lines);
+        let inner = table_area.shrink(12.0);
+
+        let (elided, row_count) = text_elided_and_rows_in_rect(&shapes, &title, table_area)
+            .expect("the heading should be painted inside the table area, even elided");
+        assert_eq!(
+            row_count, 2,
+            "expected the extreme heading to use exactly 2 rows, got {row_count}"
+        );
+        assert!(
+            elided,
+            "expected the extreme heading to still be elided - T278's cap \
+             must still be in force after T282's two-pass change"
+        );
+
+        let rows = text_rows_in_rect(&shapes, &title, table_area)
+            .expect("the heading's rows should be found inside the table area");
+        assert!(
+            rows[0].starts_with("Connecting to sftp://u@y"),
+            "expected row 1 to pack host text past the word boundary \
+             (the break_anywhere fallback pass must have engaged), got \
+             {:?}",
+            rows[0]
+        );
+
+        let cancel_text_rect = text_rect(&shapes, "Cancel")
+            .expect("Cancel should still be painted with an extreme heading");
+        let cancel_frame_rect = smallest_containing_rect(&shapes, cancel_text_rect)
+            .expect("Cancel should paint its own frame rect");
+        assert!(
+            inner.expand(0.5).contains_rect(cancel_frame_rect),
+            "expected Cancel's frame {cancel_frame_rect:?} to stay fully \
+             inside the view's inner rect {inner:?} with an extreme \
+             heading, even after T282's change"
+        );
+    }
+
+    /// T282 check 3: a short host that fits on a single row must render
+    /// exactly as before - 1 row, never elided - proving the two-pass
+    /// change only ever engages once a heading already needs 2 rows.
+    #[test]
+    fn tester2_t282_short_heading_stays_a_single_row_and_unelided() {
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+
+        let title = "Connecting to sftp://db1...";
+        let lines = vec![ConnectLine {
+            at: Duration::from_millis(5),
+            text: "Opening sftp://db1...".to_string(),
+        }];
+
+        let (shapes, table_area) =
+            tester_render_connecting_view(egui::vec2(panel_w, panel_h), title, &lines);
+
+        let (elided, row_count) = text_elided_and_rows_in_rect(&shapes, title, table_area)
+            .expect("the heading should be painted inside the table area");
+        assert_eq!(
+            row_count, 1,
+            "a short host should still need just 1 row, got {row_count}"
+        );
+        assert!(
+            !elided,
+            "a short, fully-fitting heading should never be elided"
+        );
+    }
+
+    /// T282 check 4: the fallback from `break_anywhere = false` to
+    /// `break_anywhere = true` must engage exactly when, and only when,
+    /// the first (word-boundary) pass would have elided the heading - not
+    /// before (which would needlessly mid-word-split a host that already
+    /// fit, check 1's failure mode) and not after (which would needlessly
+    /// leave a host elided that `break_anywhere` could have shown in
+    /// full). Grows a single-label host one character at a time and
+    /// binary-searches, against the *actually rendered* heading (not a
+    /// reimplementation of `connecting_view`'s own two-pass logic), for
+    /// the exact host length at which the painted row 1 stops being
+    /// exactly "Connecting to " (the unmistakable signature of the
+    /// word-boundary-only pass) and starts packing host characters into
+    /// row 1 instead (the signature of the `break_anywhere` fallback).
+    /// Both immediately below and immediately at that length, the full
+    /// heading must still be shown, un-elided - proving the switch costs
+    /// no visible content right at the boundary.
+    #[test]
+    fn tester2_t282_fallback_switches_on_at_the_exact_length_word_boundary_stops_fitting() {
+        fn host_for(n: usize) -> String {
+            format!("{}.example.com", "q".repeat(n))
+        }
+        fn probe(panel_w: f32, panel_h: f32, n: usize) -> (bool, bool, usize) {
+            let host = host_for(n);
+            let title = format!("Connecting to sftp://{host}...");
+            let lines = vec![ConnectLine {
+                at: Duration::ZERO,
+                text: "probe".to_string(),
+            }];
+            let (shapes, table_area) =
+                tester_render_connecting_view(egui::vec2(panel_w, panel_h), &title, &lines);
+            let (elided, row_count) = text_elided_and_rows_in_rect(&shapes, &title, table_area)
+                .expect("the heading should be painted inside the table area");
+            let rows = text_rows_in_rect(&shapes, &title, table_area)
+                .expect("the heading's rows should be found inside the table area");
+            let used_fallback = row_count == 2 && rows[0] != "Connecting to ";
+            (used_fallback, elided, row_count)
+        }
+
+        let ctx = egui::Context::default();
+        let panel_w = measured_min_table_width(&ctx);
+        let panel_h = crate::ui::min_inner_size_floor(&ctx).y;
+
+        let mut lo = 10usize;
+        let mut hi = 160usize;
+        let (lo_fallback, lo_elided, lo_rows) = probe(panel_w, panel_h, lo);
+        assert!(
+            !lo_fallback && !lo_elided,
+            "sanity: a {lo}-char label should still fit via plain \
+             word-boundary wrapping without the fallback, got \
+             fallback={lo_fallback}, elided={lo_elided}, rows={lo_rows}"
+        );
+        let (hi_fallback, _, _) = probe(panel_w, panel_h, hi);
+        assert!(
+            hi_fallback,
+            "sanity: a {hi}-char label should already need the \
+             break_anywhere fallback"
+        );
+
+        // Binary search for the smallest n in (lo, hi] where the fallback
+        // is used - monotonic in n, since a longer host can only ever fit
+        // the same or worse under identical word-boundary rules.
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let (used, _, _) = probe(panel_w, panel_h, mid);
+            if used {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+
+        let (below_fallback, below_elided, below_rows) = probe(panel_w, panel_h, lo);
+        assert!(
+            !below_fallback,
+            "expected the host just below the threshold ({lo} chars) to \
+             still use the plain word-boundary pass"
+        );
+        assert!(
+            !below_elided,
+            "expected the host just below the threshold ({lo} chars, \
+             {below_rows} row(s)) to be fully shown, not elided"
+        );
+
+        let (at_fallback, at_elided, at_rows) = probe(panel_w, panel_h, hi);
+        assert!(
+            at_fallback,
+            "expected the host right at the threshold ({hi} chars) to use \
+             the break_anywhere fallback pass"
+        );
+        assert!(
+            !at_elided,
+            "expected the host right at the threshold ({hi} chars, \
+             {at_rows} row(s)) to still be shown in full via the \
+             fallback - if it were elided here, the fallback would have \
+             kicked in one character too late, losing content it could \
+             have shown in full"
+        );
     }
 }
