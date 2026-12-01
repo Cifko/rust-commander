@@ -2762,11 +2762,21 @@ impl AppState {
                     self.navigate_plan(side, plan);
                 }
             }
-            Command::ToggleMark => self.active_panel_mut().toggle_mark(),
+            Command::ToggleMark => {
+                let side = self.active;
+                let idx = self.panel(side).cursor;
+                let was_marked = self.panel(side).is_marked(idx);
+                self.panel_mut(side).toggle_mark();
+                self.start_dir_size_if_turned_on(side, idx, was_marked);
+            }
             Command::ToggleMarkAndDown => {
-                let panel = self.active_panel_mut();
+                let side = self.active;
+                let idx = self.panel(side).cursor;
+                let was_marked = self.panel(side).is_marked(idx);
+                let panel = self.panel_mut(side);
                 panel.toggle_mark();
                 panel.move_cursor(1);
+                self.start_dir_size_if_turned_on(side, idx, was_marked);
             }
             // F2.1: opens the "Create directory" dialog, prefilled from the
             // cursor item per Q1 (confirmed): a file or directory (not `..`)
@@ -4142,6 +4152,32 @@ impl AppState {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
         }
+    }
+
+    /// F52.1 (T280): after `Command::ToggleMark`/`Command::ToggleMarkAndDown`
+    /// has already toggled the mark on row `idx` of `side`'s panel, starts a
+    /// background directory-size calculation for it if (and only if) that
+    /// toggle actually turned the entry *on* - `was_marked` is the mark state
+    /// the caller captured just before toggling, so `!was_marked &&
+    /// self.panel(side).is_marked(idx)` is exactly "this toggle turned it on"
+    /// (never true for an unmark, and never true for `..`, which
+    /// `toggle_mark_at` never marks in the first place). `PanelState::
+    /// start_dir_size` itself is the one that checks the entry is a plain
+    /// `Dir` and every other eligibility rule (F52.1, F52.4) - this only
+    /// decides *whether* to call it, and supplies the `is_network` it can't
+    /// work out on its own (`self.mounts.is_network`, never a hard-coded
+    /// `false` - review round 2 of T279 closed exactly this gap for a Linux
+    /// gvfs-mounted SMB share, which looks like a local path with no UNC
+    /// prefix and no `archive`/`remote` set).
+    fn start_dir_size_if_turned_on(&mut self, side: Side, idx: usize, was_marked: bool) {
+        if was_marked || !self.panel(side).is_marked(idx) {
+            return;
+        }
+        let Some(name) = self.panel(side).entries.get(idx).map(|e| e.name.clone()) else {
+            return;
+        };
+        let is_network = self.mounts.is_network(&self.panel(side).path);
+        self.panel_mut(side).start_dir_size(&name, is_network);
     }
 
     /// The "activate a panel" half of a plain click (F1.10, Q3): ends a
@@ -6891,6 +6927,28 @@ impl AppState {
             .into_iter()
             .flatten()
             .min()
+    }
+
+    /// F52.1/F52.6 (T280): applies the directory-size calculations that
+    /// finished since the last frame, for both panels - called by
+    /// `ui/mod.rs` every frame, unconditionally, the same "a background
+    /// result has nothing to do with any open dialog" reasoning
+    /// `drain_connect_log`/`poll_edit_watches` already follow in `poll_net`
+    /// above (a size calculation is not folded into `poll_net` itself since
+    /// it is not keyed by `net_pending`/`net_rx` at all, Q332).
+    pub fn poll_dir_sizes(&mut self) {
+        self.left.poll_dir_sizes();
+        self.right.poll_dir_sizes();
+    }
+
+    /// Whether `ui/mod.rs` should keep requesting a repaint because some
+    /// panel still has a directory-size calculation outstanding (F52.1/
+    /// F52.5). Unlike `net_repaint_after`, a calculation has no fixed
+    /// schedule to wait for (no timeout, no delay before it may finish), so
+    /// this only reports whether to keep polling at all, every frame, until
+    /// it next reports `false`.
+    pub fn any_dir_size_calculating(&self) -> bool {
+        self.left.is_calculating_dir_sizes() || self.right.is_calculating_dir_sizes()
     }
 
     /// The F23.3 status text of `side`'s pending read, or `None` when it has

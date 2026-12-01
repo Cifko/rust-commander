@@ -2916,6 +2916,8 @@ Check: both gaps measure 8.0 px.
 
 ### 82. Connecting view: the Cancel button moves down each time a log line arrives (Low, nice-to-have; found during T270's UX review)
 
+*(Merged into `docs/DESIGN.md`'s task list as T276, under "Tasks for F51/F23 UX follow-ups" - that is now the authoritative copy of this task's checkbox.)*
+
 **What's wrong:** Cancel sits right under the log, and the log is only as tall as its lines. So
 until the log fills the panel, every new line pushes the button down one row (21 px), from
 y=267 with 8 lines to y=738 with 100 lines at 1200x800.
@@ -2934,6 +2936,8 @@ then stays put. Another option is to put it beside the heading, top-right.
 
 ### 83. The status line letter-spaces a long pending status across the panel when it wraps at a narrow width (Low; pre-existing, seen during T270's UX review)
 
+*(Merged into `docs/DESIGN.md`'s task list as T277, under "Tasks for F51/F23 UX follow-ups" - that is now the authoritative copy of this task's checkbox.)*
+
 **What's wrong:** at 626x322 with `Connecting to sftp://a-very-long-host.example:2222...`, the
 status line wraps to 2 rows. The first row `Connecting to` is painted with its letters spread
 across the whole panel width (`C o n n e c t i n g   t o`). The second row's galley ends at
@@ -2949,6 +2953,8 @@ tooltip, the way the path header already does. Do not wrap it.
   ux-reviewer APPROVE.
 
 ### 84. Connecting view: a very long host name makes the heading so tall that Cancel is pushed out of the view and the log shrinks to a clipped sliver (MINOR; found during T271's rendering check)
+
+*(Merged into `docs/DESIGN.md`'s task list as T278, under "Tasks for F51/F23 UX follow-ups" - that is now the authoritative copy of this task's checkbox.)*
 
 **How this was checked (T271):** the T270 scratch probe (headless, no window): the real
 `CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput`, a held probe
@@ -3002,3 +3008,37 @@ before the heading is laid out, so Cancel can never be the item that gets clippe
   Test (headless): at 626x322 with `cd sftp://u@<4x60-char-label host>.example:2222`, the
   heading galley has <= 2 rows, `Cancel`'s text shape is painted fully inside the view's inner
   rect, and the newest log line's text is painted. Needs ux-reviewer APPROVE.
+
+### 85. T280's `Calculating...` Size cell: checked, no change needed (T280 UX review, F52.2)
+
+**How this was checked:** a scratch probe against the `commander` lib drove the real
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput` (no window, no
+OS input). Calculations were started with real `Command::ToggleMark` dispatches on three large
+directories (6,000 files each), so they were still `Calculating` when the frame was painted.
+The probe checked this after every frame. Output was CPU-rasterized to PNG at 1200x800 (1x and 2x)
+and at the 626x322 minimum, in Light and Dark. Rows covered: plain+calculating,
+marked+calculating, cursor+calculating, marked+cursor+calculating, and the same states for
+`Done` and for plain `<DIR>`.
+
+**Results:**
+- **No gap in the row background.** egui_extras paints the stripe and cursor fills for each
+  cell. `cell_label` paints only text, so bypassing it cannot leave a gap. On the cursor row, the
+  Size cell gets the same cursor fill as the other three cells (`#EAF0FE` Light,
+  `#1B3732` Dark). Marking changes only the text colour, never the background.
+- **Alignment matches.** The Size column is centred (`table_cell_centered`).
+  `Calculating...`'s centre x is 413.34, `<DIR>`'s is 413.94 and `1,234,567`'s is 413.44
+  (0.6 px apart, from galley width rounding). Its centre y matches the row's other cells
+  exactly (181.38 on the cursor row). Row height and font are unchanged.
+- **Width is fine.** `Calculating...` is 73.7 px wide. The Size column is 113.5 px wide at both
+  1200 and 626 width, so the text is never clipped or elided. Byte totals up to
+  `999,999,999,999` (97.6 px, the column's own sizing sample) also fit.
+- **Readable in both themes.** `muted_text` reaches these contrast ratios:
+  - Light: 5.22 on `list_background`, 4.88 on the stripe, 4.57 on the cursor fill.
+  - Dark: 5.01 on the stripe, 4.36 on the cursor fill.
+
+  The Dark cursor-row value is just under WCAG AA's 4.5, but still clearly readable in the
+  render. F52.2 asks for `muted_text`, and the text is a short-lived placeholder, so no task is
+  filed. Revisit only if a later theme change lowers it further.
+- **On a marked row, the Size cell is grey while Name, Ext and Date are `marked_text` red.** F52.2
+  asks for this on purpose (a placeholder, not data). The row still reads as marked from the
+  other three cells, and from the `[name]` text.

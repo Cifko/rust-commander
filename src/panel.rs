@@ -654,9 +654,11 @@ impl PanelState {
     ///   SMB mount (`/run/user/1000/gvfs/smb-share:server=...`), both of
     ///   which are opened as plain paths through `std::fs` with `archive`
     ///   and `remote` staying `None`, so neither is caught by the checks
-    ///   above. The caller (T280, not yet wired) is expected to compute this
-    ///   from `AppState`'s `Mounts::is_network(&panel.path)`. We additionally
-    ///   keep our own cheap `is_unc_path` check below for the
+    ///   above. The caller must pass whether the panel's current path is a
+    ///   network mount (`src/app.rs`'s `start_dir_size_if_turned_on` is the
+    ///   real caller, computing this via `AppState`'s
+    ///   `Mounts::is_network(&panel.path)`). We additionally keep our own
+    ///   cheap `is_unc_path` check below for the
     ///   Windows-UNC-without-a-recorded-mount case, but it is no longer the
     ///   only network check;
     /// - the cache already has an entry for `name`, calculating or done

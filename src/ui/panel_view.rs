@@ -27,7 +27,7 @@ use crate::format::{elide_path_front, format_date, format_size, format_status, E
 use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
 use crate::net::server_of_path;
-use crate::panel::PanelState;
+use crate::panel::{DirSize, PanelState};
 use crate::remote::{ServerKey, SkipKind};
 use crate::settings::{bookmark_password_key, DriveSelector, MatchMode};
 use crate::shellmenu::ContextTarget;
@@ -923,13 +923,31 @@ pub fn show(
                             });
                             row.col(|ui| {
                                 table_cell_centered(ui, |ui| {
-                                    cell_label(
-                                        ui,
-                                        &row_size_text(entry),
-                                        marked,
-                                        is_cursor_row,
-                                        palette,
-                                    )
+                                    // F52.2: a directory's cached/in-progress
+                                    // size (`None` for `..`/a file, or a
+                                    // directory with no calculation started)
+                                    // - `Calculating...` always paints in
+                                    // `palette.muted_text`, overriding the
+                                    // usual marked/cursor-row colors
+                                    // `cell_label` would otherwise pick,
+                                    // since it's a placeholder, not data.
+                                    let dir_size = (entry.kind == EntryKind::Dir)
+                                        .then(|| panel.dir_size(&entry.name))
+                                        .flatten();
+                                    if matches!(dir_size, Some(DirSize::Calculating)) {
+                                        ui.colored_label(
+                                            palette.muted_text,
+                                            row_size_text(entry, dir_size),
+                                        );
+                                    } else {
+                                        cell_label(
+                                            ui,
+                                            &row_size_text(entry, dir_size),
+                                            marked,
+                                            is_cursor_row,
+                                            palette,
+                                        )
+                                    }
                                 })
                             });
                             row.col(|ui| {
@@ -3053,11 +3071,25 @@ pub fn row_name_text(entry: &Entry) -> String {
     }
 }
 
-/// The Size-column text (F1.5): `<DIR>` for directories and `..`, the
-/// thousands-separated byte count for files.
-pub fn row_size_text(entry: &Entry) -> String {
+/// The Size-column text (F1.5/F52.2): `<DIR>` for `..` always, and for a
+/// plain directory with no cached or in-progress size (`dir_size` is
+/// `None`); `Calculating...` while one is in progress (`Some(DirSize::
+/// Calculating)`); the formatted byte count once it is done (`Some(DirSize::
+/// Done(bytes))`, via the same `format_size` a file uses) regardless of the
+/// entry's current mark state (F52.2); the thousands-separated byte count
+/// for a file. `dir_size` is only ever meaningful for a `Dir` entry - the
+/// caller (`panel_view::show`) passes `None` for `Parent`/`File` rows, and
+/// this never looks it up itself; it also doesn't choose the
+/// `Calculating...` text's colour (`palette.muted_text`, F52.2) - that's the
+/// caller's job, since this function only returns the text.
+pub fn row_size_text(entry: &Entry, dir_size: Option<DirSize>) -> String {
     match entry.kind {
-        EntryKind::Dir | EntryKind::Parent => "<DIR>".to_string(),
+        EntryKind::Parent => "<DIR>".to_string(),
+        EntryKind::Dir => match dir_size {
+            Some(DirSize::Calculating) => "Calculating...".to_string(),
+            Some(DirSize::Done(bytes)) => format_size(bytes),
+            None => "<DIR>".to_string(),
+        },
         EntryKind::File => format_size(entry.size),
     }
 }
@@ -3836,10 +3868,144 @@ mod tests {
 
     #[test]
     fn row_size_text_examples() {
-        assert_eq!(row_size_text(&parent()), "<DIR>");
-        assert_eq!(row_size_text(&dir("zeta")), "<DIR>");
-        assert_eq!(row_size_text(&file("a.txt", 1234, None)), "1,234");
-        assert_eq!(row_size_text(&file("b.txt", 0, None)), "0");
+        assert_eq!(row_size_text(&parent(), None), "<DIR>");
+        assert_eq!(row_size_text(&dir("zeta"), None), "<DIR>");
+        assert_eq!(row_size_text(&file("a.txt", 1234, None), None), "1,234");
+        assert_eq!(row_size_text(&file("b.txt", 0, None), None), "0");
+    }
+
+    #[test]
+    fn row_size_text_shows_dir_size_cache_state() {
+        assert_eq!(
+            row_size_text(&dir("zeta"), Some(DirSize::Calculating)),
+            "Calculating..."
+        );
+        assert_eq!(
+            row_size_text(&dir("zeta"), Some(DirSize::Done(12345))),
+            "12,345"
+        );
+        // A `Parent` row (`..`) always shows `<DIR>`, even if a caller
+        // somehow passed a cache lookup for it (F52.1's own "`..` can never
+        // be marked, so no calculation is ever started for it" rule means
+        // this never actually happens in practice).
+        assert_eq!(row_size_text(&parent(), Some(DirSize::Done(1))), "<DIR>");
+    }
+
+    /// F52.2 (T280): while a `Dir`'s background size calculation is still
+    /// running, the real `show` pipeline paints `Calculating...` in the Size
+    /// column, in `palette.muted_text` - rendered directly through `show`
+    /// (via `show_until_scroll_settles`), never through `AppState::
+    /// poll_dir_sizes`, so nothing can ever drain the cache out from under
+    /// this test no matter how fast the real background walk finishes (it
+    /// does not matter here, since this test never polls it either way).
+    #[test]
+    fn calculating_dir_size_row_paints_muted_calculating_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("create_dir_all");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.start_dir_size("sub", false);
+        assert_eq!(panel.dir_size("sub"), Some(DirSize::Calculating), "sanity");
+
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        assert_eq!(
+            text_color(&shapes, "Calculating..."),
+            Some(palette.muted_text),
+            "F52.2: Calculating... must paint in palette.muted_text"
+        );
+    }
+
+    /// F52.2 (T280): once a `Dir`'s calculation is `Done`, the real `show`
+    /// pipeline paints the formatted byte total in the Size column instead
+    /// of `<DIR>` - this time genuinely waiting for the real background walk
+    /// to finish (deterministic: a `Done` state, unlike an in-progress one,
+    /// has nothing left to race).
+    #[test]
+    fn done_dir_size_row_paints_the_formatted_total() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("create_dir_all");
+        std::fs::write(dir.path().join("sub").join("a.txt"), b"12345").expect("write a.txt");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.start_dir_size("sub", false);
+
+        let timeout = std::time::Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        while panel.is_calculating_dir_sizes() {
+            assert!(start.elapsed() < timeout, "the calculation never finished");
+            panel.poll_dir_sizes();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(panel.dir_size("sub"), Some(DirSize::Done(5)), "sanity");
+
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        assert!(
+            text_color(&shapes, "5").is_some(),
+            "expected the formatted byte total (5) to be painted"
+        );
+        assert!(
+            text_color(&shapes, "Calculating...").is_none(),
+            "Calculating... must not still be painted once done"
+        );
+    }
+
+    /// F52.2 ("regardless of the entry's current mark state"): once a
+    /// `Dir`'s calculation is `Done`, unmarking it again must not make the
+    /// real `show` pipeline revert its Size column back to `<DIR>` - the
+    /// formatted total keeps painting either way. Complements `tests/
+    /// app.rs`'s `unmarking_a_dir_after_its_calculation_finished_still_
+    /// shows_the_size`, which drives the same scenario through real
+    /// `AppState::dispatch`/`row_size_text` but never through actual egui
+    /// paint output; this one renders through `show` directly instead, the
+    /// same as `done_dir_size_row_paints_the_formatted_total` above.
+    #[test]
+    fn done_dir_size_row_keeps_painting_the_total_after_unmarking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("create_dir_all");
+        std::fs::write(dir.path().join("sub").join("a.txt"), b"12345").expect("write a.txt");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let idx = panel
+            .entries
+            .iter()
+            .position(|e| e.name == "sub")
+            .expect("sub is listed");
+        panel.toggle_mark_at(idx);
+        panel.start_dir_size("sub", false);
+
+        let timeout = std::time::Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        while panel.is_calculating_dir_sizes() {
+            assert!(start.elapsed() < timeout, "the calculation never finished");
+            panel.poll_dir_sizes();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(panel.dir_size("sub"), Some(DirSize::Done(5)), "sanity");
+
+        panel.toggle_mark_at(idx); // unmark
+        assert!(!panel.is_marked(idx), "sanity: unmarked again");
+
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        // `..` always shows `<DIR>` regardless (F1.5), so this only checks
+        // that the real total is still painted and `Calculating...` is
+        // gone, the same two checks `done_dir_size_row_paints_the_formatted_
+        // total` above makes - not a blanket "no <DIR> anywhere" assertion,
+        // which `..`'s own row would always fail on its own.
+        assert!(
+            text_color(&shapes, "5").is_some(),
+            "F52.2: the formatted byte total (5) must still be painted \
+             after unmarking"
+        );
+        assert!(
+            text_color(&shapes, "Calculating...").is_none(),
+            "Calculating... must never reappear just because it was unmarked"
+        );
     }
 
     #[test]
@@ -7893,7 +8059,7 @@ mod tests {
         let texts = [
             row_name_text(entry),
             entry.ext().to_string(),
-            row_size_text(entry),
+            row_size_text(entry, None),
             row_date_text(entry),
         ];
         let stripe = egui::Color32::from_rgb(0x12, 0x34, 0x56);

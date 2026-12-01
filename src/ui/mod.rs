@@ -1898,6 +1898,19 @@ impl CommanderApp {
             ctx.request_repaint_after(remaining);
         }
 
+        // F52.1/F52.6: apply the directory-size calculations that finished
+        // since the last frame, for both panels, and keep polling while any
+        // is still outstanding - a calculation has no fixed schedule to
+        // wait for (unlike `net_repaint_after`'s timeout/Connecting-view
+        // delay), so we throttle to a short fixed interval instead of
+        // repainting every frame: the displayed "Calculating..." text never
+        // changes between polls, so there is nothing to gain from a
+        // vsync-rate repaint while a walk is in progress (Q329).
+        self.state.poll_dir_sizes();
+        if self.state.any_dir_size_calculating() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
         // The operations strip (F3.6: "hidden when no jobs exist"). Shown
         // first (when visible), so it reserves its space (by shrinking the
         // root `Ui`'s cursor) before the `CentralPanel` below measures what's
@@ -44415,5 +44428,221 @@ mod t270_connecting_view_tests {
         );
 
         let _ = gate_tx.send(());
+    }
+}
+
+/// T280 (F52.1/F52.2/F52.5): a real headless frame pass, end to end - no
+/// internal `poll_dir_sizes`/`start_dir_size` call, only real
+/// `Command::ToggleMark` dispatch and repeated real `app.frame` passes, the
+/// same "drive it through the real pipeline" convention `f23_screens_tests`'
+/// own `a_timeout_fires_with_no_input_events_through_the_repaint_after`
+/// (`src/ui/mod.rs`) already follows for F23.9's timeout. The "Calculating..."
+/// text/colour themselves are proven deterministically, with no background-
+/// thread race at all, by `ui::panel_view`'s own
+/// `calculating_dir_size_row_paints_muted_calculating_text` test (it renders
+/// through `panel_view::show` directly, never calling `poll_dir_sizes`, so
+/// the cache can't have been drained out from under it no matter how fast
+/// the real walk finishes) - this test instead proves the *other* half:
+/// `AppState`'s dispatch/poll/repaint wiring around it.
+#[cfg(test)]
+mod f52_dir_size_tests {
+    use super::*;
+    use crate::panel::{DirSize, PanelState};
+    use std::time::Instant;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => acc.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    /// Dispatching `Command::ToggleMark` (Space) on a `Dir` row starts a
+    /// background calculation at once - `AppState::any_dir_size_calculating`
+    /// reports `true` the instant `dispatch` returns, with no frame and no
+    /// polling involved yet, so this assertion can never race the real
+    /// background thread. Repeated real `app.frame` passes (each calling
+    /// `AppState::poll_dir_sizes`, exactly as `ui/mod.rs`'s own per-frame
+    /// logic does) then drain it, with no internal shortcut, until the Size
+    /// column shows the real total and `any_dir_size_calculating` is `false`
+    /// again.
+    #[test]
+    fn toggle_mark_on_a_dir_starts_calculation_and_real_frames_drain_it_to_the_total() {
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create_dir_all");
+        std::fs::write(sub.join("a.txt"), b"12345").expect("write a.txt");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        let mut app = CommanderApp::new(AppState::new(left, right));
+
+        app.state.dispatch(Command::CursorDown);
+        assert_eq!(app.state.left.entries[app.state.left.cursor].name, "sub");
+        app.state.dispatch(Command::ToggleMark);
+
+        assert!(
+            app.state.any_dir_size_calculating(),
+            "F52.1: marking a Dir on must start a calculation at once, \
+             before any frame or poll runs"
+        );
+
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            if matches!(app.state.left.dir_size("sub"), Some(DirSize::Done(_))) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the calculation never finished through real app.frame passes"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !app.state.any_dir_size_calculating(),
+            "F52.5: nothing should still be outstanding once it's Done"
+        );
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+        assert!(
+            texts.iter().any(|t| t == "5"),
+            "expected the formatted byte total (5) among the painted texts, \
+             got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Calculating..."),
+            "Calculating... must not still be shown once done"
+        );
+    }
+
+    /// T280 polish fix: while a calculation is outstanding, `CommanderApp::
+    /// frame`'s per-frame `ctx.request_repaint_after(Duration::from_millis(
+    /// 100))` (not an immediate/zero-delay repaint, which would mean "redraw
+    /// every single frame while a walk is in progress", the thing review
+    /// flagged and this was throttled to fix) is what actually reaches
+    /// eframe's real wake-up mechanism, `ctx.set_request_repaint_callback` -
+    /// the same seam, and the same "drain `startup_frames`' own 3
+    /// unconditional zero-delay requests and egui's own first-pass zero-
+    /// delay quirk with warm-up frames first" idiom,
+    /// `cloak_state_eventually_uncloaks_via_max_wait_when_resize_never_
+    /// confirms` already establishes (its own doc comment explains why the
+    /// `FullOutput`-level `repaint_delay` field - what
+    /// `a_timeout_fires_with_no_input_events_through_the_repaint_after` uses
+    /// for `net_repaint_after` - is a noisier read of the same thing than
+    /// the callback eframe's real integration actually acts on). The walk
+    /// root here is wide enough (3,600 files across 60 subdirectories) that
+    /// it reliably stays `Calculating` for several real frames on ordinary
+    /// hardware, giving a real window to observe the throttled delay rather
+    /// than the already-`Done` state - if that ever stops being true on some
+    /// particular machine the loop below simply records nothing and the
+    /// first assertion's `is_empty` check fails loudly instead of silently
+    /// passing on nothing.
+    #[test]
+    fn dir_size_calculation_schedules_a_throttled_repaint_not_every_frame() {
+        use std::sync::{Arc, Mutex};
+
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        let sub = left_dir.path().join("sub");
+        for i in 0..60 {
+            let child = sub.join(format!("d{i}"));
+            std::fs::create_dir_all(&child).expect("create_dir_all");
+            for j in 0..60 {
+                std::fs::write(child.join(format!("f{j}.txt")), b"x").expect("write file");
+            }
+        }
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let ctx = egui::Context::default();
+
+        // Warm-up: drains `startup_frames`' own 3 unconditional zero-delay
+        // requests, plus egui's own built-in first-pass zero-delay quirk -
+        // without this, the measured frames below would still be within
+        // that window and see its unconditional zero-delay request instead
+        // of the one this test actually means to observe.
+        let mut warm_up_input = windowed_input();
+        warm_up_input.time = Some(0.0);
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(warm_up_input.clone(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        app.state.dispatch(Command::CursorDown);
+        assert_eq!(app.state.left.entries[app.state.left.cursor].name, "sub");
+        app.state.dispatch(Command::ToggleMark);
+        assert!(app.state.any_dir_size_calculating(), "sanity");
+
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut delays_while_calculating = Vec::new();
+        let mut t = 0.001;
+        loop {
+            let still_calculating_before = app.state.any_dir_size_calculating();
+            *requested_delay.lock().unwrap() = None;
+            let mut input = windowed_input();
+            input.time = Some(t);
+            t += 0.001;
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            if still_calculating_before {
+                if let Some(delay) = *requested_delay.lock().unwrap() {
+                    delays_while_calculating.push(delay);
+                }
+            }
+            if matches!(app.state.left.dir_size("sub"), Some(DirSize::Done(_))) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the calculation never finished through real app.frame passes"
+            );
+        }
+
+        assert!(
+            !delays_while_calculating.is_empty(),
+            "expected at least one real frame to observe the calculation \
+             still outstanding and to have requested a repaint through \
+             eframe's real callback - the walk finished too fast (or asked \
+             for no repaint at all) to exercise this test on this machine; \
+             widen it rather than trusting an empty result"
+        );
+        for delay in &delays_while_calculating {
+            assert!(
+                *delay > Duration::ZERO && *delay <= Duration::from_millis(100),
+                "expected a throttled repaint (0 < delay <= 100ms) while a \
+                 calculation is outstanding, got {delay:?} - a zero delay \
+                 would mean requesting an immediate repaint every frame \
+                 instead of throttling"
+            );
+        }
     }
 }

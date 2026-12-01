@@ -25281,6 +25281,36 @@ they stand alone, are egui-free, and provide `teardown.rs`, which the rest uses.
     done.
   Deps: T268, T270.
 
+### Tasks for F51/F23 UX follow-ups (T276-T278)
+
+Merged from `docs/UX_REVIEW.md` #82, #83 and #84 (candidate tasks the ux-reviewer already wrote
+out in full during T270/T271's reviews). All three touch `src/ui/**`, so each needs the
+ux-reviewer's APPROVE alongside the code review (CLAUDE.md). T278 depends on T276 landing first,
+so Cancel's rect is reserved before the (now capped) heading is laid out, per #84's own note.
+
+- [ ] T276 (F51): Pin the Connecting view's `Cancel` button to the bottom of the view, with the
+  log filling the space between the heading and the button, so `Cancel` no longer drifts down one
+  row (21 px) per log line (#82). Amends F51.2's layout description in place. Needs ux-reviewer
+  APPROVE.
+  Deps: T270.
+
+- [ ] T277 (F23): The pending status line (the one F23.3/F41.2/F51 already write
+  `Connecting to ...`-style text to) truncates to a single row with `...` and a hover tooltip for
+  the full text, instead of wrapping/justifying across the panel width (#83 - pre-existing, not
+  caused by F51, but made more common by F51's longer pending-status texts). Test (headless): at
+  626x322 with a 50-character pending status, the status text's galley has exactly 1 row and lies
+  fully inside the window. Needs ux-reviewer APPROVE.
+  Deps: none.
+
+- [ ] T278 (F51): Cap the Connecting view's heading at 2 rows (a `LayoutJob` with `wrap.max_rows =
+  2`, `wrap.break_anywhere = true`), eliding with `...` and showing the full text on hover, so an
+  extreme host name can never push `Cancel` out of the view or squeeze the log to a clipped sliver
+  (#84). Amends F51.2's heading description in place. Test (headless): at 626x322 with
+  `cd sftp://u@<4x60-char-label host>.example:2222`, the heading galley has <= 2 rows, `Cancel`'s
+  text shape is painted fully inside the view's inner rect, and the newest log line's text is
+  painted. Needs ux-reviewer APPROVE.
+  Deps: T270, T276.
+
 ### Tasks for F52 (directory size on Space) (T279-T280)
 
 A user request (chat, 2026-11-30), not in SPEC.md. T279 is the walk/cache/state layer and touches
@@ -25331,7 +25361,7 @@ confirmed by the user; both tasks may proceed on them.
     (including a real `mklink /J` junction and a real `icacls`-denied root) - all passed, no bugs
     found. `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
-- [ ] T280 (F52): Wire Space/Insert into the calculation and the Size column (F52.1, F52.2).
+- [x] T280 (F52): Wire Space/Insert into the calculation and the Size column (F52.1, F52.2).
   - Files to change:
     - wherever `Command::ToggleMark`/`Command::ToggleMarkAndDown` are dispatched today (`src/app.rs`):
       after marking a `Dir` entry *on*, call `PanelState::start_dir_size(name,
@@ -25345,6 +25375,25 @@ confirmed by the user; both tasks may proceed on them.
       exactly as today otherwise.
   - Needs ux-reviewer APPROVE (touches `src/ui/**`, CLAUDE.md).
   Deps: T279.
+  - **Done.** `Command::ToggleMark`/`ToggleMarkAndDown` dispatch (`src/app.rs`) now calls a
+    `start_dir_size_if_turned_on` helper, only on a genuine off-to-on mark, that reads
+    `self.mounts.is_network(&panel.path)` live (never a hard-coded `false`) before calling
+    `PanelState::start_dir_size`. Each frame, `AppState::poll_dir_sizes()` drains both panels and
+    `ctx.request_repaint_after(100ms)` keeps the UI updating while any calculation is outstanding
+    (throttled, not an unconditional per-frame repaint - a code-review MINOR, fixed before
+    testing). `row_size_text` and the Size-column cell in `src/ui/panel_view.rs` show
+    `Calculating...` in `palette.muted_text` (bypassing the usual marked/cursor-row text colour
+    for that one cell, by design per F52.2), the formatted total once `Done`, and `<DIR>`
+    otherwise. Code review (2 rounds) found and fixed one MINOR (the unthrottled repaint) and
+    noted one stale doc comment (fixed). Ux-review (headless, offscreen-rendered) found no visual
+    regression: no background "hole" under the muted cell, alignment matches `<DIR>`/a real
+    total within 0.6 px, contrast against `muted_text` reads clearly in both themes, and the
+    column never clips `Calculating...` or a multi-GB total - filed as a no-op record (#85 in
+    `docs/UX_REVIEW.md`). Independently tested (black-box, through real `AppState::dispatch` and
+    real `app.frame()` passes, not cache internals) across all 7 required scenarios, including a
+    real registered network `Mount` proving the Linux-gvfs-SMB exclusion holds end-to-end, and the
+    repaint throttle itself (proved discriminating by reverting the fix and watching the test
+    fail). `cargo build`/`test`/`clippy -D warnings`/`fmt --check` clean.
 
 ## 7. Open questions (resolved)
 

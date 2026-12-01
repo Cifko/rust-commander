@@ -46,13 +46,14 @@ use commander::net::{
 };
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
-use commander::panel::{Landing, PanelState};
+use commander::panel::{DirSize, Landing, PanelState};
 use commander::settings::{
     self, same_folder, DriveSelector, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
 };
 use commander::shellmenu::{ContextTarget, MenuOutcome, MenuRequest, ShellMenuError};
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel, WARM_PAPER};
 use commander::ui::keys::FindAction;
+use commander::ui::panel_view::row_size_text;
 use commander::ui::CommanderApp;
 use commander::viewer::ViewMode;
 
@@ -23158,4 +23159,286 @@ fn find_move_cursor_on_an_empty_list_clears_the_cursor() {
     state.find_move_cursor(FindAction::Down, 1);
 
     assert_eq!(state.find.as_ref().unwrap().cursor, None);
+}
+
+// ---- T280 (F52): wiring `Command::ToggleMark`/`Command::ToggleMarkAndDown`
+// into `PanelState::start_dir_size`/`poll_dir_sizes`, and the Size column's
+// `Calculating...`/formatted-total text. `src/panel.rs`'s own tests already
+// cover `start_dir_size`/`poll_dir_sizes` exhaustively at the `PanelState`
+// level (T279); these drive the real `AppState::dispatch` entry point
+// instead, the same convention every other `Command::ToggleMark*` test in
+// this file already follows, to prove the app-level wiring itself (the
+// "after marking a Dir *on*" trigger, and the real `Mounts::is_network`
+// source for `is_network`) is correct end to end.
+//
+// `wait_for_dir_size` below mirrors `src/panel.rs`'s own private
+// `wait_for_dir_size_done` test helper, at the `AppState` level: poll with a
+// deadline, never sleep a fixed time, matching this file's own established
+// pattern (see `a_timeout_fires_with_no_input_events_through_the_repaint_
+// after`'s doc comment in `src/ui/mod.rs` for the same rule stated
+// explicitly).
+fn wait_for_dir_size(
+    state: &mut AppState,
+    side: Side,
+    name: &str,
+    timeout: Duration,
+) -> Option<DirSize> {
+    fn panel_of(state: &AppState, side: Side) -> &PanelState {
+        match side {
+            Side::Left => &state.left,
+            Side::Right => &state.right,
+        }
+    }
+    let start = Instant::now();
+    loop {
+        state.poll_dir_sizes();
+        match panel_of(state, side).dir_size(name) {
+            Some(DirSize::Done(bytes)) => return Some(DirSize::Done(bytes)),
+            other => {
+                if start.elapsed() >= timeout {
+                    return other;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// F52.1/F52.2/F52.3: `Command::ToggleMark` (Space) on a real `Dir` row
+/// starts the background calculation immediately (cached as `Calculating`
+/// before any polling at all), and `AppState::poll_dir_sizes` eventually
+/// settles it to the real recursive byte total - `row_size_text` reflects
+/// both states along the way, exactly as F52.2 describes.
+#[test]
+fn toggle_mark_on_a_dir_starts_calculation_and_eventually_shows_the_total() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(left_dir.path().join("sub")).expect("create_dir_all");
+    std::fs::write(left_dir.path().join("sub").join("a.txt"), b"12345").expect("write a.txt");
+    std::fs::write(left_dir.path().join("sub").join("b.txt"), b"1234567").expect("write b.txt");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+
+    // Row 0 is `..`; F1.2 sorts directories before files, and `sub` is the
+    // only directory here, so row 1 is it.
+    state.dispatch(Command::CursorDown);
+    let idx = state.left.cursor;
+    assert_eq!(
+        state.left.entries[idx].name, "sub",
+        "sanity: cursor is on the dir"
+    );
+
+    state.dispatch(Command::ToggleMark);
+
+    assert!(state.left.is_marked(idx));
+    assert_eq!(
+        state.left.dir_size("sub"),
+        Some(DirSize::Calculating),
+        "F52.1/F52.2: marking a Dir on starts a calculation, cached as \
+         Calculating immediately"
+    );
+    assert_eq!(
+        row_size_text(&state.left.entries[idx], state.left.dir_size("sub")),
+        "Calculating...",
+        "F52.2: the Size column shows Calculating... while it runs"
+    );
+
+    let result = wait_for_dir_size(&mut state, Side::Left, "sub", Duration::from_secs(5));
+    assert_eq!(
+        result,
+        Some(DirSize::Done(12)),
+        "F52.3: the real recursive byte total (5 + 7 bytes)"
+    );
+    assert_eq!(
+        row_size_text(&state.left.entries[idx], state.left.dir_size("sub")),
+        "12",
+        "F52.2: once done, the Size column shows the formatted byte count"
+    );
+}
+
+/// F52.1: `Command::ToggleMarkAndDown` (Insert) on a `Dir` row also starts
+/// the calculation (not just plain `Command::ToggleMark`), in addition to
+/// its usual cursor-down move.
+#[test]
+fn toggle_mark_and_down_on_a_dir_also_starts_calculation() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(left_dir.path().join("sub")).expect("create_dir_all");
+    std::fs::write(left_dir.path().join("sub").join("a.txt"), b"hello").expect("write a.txt");
+    // A row after `sub` (F1.2 sorts directories before files) for the
+    // cursor to land on, so "Insert still moves the cursor down" actually
+    // exercises a move rather than clamping at the last row.
+    std::fs::write(left_dir.path().join("z.txt"), b"z").expect("write z.txt");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+
+    state.dispatch(Command::CursorDown);
+    let idx = state.left.cursor;
+    assert_eq!(state.left.entries[idx].name, "sub");
+
+    state.dispatch(Command::ToggleMarkAndDown);
+
+    assert_eq!(
+        state.left.cursor,
+        idx + 1,
+        "Insert still moves the cursor down"
+    );
+    assert!(state.left.is_marked(idx));
+    assert_eq!(state.left.dir_size("sub"), Some(DirSize::Calculating));
+
+    let result = wait_for_dir_size(&mut state, Side::Left, "sub", Duration::from_secs(5));
+    assert_eq!(result, Some(DirSize::Done(5)));
+}
+
+/// F52.1: marking `..` (a no-op, F1.12) or a plain file never starts a
+/// calculation - their Size column stays exactly as today (`<DIR>` for
+/// `..`, the byte count for the file).
+#[test]
+fn toggle_mark_on_parent_or_a_file_never_starts_a_calculation() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+
+    // Row 0 is `..` (F1.12: toggling it is a no-op).
+    state.dispatch(Command::ToggleMark);
+    assert!(!state.left.is_marked(0));
+    assert_eq!(state.left.dir_size(".."), None);
+    assert_eq!(
+        row_size_text(&state.left.entries[0], state.left.dir_size("..")),
+        "<DIR>"
+    );
+
+    // Row 1 is a file ("a.txt", F1.2's sort order with no directories here).
+    state.dispatch(Command::CursorDown);
+    let idx = state.left.cursor;
+    let name = state.left.entries[idx].name.clone();
+    assert_eq!(state.left.entries[idx].kind, EntryKind::File);
+
+    state.dispatch(Command::ToggleMark);
+
+    assert!(state.left.is_marked(idx), "Space still marks the file");
+    assert_eq!(
+        state.left.dir_size(&name),
+        None,
+        "a file never gets a dir-size cache entry"
+    );
+    assert!(!state.left.is_calculating_dir_sizes());
+}
+
+/// F52.2 ("regardless of the entry's current mark state"): unmarking a Dir
+/// whose calculation has already finished must not hide or clear the cached
+/// total - the Size column keeps showing it either way.
+#[test]
+fn unmarking_a_dir_after_its_calculation_finished_still_shows_the_size() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(left_dir.path().join("sub")).expect("create_dir_all");
+    std::fs::write(left_dir.path().join("sub").join("a.txt"), b"abc").expect("write a.txt");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+
+    state.dispatch(Command::CursorDown);
+    let idx = state.left.cursor;
+    state.dispatch(Command::ToggleMark);
+    let result = wait_for_dir_size(&mut state, Side::Left, "sub", Duration::from_secs(5));
+    assert_eq!(result, Some(DirSize::Done(3)));
+
+    state.dispatch(Command::ToggleMark); // unmark
+
+    assert!(!state.left.is_marked(idx));
+    assert_eq!(
+        state.left.dir_size("sub"),
+        Some(DirSize::Done(3)),
+        "F52.2: a Done size persists regardless of the current mark state"
+    );
+    assert_eq!(
+        row_size_text(&state.left.entries[idx], state.left.dir_size("sub")),
+        "3",
+        "F52.2: the Size column's rendered text keeps showing the total \
+         after unmarking too, never reverting to <DIR>"
+    );
+
+    // F52.1 ("unless the panel's size cache already has an entry for that
+    // name"): marking it on again must not restart the walk - still Done(3)
+    // immediately, never Calculating again.
+    state.dispatch(Command::ToggleMark); // mark on again
+    assert!(state.left.is_marked(idx));
+    assert_eq!(
+        state.left.dir_size("sub"),
+        Some(DirSize::Done(3)),
+        "F52.1: re-marking an already-cached Dir must not restart the walk"
+    );
+}
+
+/// F52.4 (review round 2 of T279): an ordinary-looking local path can still
+/// be a network mount (e.g. a Linux gvfs SMB mount) with no UNC prefix and
+/// no `archive`/`remote` set - `Mounts::is_network` reports this `true` via
+/// `containing`. This proves T280's own app-level wiring really sources
+/// `is_network` from `self.mounts.is_network(&panel.path)` (never a
+/// hard-coded `false`, which would silently reopen that gap at the call
+/// site even though `PanelState::start_dir_size` itself got fixed).
+#[test]
+fn toggle_mark_on_a_dir_inside_a_network_mount_only_marks_it() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(left_dir.path().join("sub")).expect("create_dir_all");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.mounts.add(Mount {
+        share: ShareName {
+            server: "nas".to_string(),
+            share: "docs".to_string(),
+        },
+        local_root: left_dir.path().to_path_buf(),
+        owned: false,
+    });
+
+    state.dispatch(Command::CursorDown);
+    let idx = state.left.cursor;
+    assert_eq!(state.left.entries[idx].name, "sub");
+
+    state.dispatch(Command::ToggleMark);
+
+    assert!(state.left.is_marked(idx), "Space still just marks it");
+    assert_eq!(
+        state.left.dir_size("sub"),
+        None,
+        "F52.4: a network-mounted dir is never calculated - <DIR> unchanged"
+    );
+    assert!(!state.left.is_calculating_dir_sizes());
+    assert_eq!(
+        row_size_text(&state.left.entries[idx], state.left.dir_size("sub")),
+        "<DIR>"
+    );
+}
+
+/// T280's own `AppState::poll_dir_sizes`/`any_dir_size_calculating`: the
+/// latter reports `true` the moment a calculation starts and `false` again
+/// only once `poll_dir_sizes` has drained it to `Done`.
+#[test]
+fn app_state_poll_dir_sizes_and_any_dir_size_calculating() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(left_dir.path().join("sub")).expect("create_dir_all");
+    std::fs::write(left_dir.path().join("sub").join("a.txt"), b"hi").expect("write a.txt");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+
+    state.dispatch(Command::CursorDown);
+    state.dispatch(Command::ToggleMark);
+
+    assert!(state.any_dir_size_calculating());
+
+    let timeout = Duration::from_secs(5);
+    let start = Instant::now();
+    while state.any_dir_size_calculating() {
+        assert!(start.elapsed() < timeout, "calculation never finished");
+        state.poll_dir_sizes();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(state.left.dir_size("sub"), Some(DirSize::Done(2)));
 }
